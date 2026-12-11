@@ -7,12 +7,13 @@ on:
 
 jobs:
   macos-warning-free:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: CMake configure + clean build + tests
         run: |
+          set -o pipefail
           cmake -S . -B build-ci -G Xcode -DMR18_BUILD_TESTS=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
           cmake --build build-ci --config Release --parallel 2 2>&1 | tee /tmp/mr18-build.log
           if grep -E 'warning:' /tmp/mr18-build.log; then echo 'Warnings found'; exit 1; fi
