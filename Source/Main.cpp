@@ -2173,7 +2173,29 @@ public:
         auto error = deviceManager.initialise (18, 18, saved.get(), true);
 
         if (error.isNotEmpty())
+        {
             status.setText (TRANS ("Erro de áudio:") + " " + error, dontSendNotification);
+        }
+        else if (deviceManager.getCurrentAudioDevice() != nullptr)
+        {
+            // Se o dispositivo não tem 18 canais (ex.: áudio integrado do Mac sem interface externa),
+            // re-inicializar com o máximo disponível para evitar ruído/feedback de canal inexistente.
+            auto* dev = deviceManager.getCurrentAudioDevice();
+            int inputChannels  = dev->getInputChannelNames().size();
+            int outputChannels = dev->getOutputChannelNames().size();
+            if (inputChannels < 18 || outputChannels < 18)
+            {
+                deviceManager.closeAudioDevice();
+                error = deviceManager.initialise (jmin (18, inputChannels > 0 ? inputChannels : 2),
+                                                  jmin (18, outputChannels > 0 ? outputChannels : 2),
+                                                  saved.get(), true);
+                if (error.isNotEmpty())
+                    status.setText (TRANS ("Erro de áudio:") + " " + error, dontSendNotification);
+                else
+                    std::cout << "AVISO: Áudio inicializado com " << inputChannels << " entradas e "
+                              << outputChannels << " saídas (em vez de 18x18)." << std::endl;
+            }
+        }
 
         abrirTodosOsCanais();
         deviceManager.addAudioCallback (&recorder);
