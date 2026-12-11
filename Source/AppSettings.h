@@ -1,0 +1,100 @@
+#pragma once
+
+#include "Session.h"
+
+inline File appDataDir()
+{
+    auto d = File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("MR18Daw");
+    d.createDirectory();
+    return d;
+}
+
+// Padrões do usuário, salvos em ~/Library/Application Support/MR18Daw/settings.xml
+struct AppSettings
+{
+    String language = "pt";        // "pt" = português do Brasil, "en" = English
+    File recordingsFolder;         // onde as gravações são salvas
+    String mixerIp;                // IP da MR18
+    bool autoConnect = false;      // conectar à mesa ao abrir
+    bool autoDiscover = true;      // procurar a mesa na rede automaticamente (0.3.1)
+    bool usbFailsafe = true;       // se a USB cair, voltar para a entrada física (0.3.1)
+    bool alwaysOnTop = false;      // manter a janela principal sempre por cima
+    bool useVst3 = true;
+    bool useAu = true;
+
+    // Metrônomo
+    int metronomeOutputChannel = -1;   // saída padrão do metrônomo; -1 = kOutputMaster (1+2), -2 = kOutputOff
+    double metronomeVolumeDb = -6.0;   // volume do clique (knob no envelope de tempo)
+    String metronomeSoundPath;         // WAV customizado p/ som do metrônomo; vazio = som padrão
+    bool metronomeOn = true;           // metrônomo ligado/desligado (restaura ao reabrir)
+    String lastProjectPath;            // último projeto aberto (.mr18); reabre ao iniciar
+    int trackHeaderWidth = 300;        // largura do cabeçalho das faixas (300 = padrão; divisa arrastável)
+    bool remoteShowFirewallConfigured = false; // macOS Application Firewall: autorização única p/ Modo Show remoto
+    String shortcuts;                  // atalhos personalizados: "id=descrição;id=descrição"
+
+    static File file() { return appDataDir().getChildFile ("settings.xml"); }
+
+    static File metronomeDir()
+    {
+        auto d = appDataDir().getChildFile ("metronome");
+        d.createDirectory();
+        return d;
+    }
+
+    void load()
+    {
+        if (auto xml = parseXML (file()))
+        {
+            language = xml->getStringAttribute ("language", "pt");
+            recordingsFolder = File (xml->getStringAttribute ("recordingsFolder"));
+            mixerIp = xml->getStringAttribute ("mixerIp");
+            autoConnect = xml->getBoolAttribute ("autoConnect", false);
+            autoDiscover = xml->getBoolAttribute ("autoDiscover", true);
+            usbFailsafe = xml->getBoolAttribute ("usbFailsafe", true);
+            alwaysOnTop = xml->getBoolAttribute ("alwaysOnTop", false);
+            useVst3 = xml->getBoolAttribute ("useVst3", true);
+            useAu = xml->getBoolAttribute ("useAu", true);
+            metronomeOutputChannel = xml->getIntAttribute ("metronomeOutputChannel", -1);
+            metronomeVolumeDb = xml->getDoubleAttribute ("metronomeVolumeDb", -6.0);
+            metronomeSoundPath = xml->getStringAttribute ("metronomeSoundPath");
+            metronomeOn = xml->getBoolAttribute ("metronomeOn", true);
+            lastProjectPath = xml->getStringAttribute ("lastProjectPath");
+            trackHeaderWidth = xml->getIntAttribute ("trackHeaderWidth", 300);
+            remoteShowFirewallConfigured = xml->getBoolAttribute ("remoteShowFirewallConfigured", false);
+            shortcuts = xml->getStringAttribute ("shortcuts");
+        }
+
+        if (recordingsFolder == File())
+            recordingsFolder = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("MR18Daw");
+    }
+
+    void save() const
+    {
+        XmlElement x ("settings");
+        x.setAttribute ("language", language);
+        x.setAttribute ("recordingsFolder", recordingsFolder.getFullPathName());
+        x.setAttribute ("mixerIp", mixerIp);
+        x.setAttribute ("autoConnect", autoConnect ? 1 : 0);
+        x.setAttribute ("autoDiscover", autoDiscover ? 1 : 0);
+        x.setAttribute ("usbFailsafe", usbFailsafe ? 1 : 0);
+        x.setAttribute ("alwaysOnTop", alwaysOnTop ? 1 : 0);
+        x.setAttribute ("useVst3", useVst3 ? 1 : 0);
+        x.setAttribute ("useAu", useAu ? 1 : 0);
+        x.setAttribute ("metronomeOutputChannel", metronomeOutputChannel);
+        x.setAttribute ("metronomeVolumeDb", metronomeVolumeDb);
+        x.setAttribute ("metronomeSoundPath", metronomeSoundPath);
+        x.setAttribute ("metronomeOn", metronomeOn ? 1 : 0);
+        x.setAttribute ("lastProjectPath", lastProjectPath);
+        x.setAttribute ("trackHeaderWidth", trackHeaderWidth);
+        x.setAttribute ("remoteShowFirewallConfigured", remoteShowFirewallConfigured ? 1 : 0);
+        x.setAttribute ("shortcuts", shortcuts);
+
+        // Escrita atômica (temp + rename na mesma pasta): crash no meio não
+        // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).
+        const File dest = file();
+        const File tmp = dest.getSiblingFile (dest.getFileName() + ".tmp");
+
+        if (x.writeTo (tmp))
+            tmp.moveFileTo (dest);
+    }
+};

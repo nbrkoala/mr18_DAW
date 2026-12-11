@@ -1,0 +1,734 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+#include "Session.h"
+#include <juce_osc/juce_osc.h>
+
+// Endereço OSC para trocar a fonte do canal entre a entrada física e o retorno USB.
+// Confira na documentação OSC da X Air se a troca não funcionar na sua mesa.
+static const char* kSourceAddressFormat = "/ch/%02d/preamp/rtnsw";
+
+// Fala com a MR18 pela rede (UDP, porta 10024).
+// Mantém a assinatura /xremote ativa para a mesa avisar quando alguém mexe nela.
+class MR18Osc : private OSCReceiver::Listener<OSCReceiver::MessageLoopCallback>,
+                private Timer
+{
+public:
+    explicit MR18Osc (Session& s) : session (s)
+    {
+        busVolumes.fill (0.75f);   // sobrescrito por /bus/N/mix/fader quando a mesa responde
+    }
+
+    ~MR18Osc() override
+    {
+        onLog = nullptr;
+        onConnectionLost = nullptr;
+        disconnect();
+    }
+
+    std::function<void (const String&)> onLog;
+
+    // Chamado quando a mesa para de responder (0.3.1).
+    std::function<void()> onConnectionLost;
+
+    bool isActive() const    { return active; }
+    bool hasTimedOut() const { return timedOut; }
+
+    // ---------------- Personal monitoring / X-Air Bus readback ----------------
+    // Targets 1..6 = Bus1..Bus6; targets 7..8 = FXSnd1/FXSnd2.
+    static constexpr int kMonitorTargets = 8;
+
+    // X-Air verified OSC scheme (XAir scene + readback against MR18):
+    //   /ch/NN/mix/MM/level  (NN channel 1..18; MM send/bus 1..8; float normalized 0..1)
+    //   /bus/N/mix/fader     (N bus 1..6; float normalized X-Air level 0..1)
+    //   /bus/N/config/name   (N bus 1..6; string real name)
+    //   /fxsend/N/mix/fader  (N FXSnd 1..2; float normalized X-Air level 0..1)
+    //   /fxsend/N/config/name(N FXSnd 1..2; string real name)
+    void sendChannelMonitorSend (int ch, int targetOneBased, float value)
+    {
+        const int source = juce::jlimit (0, kNumChannels - 1, ch);
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        const String mix = String (target).paddedLeft ('0', 2);
+        OSCMessage m (OSCAddressPattern (path (source, "mix/" + mix + "/level")));
+        m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
+        send (m);
+    }
+
+    void sendMonitorBusVolume (int targetOneBased, float value)
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        juce::String address;
+
+        if (target <= 6)
+            address = "/bus/" + String (target) + "/mix/fader";
+        else
+            address = "/fxsend/" + String (target - 6) + "/mix/fader";
+
+        OSCMessage m ((OSCAddressPattern (address)));
+        m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
+        send (m);
+    }
+
+    void queryMonitorBus (int targetOneBased)
+    {
+        if (! active)
+            return;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        const String mix = String (target).paddedLeft ('0', 2);
+
+        if (target <= 6)
+        {
+            const String targetToken = String (target);
+            sendQuery ("/bus/" + targetToken + "/config/name");
+            sendQuery ("/bus/" + targetToken + "/mix/fader");
+        }
+        else
+        {
+            const String fx = String (target - 6);
+            sendQuery ("/fxsend/" + fx + "/config/name");
+            sendQuery ("/fxsend/" + fx + "/mix/fader");
+        }
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            sendQuery (path (ch, "mix/" + mix + "/level"));
+    }
+
+    void queryMonitorBusNames()
+    {
+        if (! active)
+            return;
+
+        for (int bus = 1; bus <= 6; ++bus)
+            sendQuery ("/bus/" + String (bus) + "/config/name");
+        sendQuery ("/fxsend/1/config/name");
+        sendQuery ("/fxsend/2/config/name");
+    }
+
+    float getChannelMonitorSendLevel (int ch, int targetOneBased) const
+    {
+        if (ch < 0 || ch >= kNumChannels)
+            return 0.0f;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased) - 1;
+        return channelSendLevels[(size_t) target][(size_t) ch];
+    }
+
+    float getMonitorBusVolume (int targetOneBased) const
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased) - 1;
+        return busVolumes[(size_t) target];
+    }
+
+    String getMonitorBusName (int targetOneBased) const
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased) - 1;
+        return busNames[(size_t) target];
+    }
+
+    bool connect (const String& ip)
+    {
+        disconnect();
+
+        socket = std::make_unique<DatagramSocket> (false);
+
+        if (! socket->bindToPort (0)
+             || ! sender.connectToSocket (*socket, ip, 10024))
+        {
+            socket.reset();
+            return false;
+        }
+
+        if (! receiver.connectToSocket (*socket))
+        {
+            sender.disconnect();
+            socket.reset();
+            return false;
+        }
+
+        receiver.addListener (this);
+        active = true;
+        timedOut = false;
+        connectionLostFired = false;
+        ticks = 0;
+        ticksSinceReply = 0;
+        queryIndex = 0;
+        sendQuery ("/xinfo");
+        startTimer (50);
+
+        // Estado do master LR (posição real do fader).
+        sendQuery ("/lr/mix/fader");
+        sendQuery ("/lr/mix/on");
+
+        // Reaplica a fonte USB/ANL de cada canal: o que foi decidido enquanto
+        // o link estava caído pode não ter chegado à mesa (send() descarta
+        // quando !active, e o estado local já tinha mudado).
+        for (int i = 0; i < kNumChannels; ++i)
+            sendUsbSource (i, session[i].usb);
+        session.sendChangeMessage();
+        return true;
+    }
+
+    void disconnect()
+    {
+        stopTimer();
+
+        if (active)
+        {
+            receiver.removeListener (this);
+            receiver.disconnect();
+            sender.disconnect();
+        }
+
+        socket.reset();
+        active = false;
+        timedOut = false;
+        pending.clear();
+        pendingPos = 0;
+        setConnected (false);
+    }
+
+    void sendFader (int ch, float value)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, "mix/fader")));
+        m.addFloat32 (value);
+        send (m);
+    }
+
+    void sendMute (int ch, bool muted)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, "mix/on")));
+        m.addInt32 (muted ? 0 : 1);   // na X Air, "on" = 1 significa canal ligado (sem mute)
+        send (m);
+    }
+
+    // Fader principal (Main LR), escala normalizada da X Air (0..1; 0.75 = 0 dB).
+    void sendMainFader (float value)
+    {
+        OSCMessage m (OSCAddressPattern ("/lr/mix/fader"));
+        m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
+        send (m);
+    }
+
+    // Grupo de mute NATIVO (X Air `Parameters.txt`): /config/mute/1..4 i 0-1
+    void sendMuteGroup (int group, bool on)
+    {
+        OSCMessage m (OSCAddressPattern ("/config/mute/" + String (juce::jlimit (1, 4, group + 1))));
+        m.addInt32 (on ? 1 : 0);   // Mutegroup Off=0/On=1
+        send (m);
+    }
+
+    // Bus mute (X Air /bus/N/mix/on)
+    void sendBusMute (int bus, bool muted)
+    {
+        OSCMessage m (OSCAddressPattern ("/bus/" + String (juce::jlimit (1, 6, bus + 1)) + "/mix/on"));
+        m.addInt32 (muted ? 0 : 1);
+        send (m);
+    }
+    // FX send mute (/fxsend/N/mix/on). FX em si /fx/N não tem mute.
+    void sendFxSendMute (int fxsend, bool muted)
+    {
+        OSCMessage m (OSCAddressPattern ("/fxsend/" + String (juce::jlimit (1, 4, fxsend + 1)) + "/mix/on"));
+        m.addInt32 (muted ? 0 : 1);
+        send (m);
+    }
+    // DCA (/dca/N/on) Off=0/On=1. NOTA X Air: DCA "on" inverso? verificar mesa.
+    void sendDcaOn (int dca, bool on)
+    {
+        OSCMessage m (OSCAddressPattern ("/dca/" + String (juce::jlimit (1, 4, dca + 1)) + "/on"));
+        m.addInt32 (on ? 1 : 0);
+        send (m);
+    }
+
+    // Membership canal -> mutegroup bitmask `%0000`. (bit order não verificado na mesa!)
+    void sendMuteGroupAssign (int ch, int mask)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, "grp/mute")));
+        m.addInt32 (mask);
+        send (m);
+    }
+
+    void sendSolo (int ch, bool on)
+    {
+        // MR18/X-Air verificado na mesa real (fw 1.26): solo por canal e
+        // /-stat/solosw/NN. A mesa so aceita a escrita como FLOAT (1.0/0.0);
+        // como int ela ignora em silencio. (/ch/NN/solo nao existe.)
+        const int c = juce::jlimit (0, kNumChannels - 1, ch);
+        const OSCAddressPattern addr ("/-stat/solosw/" + String (c + 1).paddedLeft ('0', 2));
+
+        OSCMessage mf (addr);
+        mf.addFloat32 (on ? 1.0f : 0.0f);
+        send (mf);
+
+        OSCMessage mi (addr);
+        mi.addInt32 (on ? 1 : 0);   // reforco p/ firmware que aceite int (mesmo valor, inofensivo)
+        send (mi);
+    }
+
+    void sendName (int ch, const String& name)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, "config/name")));
+        m.addString (name.substring (0, 12));
+        send (m);
+    }
+
+    void sendUsbSource (int ch, bool usb)
+    {
+        OSCMessage m (OSCAddressPattern (String::formatted (String (kSourceAddressFormat), ch + 1)));
+        m.addInt32 (usb ? 1 : 0);
+        send (m);
+    }
+
+    // Envia um parâmetro do canal (ganho, gate, compressor, EQ...) em valor real.
+    void sendParam (int ch, int id, double value)
+    {
+        const auto& d = paramDef (id);
+
+        if (d.headamp && ch >= 16)
+            return;   // canais 17/18 Aux; sem pré-amplificador; único estéreo
+
+        OSCMessage m (OSCAddressPattern (paramAddress (ch, id)));
+
+        if (d.conv == Conv::Int)
+            m.addInt32 ((int) std::lround (value));
+        else
+            m.addFloat32 (toOsc01 (d, value));
+
+        send (m);
+    }
+
+    // Pede à mesa os valores atuais de todos os parâmetros de um canal.
+    void requestChannel (int ch)
+    {
+        if (! active)
+            return;
+
+        pending.clear();
+        pendingPos = 0;
+
+        for (int id = 0; id < kNumParams; ++id)
+            if (! (paramDef (id).headamp && ch >= 16))
+                pending.push_back (paramAddress (ch, id));
+    }
+
+private:
+    static String path (int ch, const String& tail)
+    {
+        return "/ch/" + String (ch + 1).paddedLeft ('0', 2) + "/" + tail;
+    }
+
+    void send (const OSCMessage& m)
+    {
+        if (! active)
+            return;
+
+        sender.send (m);
+
+        if (onLog)
+        {
+            String text = "OSC > " + m.getAddressPattern().toString();
+
+            for (auto& arg : m)
+            {
+                if (arg.isFloat32())      text << " " << String (arg.getFloat32(), 3);
+                else if (arg.isInt32())   text << " " << arg.getInt32();
+                else if (arg.isString())  text << " " << arg.getString();
+            }
+
+            onLog (text);
+        }
+    }
+
+    void sendQuery (const String& address)
+    {
+        if (! active)
+            return;
+
+        sender.send (OSCMessage (OSCAddressPattern (address)));
+    }
+
+    void setConnected (bool c)
+    {
+        if (connected == c && session.oscConnected == c)
+            return;
+
+        connected = c;
+        session.oscConnected = c;
+        session.sendChangeMessage();
+    }
+
+    void timerCallback() override
+    {
+        ++ticks;
+
+        // Nos primeiros instantes, pergunta nome, cor, fader e mute de cada canal (um canal por vez)
+        if (queryIndex < kNumChannels)
+        {
+            sendQuery (path (queryIndex, "config/name"));
+            sendQuery (path (queryIndex, "config/color"));   // cor do canal na mesa (X Air 0..15)
+            sendQuery (path (queryIndex, "mix/fader"));
+            sendQuery (path (queryIndex, "mix/on"));
+            sendQuery ("/-stat/solosw/" + String (queryIndex + 1).paddedLeft ('0', 2));
+            sendQuery (path (queryIndex, "dyn/on"));
+
+            if (queryIndex < 16)
+                sendQuery ("/headamp/" + String (queryIndex + 1).paddedLeft ('0', 2) + "/gain");
+
+            ++queryIndex;
+        }
+
+        // Fila de perguntas sobre os parâmetros do canal selecionado
+        for (int k = 0; k < 6 && pendingPos < pending.size(); ++k)
+            sendQuery (pending[pendingPos++]);
+
+        if (pendingPos >= pending.size())
+        {
+            pending.clear();
+            pendingPos = 0;
+        }
+
+        // Varredura de solo/comp: 1 canal por ciclo (a cada 0,5 s; ciclo completo
+        // cobre os 18 canais). Evita flood de queries na mesa.
+        if (ticks % 10 == 0)
+        {
+            sendQuery ("/-stat/solosw/" + String (soloSweepIndex + 1).paddedLeft ('0', 2));
+            sendQuery (path (soloSweepIndex, "dyn/on"));
+            soloSweepIndex = (soloSweepIndex + 1) % kNumChannels;
+        }
+
+        // A mesa só avisa mudanças enquanto recebe /xremote (renovar a cada poucos segundos)
+        if (ticks % 160 == 1)
+            sendQuery ("/xremote");
+
+        // Heartbeat ativo: mesa ociosa não pode ser confundida com mesa sumiu.
+        // `/xinfo` responde sem depender de mudanças de canal. Quando
+        // desconectado, tenta reacordar; quando conectado, renova a liveness.
+        constexpr int heartbeatTicks = 30;       // ~1,5 s @ 50 ms
+        if (ticks % heartbeatTicks == 0)
+            sendQuery ("/xinfo");
+
+        // Liveness: 6 s sem NENHUMA resposta = mesa sumiu; mais folga que
+        // heartbeat periódico, evita piscar numa mesa conectada porém ociosa.
+        constexpr int replyTimeoutTicks = 120;   // ~6 s @ 50 ms
+        if (++ticksSinceReply >= replyTimeoutTicks && ! timedOut)
+        {
+            timedOut = true;
+
+            if (connected)
+                setConnected (false);
+
+            session.sendChangeMessage();
+        }
+
+        // 0.3.1: avisa quando a mesa para de responder (uma vez por queda)
+        if (timedOut && ! connectionLostFired)
+        {
+            connectionLostFired = true;
+
+            if (onConnectionLost != nullptr)
+                onConnectionLost();
+        }
+    }
+
+    void oscMessageReceived (const OSCMessage& m) override
+    {
+        ticksSinceReply = 0;   // qualquer pacote prova que a mesa está viva
+        const auto address = m.getAddressPattern().toString();
+
+        if (address == "/xinfo" || address == "/info")
+        {
+            timedOut = false;
+            connectionLostFired = false;
+            setConnected (true);
+            return;
+        }
+
+        // Master LR: fader/on reais.
+        if (address == "/lr/mix/fader" && m.size() >= 1 && m[0].isFloat32())
+        {
+            mainFader = juce::jlimit (0.0f, 1.0f, m[0].getFloat32());
+            timedOut = false;
+            connectionLostFired = false;
+            setConnected (true);
+            session.sendChangeMessage();
+            return;
+        }
+
+        if (address == "/lr/mix/on" && m.size() >= 1 && m[0].isInt32())
+        {
+            mainMuted = (m[0].getInt32() == 0);
+            session.sendChangeMessage();
+            return;
+        }
+
+        // Solo por canal: /ch/NN/solo  (valor 0=off, 1=on)
+        if (address.startsWith ("/ch/") && address.endsWith ("/solo") && m.size() >= 1 && m[0].isInt32())
+        {
+            auto chParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "ch","01","solo"
+            if (chParts.size() >= 2 && chParts[0] == "ch")
+            {
+                int ch = chParts[1].getIntValue() - 1;   // 1-based -> 0-based
+                if (ch >= 0 && ch < kNumChannels)
+                {
+                    bool on = m[0].getInt32() != 0;
+                    session[ch].solo = on;
+                    session.sendChangeMessage();
+                }
+            }
+            return;
+        }
+
+        // Solo por canal empurrado pela mesa: /-stat/solosw/NN (valor 0/1).
+        if (address.startsWith ("/-stat/solosw/") && m.size() >= 1 && m[0].isInt32())
+        {
+            auto stParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "-stat","solosw","01"
+            if (stParts.size() >= 3 && stParts[0] == "-stat" && stParts[1] == "solosw" && stParts[2].length() <= 6)
+            {
+                const int ch = stParts[2].getIntValue() - 1;
+                if (ch >= 0 && ch < kNumChannels)
+                {
+                    session[ch].solo = m[0].getInt32() != 0;
+                    session.sendChangeMessage();
+                }
+            }
+            return;
+        }
+
+        // Fader individual do canal: /ch/NN/mix/fader
+        if (address.startsWith ("/ch/") && address.endsWith ("/mix/fader") && m.size() >= 1 && m[0].isFloat32())
+        {
+            auto chParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "ch","01","mix","fader"
+            if (chParts.size() >= 2 && chParts[0] == "ch")
+            {
+                int ch = chParts[1].getIntValue() - 1;   // 1-based -> 0-based
+                if (ch >= 0 && ch < kNumChannels)
+                {
+                    session[ch].fader = juce::jlimit (0.0f, 1.0f, m[0].getFloat32());
+                    session.sendChangeMessage();
+                }
+            }
+            return;
+        }
+
+        // Mute individual do canal: /ch/NN/mix/on
+        if (address.startsWith ("/ch/") && address.endsWith ("/mix/on") && m.size() >= 1 && m[0].isInt32())
+        {
+            auto chParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "ch","01","mix","on"
+            if (chParts.size() >= 2 && chParts[0] == "ch")
+            {
+                int ch = chParts[1].getIntValue() - 1;   // 1-based -> 0-based
+                if (ch >= 0 && ch < kNumChannels)
+                {
+                    session[ch].muted = (m[0].getInt32() == 0);   // "on"=1 means unmuted in X Air
+                    session.sendChangeMessage();
+                }
+            }
+            return;
+        }
+
+        if (m.size() < 1)
+            return;
+
+        // Parâmetros do canal (ganho, gate, compressor, EQ...)
+        int pch = -1;
+        const int pid = paramFromAddress (address, pch);
+
+        if (pid >= 0)
+        {
+            const auto& d = paramDef (pid);
+            double value = 0.0;
+
+            if (d.conv == Conv::Int)
+            {
+                if (m[0].isInt32())        value = m[0].getInt32();
+                else if (m[0].isFloat32()) value = m[0].getFloat32();
+                else return;
+
+                value = juce::jlimit (d.lo, d.hi, value);   // Int fora da faixa não entra
+            }
+            else
+            {
+                if (! m[0].isFloat32()) return;
+                value = fromOsc01 (d, m[0].getFloat32());
+            }
+
+            if (! (value == value))   // NaN de pacote spoofado não vira parâmetro
+                return;
+
+            session[pch].p[(size_t) pid] = value;
+            timedOut = false;
+            connectionLostFired = false;
+            setConnected (true);
+            session.sendChangeMessage();
+            return;
+        }
+
+        // FXSnd real: /fxsend/N/config/name + /fxsend/N/mix/fader (N=1..2; targets 7..8)
+        if (address.startsWith ("/fxsend/"))
+        {
+            auto fxParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "fxsend","1","mix","fader"
+
+            if (fxParts.size() < 4 || fxParts[0] != "fxsend")
+                return;
+            if (fxParts[1].length() > 6)
+                return;
+
+            const int slot = juce::jlimit (1, 2, fxParts[1].getIntValue());
+            const int target = 6 + slot - 1;   // FXSnd1 target 7; FXSnd2 target 8
+            bool fxChanged = false;
+
+            if (fxParts[2] == "config" && fxParts[3] == "name" && m[0].isString())
+            {
+                busNames[(size_t) target] = m[0].getString();
+                fxChanged = true;
+            }
+            else if (fxParts[2] == "mix" && fxParts[3] == "fader" && m[0].isFloat32())
+            {
+                const float fv = m[0].getFloat32();
+                if (fv == fv)
+                {
+                    busVolumes[(size_t) target] = juce::jlimit (0.0f, 1.0f, fv);
+                    fxChanged = true;
+                }
+            }
+
+            if (fxChanged)
+            {
+                timedOut = false;
+                connectionLostFired = false;
+                setConnected (true);
+                session.sendChangeMessage();
+            }
+            return;
+        }
+
+        // Bus real: /bus/N/config/name + /bus/N/mix/fader
+        if (address.startsWith ("/bus/"))
+        {
+            auto busParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "bus","1","mix","fader"
+
+            if (busParts.size() < 4 || busParts[0] != "bus")
+                return;
+            if (busParts[1].length() > 6)
+                return;   // token absurdo: atoi estouraria signed (UB)
+
+            const int bus = juce::jlimit (1, 6, busParts[1].getIntValue()) - 1;
+            bool busChanged = false;
+
+            if (busParts[2] == "config" && busParts[3] == "name" && m[0].isString())
+            {
+                busNames[(size_t) bus] = m[0].getString();
+                busChanged = true;
+            }
+            else if (busParts[2] == "mix" && busParts[3] == "fader" && m[0].isFloat32())
+            {
+                const float fv = m[0].getFloat32();
+                if (fv == fv)
+                {
+                    busVolumes[(size_t) bus] = juce::jlimit (0.0f, 1.0f, fv);
+                    busChanged = true;
+                }
+            }
+
+            if (busChanged)
+            {
+                timedOut = false;
+                connectionLostFired = false;
+                setConnected (true);
+                session.sendChangeMessage();
+            }
+            return;
+        }
+
+        // Nome, fader e mute do canal + per-channel send levels
+        if (! address.startsWith ("/ch/"))
+            return;
+
+        auto parts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "ch","01","mix","fader"
+
+        if (parts.size() < 4)
+            return;
+
+        if (parts[1].length() > 6)
+            return;   // token absurdo: atoi estouraria signed (UB)
+
+        const int ch = parts[1].getIntValue() - 1;
+
+        if (ch < 0 || ch >= kNumChannels)
+            return;
+
+        const auto kind = parts[2] + "/" + parts[3];
+        bool changed = false;
+
+        // Send level canal -> Bus/AUX: /ch/NN/mix/MM/level (MM=1..6; normalized 0..1)
+        if (parts.size() >= 5 && parts[2] == "mix" && parts[4] == "level"
+            && parts[3].length() <= 6 && m[0].isFloat32())
+        {
+            const int bus = juce::jlimit (1, kMonitorTargets, parts[3].getIntValue()) - 1;
+            const float sendLevel = m[0].getFloat32();
+
+            if (sendLevel == sendLevel)
+            {
+                channelSendLevels[(size_t) bus][(size_t) ch] = juce::jlimit (0.0f, 1.0f, sendLevel);
+                changed = true;
+            }
+        }
+        else if (kind == "mix/fader" && m[0].isFloat32())
+        {
+            const float fv = m[0].getFloat32();
+
+            if (fv == fv)   // ignora NaN; satura na faixa do fader
+            {
+                session[ch].fader = juce::jlimit (0.0f, 1.0f, fv);
+                changed = true;
+            }
+        }
+        else if (kind == "mix/on" && m[0].isInt32())
+        {
+            session[ch].muted = (m[0].getInt32() == 0);
+            changed = true;
+        }
+        else if (kind == "config/name" && m[0].isString())
+        {
+            auto n = m[0].getString();
+            session[ch].name = n.isEmpty() ? "Canal " + String (ch + 1) : n;
+            changed = true;
+        }
+        else if (kind == "config/color" && m[0].isInt32())
+        {
+            session[ch].color = juce::jlimit (0, 15, m[0].getInt32());   // X Air 0..15
+            changed = true;
+        }
+
+        if (changed)
+        {
+            timedOut = false;
+            connectionLostFired = false;
+            setConnected (true);
+            session.sendChangeMessage();
+        }
+    }
+
+    Session& session;
+    std::unique_ptr<DatagramSocket> socket;
+    OSCSender sender;
+    OSCReceiver receiver;
+    bool active = false, connected = false, timedOut = false, connectionLostFired = false;
+    int ticks = 0, queryIndex = 0, soloSweepIndex = 0;
+    int ticksSinceReply = 0;   // ticks (50 ms) desde a última resposta da mesa
+    std::vector<String> pending;
+    size_t pendingPos = 0;
+
+    std::array<std::array<float, kNumChannels>, kMonitorTargets> channelSendLevels {};
+    std::array<float, kMonitorTargets> busVolumes {};
+    std::array<String, kMonitorTargets> busNames {};
+    float mainFader = 0.75f;   // LR (0..1, escala X Air)
+    bool mainMuted = false;
+
+public:
+    float getMainFader() const { return mainFader; }
+    void setMainFader (float v) { mainFader = juce::jlimit (0.0f, 1.0f, v); }
+    bool isMainMuted() const  { return mainMuted; }
+};

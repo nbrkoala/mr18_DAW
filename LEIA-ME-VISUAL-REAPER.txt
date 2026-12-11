@@ -1,0 +1,26 @@
+MR18 DAW 0.3.1 - ajustes de visual e de tempo real
+===================================================
+Substitua estes arquivos em Source/ (faça backup dos originais):
+  ArrangeView.h   PluginsPanel.h   Player.h
+Compile normalmente:  cmake --build build -j4
+
+1) Visual estilo Reaper (ArrangeView.h) - só pintura e cores
+- Paleta cinza; itens com a cor da faixa; régua em duas linhas (tempo e compassos).
+
+2) Tempo real com buffer de 32/64 amostras (Player.h)
+- Proteção contra denormais no callback de áudio (ScopedNoDenormals).
+- A trava do áudio não é mais segurada durante getStateInformation / setStateInformation
+  nem durante leitura/escrita de disco (salvar cadeias, copiar cadeia, presets). Antes,
+  fechar a janela de um plugin salvava todas as cadeias com a trava presa, e a thread
+  de áudio pulava blocos (silêncio). Agora a trava só protege a cópia de ponteiros.
+- Novos: chainLatencyMs(ch) e bufferMs().
+
+3) PluginsPanel.h
+- O título da cadeia mostra "[Latência: x ms | buffer: y ms]" do canal selecionado.
+
+4) Limpeza: comentários com `nOut` repetido removidos (ArrangeView.h e Player.h).
+
+Observações
+- Nada foi compilado aqui. Se der erro, mande a mensagem.
+- Suposição do código: as cadeias de plugins só mudam na thread da interface (é o caso hoje).
+- Não alterei addPlugin nem os pontos em que a trava já era curta.

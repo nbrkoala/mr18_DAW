@@ -1,0 +1,45 @@
+# Build + package outputs
+build/
+build-*/
+dist-*/
+*.app
+*.dmg
+*.zip
+*.mr18
+*.mr18.tmp
+*.mr18.bak
+*.mr18.bak.prev
+*.mr18.autosave
+*.mr18.snapshots
+*.tmp
+*.autosave
+*.bak
+*.bak2
+*.bak.prev
+*.env
+.env
+*.pem
+*.p12
+*.pfx
+.DS_Store
+
+# macOS
+.DS_Store
+__MACOSX/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs + tests temporary
+*.log
+/tmp/
+
+# Source packages generated locally
+MR18-DAW-*.zip
+MR18-DAW-*.sha256
+
+# Local models can be regenerated / downloaded; uncomment for source repo policy
+Source/Models/*.onnx

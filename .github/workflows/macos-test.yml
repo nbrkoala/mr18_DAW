@@ -1,0 +1,22 @@
+name: macOS test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  macos-warning-free:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: CMake configure + clean build + tests
+        run: |
+          cmake -S . -B build-ci -G Xcode -DMR18_BUILD_TESTS=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build-ci --config Release --parallel 2 2>&1 | tee /tmp/mr18-build.log
+          if grep -E 'warning:' /tmp/mr18-build.log; then echo 'Warnings found'; exit 1; fi
+          ctest --test-dir build-ci --output-on-failure -C Release
+      - name: Package
+        run: |
+          BUILD_DIR="$GITHUB_WORKSPACE/build-ci" bash scripts/package-macos-test.sh

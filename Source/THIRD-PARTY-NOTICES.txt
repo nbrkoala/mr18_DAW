@@ -1,0 +1,124 @@
+MR18 DAW — avisos de terceiros (terceiros / third-party notices)
+==================================================================
+
+Este aplicativo inclui os seguintes componentes de terceiros, sob as
+licenças abaixo. Os textos integrais das licenças acompanham os projetos
+citados; aqui ficam os resumos e as atribuições exigidas.
+
+1) ONNX Runtime 1.19.2 (Microsoft)
+   - Licença: MIT License
+   - Copyright (c) Microsoft Corporation.
+   - Projeto: https://github.com/microsoft/onnxruntime
+   - Distribuído neste app como libonnxruntime.1.19.2.dylib (universal:
+     Intel x86_64 + Apple Silicon arm64), para macOS 11 ou posterior.
+
+2) Modelo HT-Demucs 6s em ONNX (exportação StemSplit do Demucs / Meta AI)
+   - Arquivo: htdemucs_6s_fp16weights.onnx (weights em fp16, grafo exportado)
+   - Licença do modelo e da exportação: MIT License
+   - Modelo original: Demucs (facebookresearch/demucs), Meta Platforms, Inc.
+   - Exportação ONNX: StemSplitio/htdemucs-6s-onnx (MIT;Copyright (c) 2026 StemSplit)
+   - O modelo separa bateria, baixo, outros, voz, guitarra e piano.
+   - Cite o trabalho original se publicar resultados:
+     Rouard, S., Massa, F. & D'efossez, A. (2023). "Hybrid Transformers for
+     Music Source Separation". ICASSP 2023.
+
+3) JUCE 7.0.12
+   - Licença: conforme os termos do projeto JUCE utilizados na compilação.
+
+Resumo da MIT License (ONNX Runtime, Demucs e exportação StemSplit):
+É concedida, gratuitamente, permissão a qualquer pessoa que obtenha uma
+cópia deste software e dos arquivos de documentação associados ("o Software")
+para lidar com o Software sem restrições, incluindo, sem limitação, os
+direitos de usar, copiar, modificar, fundir, publicar, distribuir, sublicenciar
+e/ou vender cópias do Software, e permitir que pessoas a quem o Software é
+fornecido o façam, sujeitas às seguintes condições:
+O aviso de copyright acima e este aviso de permissão devem ser incluídos em
+todas as cópias ou partes substanciais do Software.
+O SOFTWARE É FORNECIDO "COMO ESTÁ", SEM GARANTIA DE QUALQUER TIPO, expressa
+ou implícita, incluindo, mas não se limitando a garantias de comercialização,
+adequação a um fim específico e não violação. Em nenhuma hipótese os autores
+ou detentores de copyright serão responsáveis por qualquer reivindicação,
+danos ou outra responsabilidade, contratual ou não, decorrente de ou em
+conexão com o Software ou com o uso ou outras negociações no Software.
+
+================================================================================
+Beat This! + Beat This C++ (MIT)
+================================================================================
+Beat This! accurate and generalizable beat tracking:
+  https://github.com/CPJKU/beat_this
+  Original paper: ISMIR 2024, Johannes Kepler University Linz.
+  Model checkpoint used: final0 / beat_this.onnx (MIT), converted for ONNX Runtime.
+
+C++ port / adapted preprocessing + post-processing:
+  https://github.com/mosynthkey/beat_this_cpp
+  Copyright (c) 2025 Masaki Ono / Melissa Audio.
+
+Beat This! (MIT)
+Copyright for Beat This! / original model: Johannes Kepler University Linz.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+C++ port MIT license (full text):
+MIT License
+
+Copyright (c) 2025 Masaki Ono / Melissa Audio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+================================================================================
+PocketFFT (BSD 3-Clause)
+================================================================================
+Copyright (C) 2010-2018 Max-Planck-Society
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+* Neither the name of the copyright holder nor the names of its contributors may
+  be used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
