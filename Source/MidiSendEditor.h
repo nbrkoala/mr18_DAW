@@ -17,10 +17,12 @@ public:
     MidiSendEditor (MidiRouter& routerIn,
                     const juce::String& outputIdIn,
                     int midiChannelIn,
-                    std::vector<Project::MidiEvent>& messagesIn,
-                    std::function<void ()> onChangedIn)
+                    std::vector<Project::MidiEvent> messagesIn,
+                    std::function<void (const std::vector<Project::MidiEvent>&)> onApplyIn,
+                    double defaultTimeSecIn = 0.0)
         : router (routerIn), outputId (outputIdIn), midiChannel (juce::jlimit (1, 16, midiChannelIn)),
-          messages (messagesIn), onChanged (std::move (onChangedIn))
+          messages (std::move (messagesIn)), onApply (std::move (onApplyIn)),
+          defaultTimeSec (defaultTimeSecIn)
     {
         setSize (700, 420);
 
@@ -62,7 +64,13 @@ public:
         extraEditor.setInputRestrictions (0, "0123456789.,");
         addAndMakeVisible (extraEditor);
 
+        timeEditor.setText (juce::String (defaultTimeSec, 6), juce::dontSendNotification);
+        timeEditor.setInputRestrictions (0, "0123456789.,");
+        timeEditor.setTooltip (juce::String::fromUTF8 ("Posição na timeline (s)"));
+        addAndMakeVisible (timeEditor);
+
         addLabel (typeLabel, juce::String::fromUTF8 ("Tipo"));
+        addLabel (timeLabel, juce::String::fromUTF8 ("Tempo (s)"));
         addLabel (channelLabel, juce::String::fromUTF8 ("Canal"));
         addLabel (data1Label, "Data 1");
         addLabel (data2Label, "Data 2");
@@ -81,8 +89,7 @@ public:
         closeButton.setButtonText (juce::String::fromUTF8 ("Fechar"));
         closeButton.onClick = [this]
         {
-            if (auto* dw = findParentComponentOfClass<juce::DialogWindow>())
-                dw->exitModalState (0);
+            if (onClose) onClose();
         };
 
         addAndMakeVisible (sendButton);
@@ -98,6 +105,24 @@ public:
         addAndMakeVisible (info);
 
         updateLabels();
+
+        // Se abriu na posição do playhead, seleciona a mensagem mais próxima (≤0,1 s).
+        if (defaultTimeSec > 0.0 && ! messages.empty())
+        {
+            int best = -1;
+            double bestDelta = 0.1;
+            for (int i = 0; i < (int) messages.size(); ++i)
+            {
+                const double delta = std::abs (messages[(size_t) i].timeSec - defaultTimeSec);
+                if (delta <= bestDelta) { bestDelta = delta; best = i; }
+            }
+            if (best >= 0)
+            {
+                selected = best;
+                list.selectRow (best);
+                loadSelectedToForm();
+            }
+        }
     }
 
     ~MidiSendEditor() override {}
@@ -149,6 +174,7 @@ public:
         };
 
         formRow (typeLabel, typeBox);
+        formRow (timeLabel, timeEditor);
         formRow (channelLabel, channelEditor);
 
         {
@@ -190,7 +216,8 @@ private:
     static juce::String describeEvent (const Project::MidiEvent& e)
     {
         juce::String s;
-        s << typeName (e.type).paddedRight (' ', 14)
+        s << "[" << juce::String (e.timeSec, 3) << "s] "
+          << typeName (e.type).paddedRight (' ', 14)
           << " ch" << e.channel;
 
         switch (e.type)
@@ -269,6 +296,7 @@ private:
         int commandId = e.type + 1;
         if (commandId < 1 || commandId > 8) commandId = 3;
         typeBox.setSelectedId (commandId, juce::dontSendNotification);
+        timeEditor.setText (juce::String (e.timeSec, 6), juce::dontSendNotification);
         channelEditor.setText (juce::String (e.channel), juce::dontSendNotification);
         data1Editor.setText (juce::String (e.data1), juce::dontSendNotification);
         data2Editor.setText (juce::String (e.data2), juce::dontSendNotification);
@@ -303,7 +331,7 @@ private:
     Project::MidiEvent baseEventFromForm() const
     {
         Project::MidiEvent ev;
-        ev.timeSec = 0.0;   // mensagens de envio não têm tempo de projeto
+        ev.timeSec = doubleValue (const_cast<juce::TextEditor&> (timeEditor), 0.0, 1.0e9, defaultTimeSec);
         ev.channel = intValue (const_cast<juce::TextEditor&> (channelEditor), 1, 16, midiChannel);
         return ev;
     }
@@ -318,7 +346,7 @@ private:
 
         Project::MidiEvent ev;
         ev.track = 0;
-        ev.timeSec = 0.0;
+        ev.timeSec = baseEventFromForm().timeSec;
         ev.type = type;
         ev.channel = channel;
         ev.data1 = juce::jlimit (0, type == 4 ? 16383 : 127, data1);
@@ -344,7 +372,7 @@ private:
         const int type = command - 1;
         Project::MidiEvent ev;
         ev.track = 0;
-        ev.timeSec = 0.0;
+        ev.timeSec = baseEventFromForm().timeSec;
         ev.channel = baseEventFromForm().channel;
         ev.type = type;
         ev.data1 = intValue (const_cast<juce::TextEditor&> (data1Editor), 0, type == 4 ? 16383 : 127, 0);
@@ -443,7 +471,7 @@ private:
     {
         list.updateContent();
         list.repaint();
-        if (onChanged) onChanged();
+        if (onApply) onApply (messages);
     }
 
     static juce::String sysExToHex (const std::vector<juce::uint8>& bytes)
@@ -497,30 +525,38 @@ private:
     MidiRouter& router;
     juce::String outputId;
     int midiChannel;
-    std::vector<Project::MidiEvent>& messages;
-    std::function<void ()> onChanged;
+    std::vector<Project::MidiEvent> messages;   // cópia: escritas voltam via onApply
+    std::function<void (const std::vector<Project::MidiEvent>&)> onApply;
+    double defaultTimeSec = 0.0;
 
     int selected = -1;
 
+public:
+    std::function<void()> onClose;
+
+private:
     juce::Label title;
     juce::ListBox list;
     juce::ComboBox typeBox;
-    juce::TextEditor channelEditor, data1Editor, data2Editor, extraEditor;
-    juce::Label typeLabel, channelLabel, data1Label, data2Label, extraLabel, info;
+    juce::TextEditor timeEditor, channelEditor, data1Editor, data2Editor, extraEditor;
+    juce::Label typeLabel, timeLabel, channelLabel, data1Label, data2Label, extraLabel, info;
     juce::TextButton sendButton, addButton, updateButton, deleteButton, clearButton, closeButton;
 };
 
 //==============================================================================
-// Janela modal que hospeda o MidiSendEditor.
+// Janela flutuante que hospeda o MidiSendEditor.
+// Recebe uma CÓPIA das mensagens e devolve as alterações por callback: se a
+// faixa for apagada com a janela aberta, nada fica pendurado.
 class MidiSendEditorWindow : public juce::DialogWindow
 {
 public:
     MidiSendEditorWindow (MidiRouter& router,
                           const juce::String& outputId,
                           int midiChannel,
-                          std::vector<Project::MidiEvent>& messages,
-                          std::function<void ()> onChanged,
-                          juce::Component* owner)
+                          std::vector<Project::MidiEvent> messages,
+                          std::function<void (const std::vector<Project::MidiEvent>&)> onApply,
+                          juce::Component* owner,
+                          double defaultTimeSec = 0.0)
         : juce::DialogWindow (juce::String::fromUTF8 ("Mensagens MIDI de envio"),
                               juce::Colour (0xff232930),
                               true)   // escapeKeyTriggersCloseButton
@@ -529,7 +565,10 @@ public:
         setResizable (true, false);
         setResizeLimits (600, 400, 1200, 800);
 
-        auto* content = new MidiSendEditor (router, outputId, midiChannel, messages, onChanged);
+        auto* content = new MidiSendEditor (router, outputId, midiChannel,
+                                            std::move (messages), std::move (onApply),
+                                            defaultTimeSec);
+        content->onClose = [this] { delete this; };
         setContentOwned (content, true);
 
         centreAroundComponent (owner, 600, 420);
@@ -537,4 +576,6 @@ public:
     }
 
     ~MidiSendEditorWindow() override {}
+
+    void closeButtonPressed() override { delete this; }
 };

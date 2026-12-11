@@ -2414,6 +2414,48 @@ public:
         };
 
         arrange.onMidiRouting = [this] (int trackIndex) { showMidiRouting (trackIndex); };
+        arrange.onMidiSendRequest = [this] (int trackIndex, double atSec, int action)
+        {
+            if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
+                return;
+
+            auto& d = session.trackDefs[(size_t) trackIndex];
+
+            if (action == 3)   // apagar mensagens no playhead
+            {
+                const auto before = d.midiSendMessages.size();
+                d.midiSendMessages.erase (
+                    std::remove_if (d.midiSendMessages.begin(), d.midiSendMessages.end(),
+                                    [atSec] (const Project::MidiEvent& m)
+                                    { return std::abs (m.timeSec - atSec) <= 0.1; }),
+                    d.midiSendMessages.end());
+                if (d.midiSendMessages.size() != before)
+                {
+                    session.sendChangeMessage();
+                    arrange.repaint();
+                }
+                return;
+            }
+
+            if (d.midiOutputId.isEmpty())
+            {
+                status.setText (juce::String::fromUTF8 ("Faixa MIDI sem saída configurada (IO)."), dontSendNotification);
+                return;
+            }
+
+            const int idx = trackIndex;
+            (void) new MidiSendEditorWindow (player.getMidiRouter(), d.midiOutputId, d.midiChannel,
+                                             d.midiSendMessages,
+                                             [this, idx] (const std::vector<Project::MidiEvent>& updated)
+                                             {
+                                                 if (isPositiveAndBelow (idx, (int) session.trackDefs.size()))
+                                                 {
+                                                     session.trackDefs[(size_t) idx].midiSendMessages = updated;
+                                                     session.sendChangeMessage();
+                                                 }
+                                             },
+                                             &arrange, atSec);
+        };
 
         addAndMakeVisible (arrange);
         addAndMakeVisible (trackList);   // lista de faixas com suporte a mensagens MIDI de envio

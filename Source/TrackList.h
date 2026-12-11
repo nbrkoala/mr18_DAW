@@ -169,10 +169,21 @@ public:
         if (d.midiOutputId.isEmpty())
             return;
 
+        juce::Component::SafePointer<TrackRow> safeThis (this);
+        const int idx = index;
+
         (void) new MidiSendEditorWindow (*midiRouter, d.midiOutputId, d.midiChannel,
                                          d.midiSendMessages,
-                                         [this] { session.sendChangeMessage(); },
-                                         this);
+                                         [safeThis, idx] (const std::vector<Project::MidiEvent>& updated)
+                                         {
+                                             if (safeThis == nullptr
+                                                 || ! isPositiveAndBelow (idx, (int) safeThis->session.trackDefs.size()))
+                                                 return;
+
+                                             safeThis->session.trackDefs[(size_t) idx].midiSendMessages = updated;
+                                             safeThis->session.sendChangeMessage();
+                                         },
+                                         this, 0.0);
     }
 
     void paint (Graphics& g) override
@@ -295,7 +306,7 @@ public:
             for (int i = 0; i < 8; ++i)
             {
                 session.addTrackDef ("Faixa " + String (i + 1), i, i);
-                session.trackDefs[i].armed = true;
+                session.trackDefs[(size_t) i].armed = true;
             }
         }
 
@@ -355,14 +366,14 @@ public:
         for (size_t i = 0; i < session.trackDefs.size(); ++i)
         {
             auto* r = new TrackRow (session, osc, (int) i, formatManager, cache, midiRouter);
-            r->onRemoveTrack = [this, r] (TrackRow* rowToRemove)
+            r->onRemoveTrack = [this] (TrackRow* rowToRemove)
             {
                 int idxToRemove = -1;
-                for (size_t j = 0; j < rows.size(); ++j)
+                for (int j = 0; j < rows.size(); ++j)
                 {
                     if (rows[j] == rowToRemove)
                     {
-                        idxToRemove = (int) j;
+                        idxToRemove = j;
                         break;
                     }
                 }
@@ -422,7 +433,7 @@ private:
 
     void changeListenerCallback (ChangeBroadcaster*) override
     {
-        if (rows.size() != session.trackDefs.size())
+        if (rows.size() != (int) session.trackDefs.size())
         {
             rebuildRows();
             for (auto* r : rows)

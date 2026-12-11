@@ -429,6 +429,9 @@ public:
     std::function<void()> onProjectChanged;   // clipes alterados (mover/duplicar)
     std::function<void()> onBeforeEdit;       // snapshot p/ desfazer antes de editar faixas
     std::function<void (int)> onMidiRouting;  // abrir saída/entrada MIDI da faixa
+    // Clique direito na timeline sobre faixa MIDI: action 1=adicionar no playhead,
+    // 2=editar no playhead, 3=apagar no playhead, 4=abrir editor completo.
+    std::function<void (int trackIndex, double atSec, int action)> onMidiSendRequest;
     std::function<void (int)> onHeaderWidthChanged;  // largura do cabeçalho -> salvar nas Configurações
     std::function<void (int)> onRegionPlayRequested;   // duplo clique na sidebar: tocar só a região
     // Drop sobre a timeline: Main abre o diálogo de importação (escolha do
@@ -628,6 +631,7 @@ public:
     void reorganizeClipFileForRegion (int index);   // move arquivo p/ subpasta da região
     void deleteClip (int index);
     void showClipContextMenu (int clipIdx, const juce::MouseEvent& e);
+    void showMidiSendMenu (int trackIndex, const juce::MouseEvent& e);   // right-click em faixa MIDI na timeline
     void relinkClipFromDialog (int clipIdx);   // escolhe arquivo p/ clipe ausente
     void notifyProjectChanged();
     void beginEditGesture();   // snapshot de undo uma vez por gesto da timeline
@@ -1885,6 +1889,7 @@ inline ArrangeView::ArrangeView (Session& s, MR18Osc& o)
         const int clipIdx = hitTestClip (e.position.x, e.position.y);
 
         // botão direito no clipe: janela pequena com Apagar/Duplicar
+        // botão direito em área vazia de faixa MIDI: mensagens MIDI no playhead
         if (e.mods.isRightButtonDown() || e.mods.isPopupMenu())
         {
             if (clipIdx >= 0)
@@ -1901,6 +1906,13 @@ inline ArrangeView::ArrangeView (Session& s, MR18Osc& o)
 
                 showClipContextMenu (clipIdx, e);
                 timelineCanvas.repaint();
+            }
+            else
+            {
+                const int trackIdx = trackAtY ((int) e.position.y);
+                if (isPositiveAndBelow (trackIdx, (int) session.trackDefs.size())
+                    && session.trackDefs[(size_t) trackIdx].isMidi)
+                    showMidiSendMenu (trackIdx, e);
             }
             return;
         }
@@ -3672,6 +3684,48 @@ inline void ArrangeView::deleteSelectedTracks()
     rebuildHeaders(); rebuildBars(); updateCanvasSizes(); session.sendChangeMessage();
 }
 
+inline void ArrangeView::showMidiSendMenu (int trackIndex, const juce::MouseEvent& e)
+{
+    if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
+        return;
+
+    const auto& td = session.trackDefs[(size_t) trackIndex];
+    if (! td.isMidi)
+        return;
+
+    const double atSec = getPlayhead();
+
+    int countAtPlayhead = 0;
+    for (const auto& m : td.midiSendMessages)
+        if (std::abs (m.timeSec - atSec) <= 0.1)
+            ++countAtPlayhead;
+
+    auto screenPos = e.getScreenPosition();
+    auto opts = juce::PopupMenu::Options()
+                    .withTargetScreenArea (juce::Rectangle<int> (screenPos.x, screenPos.y, 1, 1))
+                    .withMousePosition();
+
+    juce::PopupMenu m;
+    m.addSectionHeader (juce::String::fromUTF8 ("MIDI: ") + td.name + "  @ " + juce::String (atSec, 3) + "s");
+    m.addItem (1, juce::String::fromUTF8 ("Adicionar mensagem no playhead..."));
+    if (countAtPlayhead > 0)
+    {
+        m.addItem (2, juce::String::fromUTF8 ("Editar mensagem no playhead..."));
+        m.addItem (3, countAtPlayhead == 1
+                         ? juce::String::fromUTF8 ("Apagar mensagem no playhead")
+                         : juce::String::fromUTF8 ("Apagar ") + juce::String (countAtPlayhead)
+                               + juce::String::fromUTF8 (" mensagens no playhead"));
+    }
+    m.addSeparator();
+    m.addItem (4, juce::String::fromUTF8 ("Abrir editor de mensagens..."));
+
+    m.showMenuAsync (opts, [this, trackIndex, atSec] (int result)
+    {
+        if (result > 0 && onMidiSendRequest)
+            onMidiSendRequest (trackIndex, atSec, result);
+    });
+}
+
 inline void ArrangeView::showTrackMenu (int trackIndex, const juce::MouseEvent& e)
 {
     // popup onde o cursor está
@@ -3751,6 +3805,7 @@ inline void ArrangeView::showTrackMenu (int trackIndex, const juce::MouseEvent& 
     {
         m.addSeparator();
         m.addItem (100, juce::String::fromUTF8 ("Saída/entrada MIDI..."));   // porta + canal + thru + teste
+        m.addItem (101, juce::String::fromUTF8 ("Mensagens MIDI de envio..."));   // editor no playhead
         m.addItem (5, juce::String::fromUTF8 ("Nova Track MIDI"));            // incluir faixa somente MIDI
     }
     else
@@ -3869,6 +3924,10 @@ inline void ArrangeView::showTrackMenu (int trackIndex, const juce::MouseEvent& 
             else if (result == 100)
             {
                 if (onMidiRouting) onMidiRouting (trackIndex);
+            }
+            else if (result == 101)
+            {
+                if (onMidiSendRequest) onMidiSendRequest (trackIndex, getPlayhead(), 4);
             }
             else if (result == 4 && ! metro)
             {
