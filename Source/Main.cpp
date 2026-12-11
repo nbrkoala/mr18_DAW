@@ -43,6 +43,7 @@
 #include "MidiRecorder.h"
 #include "Player.h"
 #include "ArrangeView.h"
+#include "TrackList.h"
 #include "MixerPanel.h"
 #include "MixerWebPanel.h"
 #include "ChannelPanel.h"
@@ -2415,6 +2416,7 @@ public:
         arrange.onMidiRouting = [this] (int trackIndex) { showMidiRouting (trackIndex); };
 
         addAndMakeVisible (arrange);
+        addAndMakeVisible (trackList);   // lista de faixas com suporte a mensagens MIDI de envio
         addChildComponent (mixer);   // visível só na guia Mixer
         mixer.setVisible (false);
         addChildComponent (mixerWeb);   // Mixer visual M AIR (HTML embutido)
@@ -3508,8 +3510,9 @@ public:
         }
 
         auto content = r;
-        // Arranjo integrado (cabeçalhos + timeline) na guia Gravação.
-        arrange.setBounds (r);
+        // Lista de faixas (com mensagens MIDI de envio) à esquerda + arranjo integrado à direita.
+        trackList.setBounds (content.removeFromLeft (280));
+        arrange.setBounds (content);
         mixer.setBounds (content);   // guia Mixer
         mixerWeb.setBounds (content);
         {
@@ -10112,6 +10115,7 @@ private:
     Player player { session, formatManager };
 
     ArrangeView arrange { session, osc };
+    TrackList trackList { session, osc, &player.getMidiRouter() };
     juce::TooltipWindow tooltipWindow { this, 700 };   // sem isto, setTooltip() não aparece (ex.: seta "lista das regiões")
     juce::UndoManager undoManager;   // editar desfazer/refazer
 

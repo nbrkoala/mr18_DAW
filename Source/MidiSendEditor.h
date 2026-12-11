@@ -1,0 +1,540 @@
+#pragma once
+
+#include "Session.h"
+#include "MidiRouter.h"
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <algorithm>
+#include <vector>
+#include <functional>
+
+//==============================================================================
+// Editor de mensagens MIDI de envio rápido para uma trilha MIDI.
+// Mostra na tela as mensagens configuradas e permite adicionar/editar/enviar/apagar cada uma.
+class MidiSendEditor : public juce::Component,
+                       private juce::ListBoxModel
+{
+public:
+    MidiSendEditor (MidiRouter& routerIn,
+                    const juce::String& outputIdIn,
+                    int midiChannelIn,
+                    std::vector<Project::MidiEvent>& messagesIn,
+                    std::function<void ()> onChangedIn)
+        : router (routerIn), outputId (outputIdIn), midiChannel (juce::jlimit (1, 16, midiChannelIn)),
+          messages (messagesIn), onChanged (std::move (onChangedIn))
+    {
+        setSize (700, 420);
+
+        title.setText (juce::String::fromUTF8 ("Mensagens MIDI de envio"), juce::dontSendNotification);
+        title.setFont (juce::Font (15.0f, juce::Font::bold));
+        addAndMakeVisible (title);
+
+        list.setModel (this);
+        list.setRowHeight (26);
+        list.setColour (juce::ListBox::backgroundColourId, juce::Colour (0xff242a30));
+        addAndMakeVisible (list);
+
+        // Formulário de edição
+        typeBox.addItem ("Note On", 1);
+        typeBox.addItem ("Note Off", 2);
+        typeBox.addItem ("Control Change", 3);
+        typeBox.addItem ("Program Change", 4);
+        typeBox.addItem ("Pitch Bend", 5);
+        typeBox.addItem ("Channel Pressure", 6);
+        typeBox.addItem ("Poly Pressure", 7);
+        typeBox.addItem ("SysEx", 8);
+        typeBox.setSelectedId (3, juce::dontSendNotification);
+        typeBox.onChange = [this] { updateLabels(); };
+        addAndMakeVisible (typeBox);
+
+        channelEditor.setText (juce::String (midiChannel), juce::dontSendNotification);
+        channelEditor.setInputRestrictions (2, "0123456789");
+        addAndMakeVisible (channelEditor);
+
+        data1Editor.setText ("7", juce::dontSendNotification);
+        data1Editor.setInputRestrictions (0, "0123456789.,");
+        addAndMakeVisible (data1Editor);
+
+        data2Editor.setText ("127", juce::dontSendNotification);
+        data2Editor.setInputRestrictions (0, "0123456789.,");
+        addAndMakeVisible (data2Editor);
+
+        extraEditor.setText ("0", juce::dontSendNotification);
+        extraEditor.setInputRestrictions (0, "0123456789.,");
+        addAndMakeVisible (extraEditor);
+
+        addLabel (typeLabel, juce::String::fromUTF8 ("Tipo"));
+        addLabel (channelLabel, juce::String::fromUTF8 ("Canal"));
+        addLabel (data1Label, "Data 1");
+        addLabel (data2Label, "Data 2");
+        addLabel (extraLabel, juce::String::fromUTF8 ("Extra"));
+
+        sendButton.setButtonText (juce::String::fromUTF8 ("Enviar agora"));
+        sendButton.onClick = [this] { sendSelected(); };
+        addButton.setButtonText (juce::String::fromUTF8 ("Adicionar"));
+        addButton.onClick = [this] { addFromForm(); };
+        updateButton.setButtonText (juce::String::fromUTF8 ("Atualizar"));
+        updateButton.onClick = [this] { updateSelected(); };
+        deleteButton.setButtonText (juce::String::fromUTF8 ("Apagar"));
+        deleteButton.onClick = [this] { deleteSelected(); };
+        clearButton.setButtonText (juce::String::fromUTF8 ("Limpar tudo"));
+        clearButton.onClick = [this] { clearAll(); };
+        closeButton.setButtonText (juce::String::fromUTF8 ("Fechar"));
+        closeButton.onClick = [this]
+        {
+            if (auto* dw = findParentComponentOfClass<juce::DialogWindow>())
+                dw->exitModalState (0);
+        };
+
+        addAndMakeVisible (sendButton);
+        addAndMakeVisible (addButton);
+        addAndMakeVisible (updateButton);
+        addAndMakeVisible (deleteButton);
+        addAndMakeVisible (clearButton);
+        addAndMakeVisible (closeButton);
+
+        info.setJustificationType (juce::Justification::topLeft);
+        info.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.7f));
+        info.setFont (juce::Font (11.0f));
+        addAndMakeVisible (info);
+
+        updateLabels();
+    }
+
+    ~MidiSendEditor() override {}
+
+    int getNumRows() override { return (int) messages.size(); }
+
+    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override
+    {
+        if (rowNumber < 0 || rowNumber >= (int) messages.size())
+            return;
+
+        const auto& e = messages[(size_t) rowNumber];
+        g.fillAll (rowIsSelected ? juce::Colour (0xff314356) : juce::Colour (0xff242a30));
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::Font (12.0f));
+        g.drawText (describeEvent (e), 6, 0, width - 12, height, juce::Justification::centredLeft, true);
+    }
+
+    void selectedRowsChanged (int lastRowSelected) override
+    {
+        selected = lastRowSelected;
+        loadSelectedToForm();
+    }
+
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
+    {
+        selected = row;
+        loadSelectedToForm();
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (12);
+        title.setBounds (r.removeFromTop (28));
+        r.removeFromTop (6);
+
+        auto listArea = r.removeFromTop (160);
+        list.setBounds (listArea);
+        r.removeFromTop (10);
+
+        const int labelW = 90;
+        const int rowH = 28;
+        auto formRow = [&] (juce::Label& label, juce::Component& control)
+        {
+            auto line = r.removeFromTop (rowH);
+            label.setBounds (line.removeFromLeft (labelW));
+            control.setBounds (line.removeFromLeft (juce::jmax (160, line.getWidth())));
+            r.removeFromTop (4);
+        };
+
+        formRow (typeLabel, typeBox);
+        formRow (channelLabel, channelEditor);
+
+        {
+            auto line = r.removeFromTop (rowH);
+            data1Label.setBounds (line.removeFromLeft (labelW));
+            data1Editor.setBounds (line.removeFromLeft (juce::jmax (120, line.getWidth() / 2)));
+            data2Label.setBounds (line.removeFromLeft (labelW / 2));
+            data2Editor.setBounds (line);
+            r.removeFromTop (4);
+        }
+
+        formRow (extraLabel, extraEditor);
+
+        auto buttons = r.removeFromTop (34);
+        sendButton.setBounds (buttons.removeFromLeft (110)); buttons.removeFromLeft (6);
+        addButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
+        updateButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
+        deleteButton.setBounds (buttons.removeFromLeft (90)); buttons.removeFromLeft (6);
+        clearButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
+        closeButton.setBounds (buttons.removeFromLeft (90));
+        r.removeFromTop (8);
+        info.setBounds (r);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff2d353f));
+    }
+
+private:
+    void addLabel (juce::Label& label, const juce::String& text)
+    {
+        label.setText (text, juce::dontSendNotification);
+        label.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.75f));
+        label.setFont (juce::Font (12.0f));
+        addAndMakeVisible (label);
+    }
+
+    static juce::String describeEvent (const Project::MidiEvent& e)
+    {
+        juce::String s;
+        s << typeName (e.type).paddedRight (' ', 14)
+          << " ch" << e.channel;
+
+        switch (e.type)
+        {
+            case 0:
+            case 1:
+                s << " note=" << e.data1 << " vel=" << e.data2;
+                if (e.type == 0 && e.lengthSec > 0.0) s << " len=" << juce::String (e.lengthSec, 3);
+                break;
+            case 2: s << " cc=" << e.data1 << " val=" << e.data2; break;
+            case 3: s << " prog=" << e.data1; break;
+            case 4: s << " val=" << e.data1; break;
+            case 5: s << " pressure=" << e.data1; break;
+            case 6: s << " note=" << e.data1 << " pressure=" << e.data2; break;
+            case 7:
+                s << " SysEx " << juce::String ((int) e.sysEx.size()) << " bytes";
+                break;
+            default: break;
+        }
+        return s;
+    }
+
+    static juce::String typeName (int type)
+    {
+        switch (type)
+        {
+            case 0: return "Note On";
+            case 1: return "Note Off";
+            case 2: return "Control Change";
+            case 3: return "Program Change";
+            case 4: return "Pitch Bend";
+            case 5: return "Channel Pressure";
+            case 6: return "Poly Pressure";
+            case 7: return "SysEx";
+            default: return "?";
+        }
+    }
+
+    void updateLabels()
+    {
+        const int command = typeBox.getSelectedId();
+        bool showData1 = true, showData2 = true, showExtra = false;
+        juce::String data1Text = "Data 1", data2Text = "Data 2", extraText = juce::String::fromUTF8 ("Extra");
+
+        switch (command)
+        {
+            case 1: data1Text = juce::String::fromUTF8 ("Note"); data2Text = juce::String::fromUTF8 ("Velocity"); showExtra = true; extraText = juce::String::fromUTF8 ("Duração (s)"); break;
+            case 2: data1Text = juce::String::fromUTF8 ("Note"); data2Text = juce::String::fromUTF8 ("Velocity"); break;
+            case 3: data1Text = juce::String::fromUTF8 ("Controller"); data2Text = juce::String::fromUTF8 ("Valor"); break;
+            case 4: data1Text = "Program"; showData2 = false; break;
+            case 5: data1Text = juce::String::fromUTF8 ("Pitch 0..16383"); showData2 = false; break;
+            case 6: data1Text = juce::String::fromUTF8 ("Pressure"); showData2 = false; break;
+            case 7: data1Text = juce::String::fromUTF8 ("Note"); data2Text = juce::String::fromUTF8 ("Pressure"); break;
+            case 8: data1Text = "SysEx"; showData1 = false; showData2 = false; showExtra = true; extraText = "SysEx hex"; break;
+            default: break;
+        }
+
+        data1Label.setText (data1Text, juce::dontSendNotification);
+        data2Label.setText (data2Text, juce::dontSendNotification);
+        extraLabel.setText (extraText, juce::dontSendNotification);
+        extraLabel.setVisible (showExtra);
+        extraEditor.setVisible (showExtra);
+        data1Editor.setVisible (showData1);
+        data2Editor.setVisible (showData2);
+        data1Label.setVisible (showData1);
+        data2Label.setVisible (showData2);
+    }
+
+    void loadSelectedToForm()
+    {
+        if (selected < 0 || selected >= (int) messages.size())
+            return;
+
+        const auto& e = messages[(size_t) selected];
+        // Mapeia type interno (0..7) para IDs da combo (1..8)
+        int commandId = e.type + 1;
+        if (commandId < 1 || commandId > 8) commandId = 3;
+        typeBox.setSelectedId (commandId, juce::dontSendNotification);
+        channelEditor.setText (juce::String (e.channel), juce::dontSendNotification);
+        data1Editor.setText (juce::String (e.data1), juce::dontSendNotification);
+        data2Editor.setText (juce::String (e.data2), juce::dontSendNotification);
+
+        if (e.type == 7)
+            extraEditor.setText (sysExToHex (e.sysEx), juce::dontSendNotification);
+        else if (e.type == 0)
+            extraEditor.setText (juce::String (e.lengthSec, 4), juce::dontSendNotification);
+        else
+            extraEditor.setText ("0", juce::dontSendNotification);
+
+        updateLabels();
+    }
+
+    int intValue (juce::TextEditor& ed, int lo, int hi, int fallback = 0) const
+    {
+        auto text = ed.getText().replaceCharacter (',', '.');
+        if (text.isEmpty()) return fallback;
+        const int v = text.getIntValue();
+        return juce::jlimit (lo, hi, v);
+    }
+
+    double doubleValue (juce::TextEditor& ed, double lo, double hi, double fallback = 0.0) const
+    {
+        auto text = ed.getText().replaceCharacter (',', '.');
+        if (text.isEmpty()) return fallback;
+        const double v = text.getDoubleValue();
+        if (! std::isfinite (v)) return fallback;
+        return juce::jlimit (lo, hi, v);
+    }
+
+    Project::MidiEvent baseEventFromForm() const
+    {
+        Project::MidiEvent ev;
+        ev.timeSec = 0.0;   // mensagens de envio não têm tempo de projeto
+        ev.channel = intValue (const_cast<juce::TextEditor&> (channelEditor), 1, 16, midiChannel);
+        return ev;
+    }
+
+    void addFromForm()
+    {
+        const int command = typeBox.getSelectedId();
+        const int type = command - 1;   // combo 1..8 -> type 0..7
+        const int channel = baseEventFromForm().channel;
+        const int data1 = intValue (const_cast<juce::TextEditor&> (data1Editor), 0, 16383, 0);
+        const int data2 = intValue (const_cast<juce::TextEditor&> (data2Editor), 0, 16383, 0);
+
+        Project::MidiEvent ev;
+        ev.track = 0;
+        ev.timeSec = 0.0;
+        ev.type = type;
+        ev.channel = channel;
+        ev.data1 = juce::jlimit (0, type == 4 ? 16383 : 127, data1);
+        ev.data2 = juce::jlimit (0, type == 4 ? 16383 : 127, data2);
+        ev.lengthSec = 0.0;
+
+        if (type == 7)
+            ev.sysEx = parseSysExHex (extraEditor.getText());
+        else if (type == 0)
+            ev.lengthSec = doubleValue (const_cast<juce::TextEditor&> (extraEditor), 0.0, 3600.0, 0.0);
+
+        messages.push_back (ev);
+        applyChanges();
+        info.setText (juce::String::fromUTF8 ("Mensagem adicionada."), juce::dontSendNotification);
+    }
+
+    void updateSelected()
+    {
+        if (selected < 0 || selected >= (int) messages.size())
+            return;
+
+        const int command = typeBox.getSelectedId();
+        const int type = command - 1;
+        Project::MidiEvent ev;
+        ev.track = 0;
+        ev.timeSec = 0.0;
+        ev.channel = baseEventFromForm().channel;
+        ev.type = type;
+        ev.data1 = intValue (const_cast<juce::TextEditor&> (data1Editor), 0, type == 4 ? 16383 : 127, 0);
+        ev.data2 = intValue (const_cast<juce::TextEditor&> (data2Editor), 0, type == 4 ? 16383 : 127, 0);
+        ev.lengthSec = 0.0;
+
+        if (type == 7)
+            ev.sysEx = parseSysExHex (extraEditor.getText());
+        else if (type == 0)
+            ev.lengthSec = doubleValue (const_cast<juce::TextEditor&> (extraEditor), 0.0, 3600.0, 0.0);
+
+        messages[(size_t) selected] = ev;
+        applyChanges();
+        info.setText (juce::String::fromUTF8 ("Mensagem atualizada."), juce::dontSendNotification);
+    }
+
+    void deleteSelected()
+    {
+        if (selected < 0 || selected >= (int) messages.size())
+            return;
+
+        messages.erase (messages.begin() + selected);
+        if (selected >= (int) messages.size()) selected = (int) messages.size() - 1;
+        applyChanges();
+        info.setText (juce::String::fromUTF8 ("Mensagem apagada."), juce::dontSendNotification);
+    }
+
+    void clearAll()
+    {
+        messages.clear();
+        selected = -1;
+        applyChanges();
+        info.setText (juce::String::fromUTF8 ("Todas as mensagens removidas."), juce::dontSendNotification);
+    }
+
+    void sendSelected()
+    {
+        if (selected < 0 || selected >= (int) messages.size())
+        {
+            info.setText (juce::String::fromUTF8 ("Selecione uma mensagem na lista."), juce::dontSendNotification);
+            return;
+        }
+
+        const auto& e = messages[(size_t) selected];
+
+        // Converte Project::MidiEvent para juce::MidiMessage e envia via MidiRouter
+        juce::MidiMessage msg;
+        bool ok = false;
+
+        switch (e.type)
+        {
+            case 0:   // Note On
+                msg = juce::MidiMessage::noteOn (e.channel, e.data1, (juce::uint8) e.data2);
+                ok = true; break;
+            case 1:   // Note Off
+                msg = juce::MidiMessage::noteOff (e.channel, e.data1, (juce::uint8) e.data2);
+                ok = true; break;
+            case 2:   // CC
+                msg = juce::MidiMessage::controllerEvent (e.channel, e.data1, (juce::uint8) e.data2);
+                ok = true; break;
+            case 3:   // Program Change
+                msg = juce::MidiMessage::programChange (e.channel, e.data1);
+                ok = true; break;
+            case 4:   // Pitch Bend
+                msg = juce::MidiMessage::pitchWheel (e.channel, e.data1);
+                ok = true; break;
+            case 5:   // Channel Pressure
+                msg = juce::MidiMessage::channelPressureChange (e.channel, (juce::uint8) e.data1);
+                ok = true; break;
+            case 6:   // Poly Pressure
+                msg = juce::MidiMessage::aftertouchChange (e.channel, e.data1, (juce::uint8) e.data2);
+                ok = true; break;
+            case 7:   // SysEx
+            {
+                juce::MemoryBlock block;
+                for (auto b : e.sysEx)
+                    block.append (&b, 1);
+                msg = juce::MidiMessage::createSysExMessage (block.getData(), (int) block.getSize());
+                ok = true; break;
+            }
+            default: break;
+        }
+
+        if (ok)
+        {
+            router.sendMessageNow (outputId, msg);
+            info.setText (juce::String::fromUTF8 ("Enviado: ") + describeEvent (e), juce::dontSendNotification);
+        }
+        else
+        {
+            info.setText (juce::String::fromUTF8 ("Não foi possível enviar."), juce::dontSendNotification);
+        }
+    }
+
+    void applyChanges()
+    {
+        list.updateContent();
+        list.repaint();
+        if (onChanged) onChanged();
+    }
+
+    static juce::String sysExToHex (const std::vector<juce::uint8>& bytes)
+    {
+        juce::String s;
+        for (auto b : bytes)
+        {
+            if (s.isNotEmpty()) s += " ";
+            s += juce::String::formatted ("%02X", (int) b);
+        }
+        return s;
+    }
+
+    static std::vector<juce::uint8> parseSysExHex (const juce::String& inputIn)
+    {
+        std::vector<juce::uint8> out;
+        juce::StringArray tokens = juce::StringArray::fromTokens (inputIn.replaceCharacter (',', ' ')
+                                                                        .replaceCharacter (';', ' '), " \t", "");
+
+        if (tokens.size() == 1)
+        {
+            juce::String hex = tokens[0].retainCharacters ("0123456789abcdefABCDEF");
+            if (hex.startsWithIgnoreCase ("F0")) hex = hex.substring (2);
+            if (hex.endsWithIgnoreCase ("F7")) hex = hex.dropLastCharacters (2);
+            for (int i = 0; i + 1 < hex.length(); i += 2)
+            {
+                int v = hex.substring (i, i + 2).getHexValue32();
+                v = juce::jlimit (0, 127, v);
+                out.push_back ((juce::uint8) v);
+            }
+            return out;
+        }
+
+        bool first = true;
+        for (auto token : tokens)
+        {
+            token = token.trim();
+            if (token.isEmpty()) continue;
+            if (token.startsWithIgnoreCase ("0x")) token = token.substring (2);
+            int v = token.getHexValue32();
+            const bool isF0 = first && v == 0xF0;
+            const bool isF7 = v == 0xF7;
+            first = false;
+            if (isF0 || isF7) continue;
+            v = juce::jlimit (0, 127, v);
+            out.push_back ((juce::uint8) v);
+        }
+        return out;
+    }
+
+    MidiRouter& router;
+    juce::String outputId;
+    int midiChannel;
+    std::vector<Project::MidiEvent>& messages;
+    std::function<void ()> onChanged;
+
+    int selected = -1;
+
+    juce::Label title;
+    juce::ListBox list;
+    juce::ComboBox typeBox;
+    juce::TextEditor channelEditor, data1Editor, data2Editor, extraEditor;
+    juce::Label typeLabel, channelLabel, data1Label, data2Label, extraLabel, info;
+    juce::TextButton sendButton, addButton, updateButton, deleteButton, clearButton, closeButton;
+};
+
+//==============================================================================
+// Janela modal que hospeda o MidiSendEditor.
+class MidiSendEditorWindow : public juce::DialogWindow
+{
+public:
+    MidiSendEditorWindow (MidiRouter& router,
+                          const juce::String& outputId,
+                          int midiChannel,
+                          std::vector<Project::MidiEvent>& messages,
+                          std::function<void ()> onChanged,
+                          juce::Component* owner)
+        : juce::DialogWindow (juce::String::fromUTF8 ("Mensagens MIDI de envio"),
+                              juce::Colour (0xff232930),
+                              true)   // escapeKeyTriggersCloseButton
+    {
+        setUsingNativeTitleBar (true);
+        setResizable (true, false);
+        setResizeLimits (600, 400, 1200, 800);
+
+        auto* content = new MidiSendEditor (router, outputId, midiChannel, messages, onChanged);
+        setContentOwned (content, true);
+
+        centreAroundComponent (owner, 600, 420);
+        setVisible (true);
+    }
+
+    ~MidiSendEditorWindow() override {}
+};

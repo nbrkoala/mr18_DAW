@@ -2,6 +2,8 @@
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <array>
+#include <vector>
+#include "Project.h"
 #include "XAirParams.h"
 
 using namespace juce;
@@ -60,6 +62,10 @@ public:
         int midiInputChannel = 0;   // 0=all, 1..16
         bool midiThru = false;
         bool midiInputAllSources = true;
+
+        // Mensagens MIDI de envio rápido (clique direito na trilha MIDI → editar/enviar).
+        // Cada mensagem tem type, channel, data1, data2, etc. (como Project::MidiEvent).
+        std::vector<Project::MidiEvent> midiSendMessages;
 
         File takeFile;          // WAV da última gravação desta faixa
 

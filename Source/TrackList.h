@@ -3,13 +3,16 @@
 #include "Utf8Trans.h"
 #include "Session.h"
 #include "MR18Osc.h"
+#include "MidiRouter.h"
+#include "MidiSendEditor.h"
 
 // Uma linha da lista: número, nome, armar, mute, solo, entrada, saída e forma de onda.
 class TrackRow : public Component, private ChangeListener
 {
 public:
-    TrackRow (Session& s, MR18Osc& o, int idx, AudioFormatManager& fm, AudioThumbnailCache& cache)
-        : session (s), osc (o), index (idx), thumb (512, fm, cache)
+    TrackRow (Session& s, MR18Osc& o, int idx, AudioFormatManager& fm, AudioThumbnailCache& cache,
+              MidiRouter* midiRouterIn = nullptr)
+        : session (s), osc (o), index (idx), thumb (512, fm, cache), midiRouter (midiRouterIn)
     {
         thumb.addChangeListener (this);
 
@@ -142,10 +145,34 @@ public:
         removeButton.setBounds (getWidth() - 26, 3, 22, getHeight() - 6);
     }
 
-    void mouseDown (const MouseEvent&) override
+    void mouseDown (const MouseEvent& event) override
     {
         session.selected = index;
         session.sendChangeMessage();
+
+        // Menu de contexto: botão direito em trilha MIDI abre editor de mensagens de envio.
+        if (event.mods.isRightButtonDown()
+            && isPositiveAndBelow (index, (int) session.trackDefs.size())
+            && session.trackDefs[(size_t) index].isMidi
+            && midiRouter != nullptr)
+        {
+            openMidiSendEditor();
+        }
+    }
+
+    void openMidiSendEditor()
+    {
+        if (! isPositiveAndBelow (index, (int) session.trackDefs.size()))
+            return;
+
+        auto& d = session.trackDefs[(size_t) index];
+        if (d.midiOutputId.isEmpty())
+            return;
+
+        (void) new MidiSendEditorWindow (*midiRouter, d.midiOutputId, d.midiChannel,
+                                         d.midiSendMessages,
+                                         [this] { session.sendChangeMessage(); },
+                                         this);
     }
 
     void paint (Graphics& g) override
@@ -186,6 +213,16 @@ public:
         g.setColour (statusColour);
         g.drawText (status, statusX, 0, 60, h, Justification::centredLeft);
 
+        // Indicador de mensagens MIDI de envio configuradas.
+        auto& d = session.trackDefs[(size_t) index];
+        if (d.isMidi && ! d.midiSendMessages.empty())
+        {
+            g.setColour (Colour (0xffba7517));
+            g.setFont (Font (11.0f, Font::bold));
+            g.drawText ("MIDI ×" + String (d.midiSendMessages.size()),
+                        statusX + 62, 0, 60, h, Justification::centredLeft);
+        }
+
         auto wave = Rectangle<int> (waveX, 3, getWidth() - waveX - 30, h - 6);
         g.setColour (Colour (0xff2a343a));
         g.fillRect (wave);
@@ -221,6 +258,7 @@ private:
     MR18Osc& osc;
     int index;
     AudioThumbnail thumb;
+    MidiRouter* midiRouter = nullptr;   // opcional: só para trilhas MIDI com saída
     TextEditor nameEditor;
     ComboBox inBox, outBox;
     TextButton arm { "R" }, mute { "M" }, solo { "S" }, removeButton { "×" };
@@ -247,7 +285,8 @@ public:
     std::function<void (const File&)> onTakeLoaded;
     File browseStartFolder;
 
-    explicit TrackList (Session& s, MR18Osc& o) : session (s), osc (o), cache (32)
+    explicit TrackList (Session& s, MR18Osc& o, MidiRouter* midiRouterIn = nullptr)
+        : session (s), osc (o), cache (32), midiRouter (midiRouterIn)
     {
         formatManager.registerBasicFormats();
 
@@ -315,7 +354,7 @@ public:
 
         for (size_t i = 0; i < session.trackDefs.size(); ++i)
         {
-            auto* r = new TrackRow (session, osc, (int) i, formatManager, cache);
+            auto* r = new TrackRow (session, osc, (int) i, formatManager, cache, midiRouter);
             r->onRemoveTrack = [this, r] (TrackRow* rowToRemove)
             {
                 int idxToRemove = -1;
@@ -403,6 +442,7 @@ private:
     MR18Osc& osc;
     AudioFormatManager formatManager;
     AudioThumbnailCache cache;
+    MidiRouter* midiRouter = nullptr;
     OwnedArray<TrackRow> rows;
     Component content;
     Viewport viewport;
