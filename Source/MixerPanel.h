@@ -175,7 +175,7 @@ public:
     Label number;
     TextEditor name;
     TextButton mute { "M" };
-    PluginSlotButton pluginBtn, pluginBtn2, pluginBtn3, pluginBtn4;
+    PluginSlotButton pluginBtn, pluginBtn2, pluginBtn3, pluginBtn4, pluginBtn5;
     Slider fader;
     Label db, src;
 
@@ -246,6 +246,7 @@ public:
         addAndMakeVisible (pluginBtn2);
         addAndMakeVisible (pluginBtn3);
         addAndMakeVisible (pluginBtn4);
+        addAndMakeVisible (pluginBtn5);
         addAndMakeVisible (fader);
         addAndMakeVisible (db);
         addAndMakeVisible (src);
@@ -254,6 +255,7 @@ public:
         pluginBtn2.onRightClick = [this] { if (onPluginRightClick) onPluginRightClick (1); };
         pluginBtn3.onRightClick = [this] { if (onPluginRightClick) onPluginRightClick (2); };
         pluginBtn4.onRightClick = [this] { if (onPluginRightClick) onPluginRightClick (3); };
+        pluginBtn5.onRightClick = [this] { if (onPluginRightClick) onPluginRightClick (4); };
 
         addMouseListener (this, true);   // clicar em qualquer parte da faixa seleciona o canal
     }
@@ -268,7 +270,8 @@ public:
         };
 
         if (insideSlot (pluginBtn) || insideSlot (pluginBtn2)
-            || insideSlot (pluginBtn3) || insideSlot (pluginBtn4))
+            || insideSlot (pluginBtn3) || insideSlot (pluginBtn4)
+            || insideSlot (pluginBtn5))
             return true;
 
         // Como os eventos dos filhos são encaminhados para a faixa,
@@ -277,7 +280,8 @@ public:
         const auto pluginArea = pluginBtn.getScreenBounds()
                                     .getUnion (pluginBtn2.getScreenBounds())
                                     .getUnion (pluginBtn3.getScreenBounds())
-                                    .getUnion (pluginBtn4.getScreenBounds());
+                                    .getUnion (pluginBtn4.getScreenBounds())
+                                    .getUnion (pluginBtn5.getScreenBounds());
 
         return pluginArea.contains (clickedPos);
     }
@@ -798,6 +802,7 @@ public:
         pluginBtn2.setBounds (r.removeFromTop (18));
         pluginBtn3.setBounds (r.removeFromTop (18));
         pluginBtn4.setBounds (r.removeFromTop (18));
+        pluginBtn5.setBounds (r.removeFromTop (18));
         r.removeFromTop (5);
         mute.setBounds (r.removeFromTop (24).reduced (4, 0));
         r.removeFromTop (5);
@@ -859,6 +864,7 @@ public:
             st->pluginBtn2.onClick = [this, i] { if (onPluginSlotClicked) onPluginSlotClicked (i, 1); };
             st->pluginBtn3.onClick = [this, i] { if (onPluginSlotClicked) onPluginSlotClicked (i, 2); };
             st->pluginBtn4.onClick = [this, i] { if (onPluginSlotClicked) onPluginSlotClicked (i, 3); };
+            st->pluginBtn5.onClick = [this, i] { if (onPluginSlotClicked) onPluginSlotClicked (i, 4); };
 
             st->onPluginRightClick = [this, i] (int slot)
             {
@@ -996,8 +1002,8 @@ private:
             st->src.setColour (Label::backgroundColourId,
                                  c.usb ? Colour (0xff1597b7) : Colour (0xff8a6d2f));
 
-            TextButton* slotButtons[] = { &st->pluginBtn, &st->pluginBtn2, &st->pluginBtn3, &st->pluginBtn4 };
-            for (int s = 0; s < 4; ++s)
+            TextButton* slotButtons[] = { &st->pluginBtn, &st->pluginBtn2, &st->pluginBtn3, &st->pluginBtn4, &st->pluginBtn5 };
+            for (int s = 0; s < 5; ++s)
                 slotButtons[s]->setButtonText (s < c.chain.size() ? c.chain[s].name : String());
 
             st->channelIndex = i;
