@@ -195,6 +195,16 @@ int main()
 
     // Project round trip + `CLICK` output type fields + `midi` separate.
     {
+        // Mensagens MIDI de envio rápido persistem no .mr18 (com e sem SysEx).
+        Project::MidiEvent sendMsg;
+        sendMsg.track = 1; sendMsg.timeSec = 2.5; sendMsg.type = 2; sendMsg.channel = 3;
+        sendMsg.data1 = 7; sendMsg.data2 = 99;
+        d.tracks[1].midiSendMessages.push_back (sendMsg);
+        Project::MidiEvent sysExMsg;
+        sysExMsg.track = 1; sysExMsg.timeSec = 4.0; sysExMsg.type = 7; sysExMsg.channel = 1;
+        sysExMsg.sysEx = { 0x01, 0x02, 0x7F };
+        d.tracks[1].midiSendMessages.push_back (sysExMsg);
+
         const juce::File pf=tmp.getChildFile("roundtrip.mr18");
         check (Project::save(d,pf), "project save");
         Project::Data loaded;
@@ -202,6 +212,16 @@ int main()
         check (loaded.tracks.size()==d.tracks.size(), "project tracks roundtrip");
         check (loaded.clips.size()==d.clips.size(), "project clips roundtrip");
         check (loaded.clips[0].playRate==originalRate && loaded.clips[0].offsetSec==originalOffset, "project clip fields roundtrip");
+
+        const auto& msgs = loaded.tracks[1].midiSendMessages;
+        check (msgs.size()==2, "midi send messages roundtrip count");
+        if (msgs.size()==2)
+        {
+            check (std::abs (msgs[0].timeSec-2.5) < 1.0e-9 && msgs[0].type==2 && msgs[0].channel==3
+                   && msgs[0].data1==7 && msgs[0].data2==99, "midi send message fields roundtrip");
+            check (msgs[1].type==7 && msgs[1].sysEx.size()==3 && msgs[1].sysEx[2]==0x7F,
+                   "midi send SysEx roundtrip");
+        }
     }
 
     std::cout << "ProjectExportRegressionTests OK" << std::endl;

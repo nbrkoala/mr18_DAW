@@ -5626,6 +5626,7 @@ private:
             d.midiInputChannel = juce::jlimit (0, 16, t.midiInputChannel);
             d.midiThru = t.midiThru;
             d.midiInputAllSources = t.midiInputAllSources;
+            d.midiSendMessages = t.midiSendMessages;
             session.trackDefs.push_back (d);
         }
 
@@ -5687,6 +5688,7 @@ private:
             t.midiInputChannel = juce::jlimit (0, 16, s.midiInputChannel);
             t.midiThru = s.midiThru;
             t.midiInputAllSources = s.midiInputAllSources;
+            t.midiSendMessages = s.midiSendMessages;
         }
 
         // Profundidade p/ export .rpp quando há pastas nativas (importado preserva a sua).

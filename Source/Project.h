@@ -24,6 +24,17 @@ namespace Project
         int numerator = 4, denominator = 4;
     };
 
+    struct MidiEvent
+    {
+        int track = 0;
+        double timeSec = 0.0;
+        int type = 0;        // 0=noteOn 1=noteOff 2=CC 3=program 4=pitchBend 5=pressure 6=polyPressure 7=SysEx
+        int channel = 1;
+        int data1 = 0, data2 = 0;   // pitchBend: data1=0..16383; others clamped 0..127 by renderer
+        double lengthSec = 0.0;   // duração da nota (para note on / note + duração)
+        std::vector<uint8> sysEx;   // SysEx inner bytes; renderer adds F0/F7. Stored as hex in .mr18.
+    };
+
     struct Track
     {
         String name = "Faixa";
@@ -50,6 +61,7 @@ namespace Project
         int midiInputChannel = 0;   // 0=all, 1..16 canal específico
         bool midiThru = false;      // encaminha entrada desta faixa para `midiOutputId/midiChannel`
         bool midiInputAllSources = true;   // aceita qualquer entrada quando `midiInputId` vazio
+        std::vector<MidiEvent> midiSendMessages;   // mensagens de envio rápido (clique direito na timeline)
         String note;
     };
 
@@ -91,17 +103,6 @@ namespace Project
         double bpm = 120.0;
         int colour = 0x4455a3d4;   // preenchimento ARGB (por região ou todas iguais)
         int pauseAfterSec = 0;      // pausa depois desta região, só quando `regionEndAction=Avançar`; 0..999
-    };
-
-    struct MidiEvent
-    {
-        int track = 0;
-        double timeSec = 0.0;
-        int type = 0;        // 0=noteOn 1=noteOff 2=CC 3=program 4=pitchBend 5=pressure 6=polyPressure 7=SysEx
-        int channel = 1;
-        int data1 = 0, data2 = 0;   // pitchBend: data1=0..16383; others clamped 0..127 by renderer
-        double lengthSec = 0.0;   // duração da nota (para note on / note + duração)
-        std::vector<uint8> sysEx;   // SysEx inner bytes; renderer adds F0/F7. Stored as hex in .mr18.
     };
 
     // Procura por nome de arquivo, sem diferenciar maiúsculas/minúsculas.
@@ -424,6 +425,21 @@ namespace Project
         x->setAttribute ("midiThru", t.midiThru ? 1 : 0);
         x->setAttribute ("midiInputAllSources", t.midiInputAllSources ? 1 : 0);
         x->setAttribute ("note", t.note);
+
+        for (auto& m : t.midiSendMessages)
+        {
+            auto* sx = new XmlElement ("midiSend");
+            sx->setAttribute ("time", m.timeSec);
+            sx->setAttribute ("type", m.type);
+            sx->setAttribute ("channel", m.channel);
+            sx->setAttribute ("data1", m.data1);
+            sx->setAttribute ("data2", m.data2);
+            sx->setAttribute ("length", m.lengthSec);
+            if (! m.sysEx.empty())
+                sx->setAttribute ("sysEx", midiBytesToHex (m.sysEx));
+            x->addChildElement (sx);
+        }
+
         return x;
     }
 
@@ -779,6 +795,23 @@ namespace Project
             t.midiInputChannel = jlimit (0, 16, x->getIntAttribute ("midiInputChannel", 0));
             t.midiThru = x->getBoolAttribute ("midiThru");
             t.midiInputAllSources = x->getBoolAttribute ("midiInputAllSources", true);
+
+            for (auto* sx : x->getChildWithTagNameIterator ("midiSend"))
+            {
+                MidiEvent m;
+                m.track = (int) d.tracks.size();
+                m.timeSec = sx->getDoubleAttribute ("time", 0.0);
+                m.type = jlimit (0, 7, sx->getIntAttribute ("type", 2));
+                m.channel = jlimit (1, 16, sx->getIntAttribute ("channel", 1));
+                m.data1 = sx->getIntAttribute ("data1", 0);
+                m.data2 = sx->getIntAttribute ("data2", 0);
+                m.lengthSec = sx->getDoubleAttribute ("length", 0.0);
+                const String sysEx = sx->getStringAttribute ("sysEx");
+                if (sysEx.isNotEmpty())
+                    m.sysEx = midiHexToBytes (sysEx);
+                t.midiSendMessages.push_back (m);
+            }
+
             t.note = x->getStringAttribute ("note");
             d.tracks.push_back (t);
         }
