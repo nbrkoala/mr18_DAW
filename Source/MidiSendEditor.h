@@ -8,6 +8,27 @@
 #include <functional>
 
 //==============================================================================
+// Ponte de MIDI Learn: a UI arma um callback; MainComponent entrega, na
+// message thread, cada mensagem que chega dos controladores. Apenas um
+// ouvinte por vez (a última janela aberta ganha).
+class MidiLearnHub
+{
+public:
+    void listen (std::function<void (const juce::MidiMessage&)> cb) { callback = std::move (cb); }
+    void cancel() { callback = nullptr; }
+    bool isListening() const { return callback != nullptr; }
+
+    void deliver (const juce::MidiMessage& msg)
+    {
+        if (callback)
+            callback (msg);
+    }
+
+private:
+    std::function<void (const juce::MidiMessage&)> callback;
+};
+
+//==============================================================================
 // Editor de mensagens MIDI de envio rápido para uma trilha MIDI.
 // Mostra na tela as mensagens configuradas e permite adicionar/editar/enviar/apagar cada uma.
 class MidiSendEditor : public juce::Component,
@@ -19,10 +40,11 @@ public:
                     int midiChannelIn,
                     std::vector<Project::MidiEvent> messagesIn,
                     std::function<void (const std::vector<Project::MidiEvent>&)> onApplyIn,
-                    double defaultTimeSecIn = 0.0)
+                    double defaultTimeSecIn = 0.0,
+                    MidiLearnHub* learnHubIn = nullptr)
         : router (routerIn), outputId (outputIdIn), midiChannel (juce::jlimit (1, 16, midiChannelIn)),
           messages (std::move (messagesIn)), onApply (std::move (onApplyIn)),
-          defaultTimeSec (defaultTimeSecIn)
+          defaultTimeSec (defaultTimeSecIn), learnHub (learnHubIn)
     {
         setSize (700, 420);
 
@@ -49,7 +71,8 @@ public:
         addAndMakeVisible (typeBox);
 
         channelEditor.setText (juce::String (midiChannel), juce::dontSendNotification);
-        channelEditor.setInputRestrictions (2, "0123456789");
+        channelEditor.setInputRestrictions (0, "0123456789,-; ");
+        channelEditor.setTooltip (juce::String::fromUTF8 ("Canal ou máscara: 1, 3, 5 ou 1-4"));
         addAndMakeVisible (channelEditor);
 
         data1Editor.setText ("7", juce::dontSendNotification);
@@ -86,6 +109,9 @@ public:
         deleteButton.onClick = [this] { deleteSelected(); };
         clearButton.setButtonText (juce::String::fromUTF8 ("Limpar tudo"));
         clearButton.onClick = [this] { clearAll(); };
+        learnButton.setButtonText (juce::String::fromUTF8 ("Aprender"));
+        learnButton.setTooltip (juce::String::fromUTF8 ("Armar: a próxima mensagem do controlador preenche o formulário"));
+        learnButton.onClick = [this] { armLearn(); };
         closeButton.setButtonText (juce::String::fromUTF8 ("Fechar"));
         closeButton.onClick = [this]
         {
@@ -97,6 +123,7 @@ public:
         addAndMakeVisible (updateButton);
         addAndMakeVisible (deleteButton);
         addAndMakeVisible (clearButton);
+        addAndMakeVisible (learnButton);
         addAndMakeVisible (closeButton);
 
         info.setJustificationType (juce::Justification::topLeft);
@@ -125,7 +152,11 @@ public:
         }
     }
 
-    ~MidiSendEditor() override {}
+    ~MidiSendEditor() override
+    {
+        if (learnActive && learnHub != nullptr)
+            learnHub->cancel();   // não deixa callback apontando p/ editor destruído
+    }
 
     int getNumRows() override { return (int) messages.size(); }
 
@@ -189,12 +220,13 @@ public:
         formRow (extraLabel, extraEditor);
 
         auto buttons = r.removeFromTop (34);
-        sendButton.setBounds (buttons.removeFromLeft (110)); buttons.removeFromLeft (6);
-        addButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
-        updateButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
-        deleteButton.setBounds (buttons.removeFromLeft (90)); buttons.removeFromLeft (6);
-        clearButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (6);
-        closeButton.setBounds (buttons.removeFromLeft (90));
+        sendButton.setBounds (buttons.removeFromLeft (100)); buttons.removeFromLeft (5);
+        addButton.setBounds (buttons.removeFromLeft (85)); buttons.removeFromLeft (5);
+        updateButton.setBounds (buttons.removeFromLeft (85)); buttons.removeFromLeft (5);
+        deleteButton.setBounds (buttons.removeFromLeft (75)); buttons.removeFromLeft (5);
+        clearButton.setBounds (buttons.removeFromLeft (90)); buttons.removeFromLeft (5);
+        learnButton.setBounds (buttons.removeFromLeft (85)); buttons.removeFromLeft (5);
+        closeButton.setBounds (buttons.removeFromLeft (80));
         r.removeFromTop (8);
         info.setBounds (r);
     }
@@ -218,7 +250,7 @@ private:
         juce::String s;
         s << "[" << juce::String (e.timeSec, 3) << "s] "
           << typeName (e.type).paddedRight (' ', 14)
-          << " ch" << e.channel;
+          << " ch" << (e.channelMask != 0 ? channelMaskText (e.channelMask) : juce::String (e.channel));
 
         switch (e.type)
         {
@@ -238,6 +270,71 @@ private:
             default: break;
         }
         return s;
+    }
+
+    // ---- máscara de canais (ex.: "1,3,5" ou "1-4") ----
+    static juce::String channelMaskText (int mask)
+    {
+        juce::StringArray parts;
+
+        for (int c = 1; c <= 16; ++c)
+            if ((mask & (1 << (c - 1))) != 0)
+                parts.add (juce::String (c));
+
+        return parts.joinIntoString (",");
+    }
+
+    static int parseChannelMask (const juce::String& text)
+    {
+        int mask = 0;
+        juce::StringArray tokens = juce::StringArray::fromTokens (text, ",; ", "");
+
+        for (auto t : tokens)
+        {
+            t = t.trim();
+            if (t.isEmpty()) continue;
+
+            if (t.containsChar ('-'))
+            {
+                int a = t.upToFirstOccurrenceOf ("-", false, false).trim().getIntValue();
+                int b = t.fromFirstOccurrenceOf ("-", false, false).trim().getIntValue();
+                a = juce::jlimit (1, 16, a == 0 ? 1 : a);
+                b = juce::jlimit (1, 16, b == 0 ? 16 : b);
+                if (a > b) std::swap (a, b);
+
+                for (int c = a; c <= b; ++c)
+                    mask |= 1 << (c - 1);
+            }
+            else
+            {
+                const int c = juce::jlimit (1, 16, t.getIntValue());
+
+                if (c > 0)
+                    mask |= 1 << (c - 1);
+            }
+        }
+
+        return mask;
+    }
+
+    static int firstChannel (int mask)
+    {
+        for (int c = 1; c <= 16; ++c)
+            if ((mask & (1 << (c - 1))) != 0)
+                return c;
+
+        return 1;
+    }
+
+    static std::vector<int> channelsFor (int mask)
+    {
+        std::vector<int> out;
+
+        for (int c = 1; c <= 16; ++c)
+            if ((mask & (1 << (c - 1))) != 0)
+                out.push_back (c);
+
+        return out;
     }
 
     static juce::String typeName (int type)
@@ -297,7 +394,9 @@ private:
         if (commandId < 1 || commandId > 8) commandId = 3;
         typeBox.setSelectedId (commandId, juce::dontSendNotification);
         timeEditor.setText (juce::String (e.timeSec, 6), juce::dontSendNotification);
-        channelEditor.setText (juce::String (e.channel), juce::dontSendNotification);
+        channelEditor.setText (e.channelMask != 0 ? channelMaskText (e.channelMask)
+                                                  : juce::String (e.channel),
+                               juce::dontSendNotification);
         data1Editor.setText (juce::String (e.data1), juce::dontSendNotification);
         data2Editor.setText (juce::String (e.data2), juce::dontSendNotification);
 
@@ -332,7 +431,10 @@ private:
     {
         Project::MidiEvent ev;
         ev.timeSec = doubleValue (const_cast<juce::TextEditor&> (timeEditor), 0.0, 1.0e9, defaultTimeSec);
-        ev.channel = intValue (const_cast<juce::TextEditor&> (channelEditor), 1, 16, midiChannel);
+        ev.channelMask = parseChannelMask (const_cast<juce::TextEditor&> (channelEditor).getText());
+        ev.channel = ev.channelMask != 0
+                         ? firstChannel (ev.channelMask)
+                         : intValue (const_cast<juce::TextEditor&> (channelEditor), 1, 16, midiChannel);
         return ev;
     }
 
@@ -340,15 +442,17 @@ private:
     {
         const int command = typeBox.getSelectedId();
         const int type = command - 1;   // combo 1..8 -> type 0..7
-        const int channel = baseEventFromForm().channel;
+        const auto base = baseEventFromForm();
+        const int channel = base.channel;
         const int data1 = intValue (const_cast<juce::TextEditor&> (data1Editor), 0, 16383, 0);
         const int data2 = intValue (const_cast<juce::TextEditor&> (data2Editor), 0, 16383, 0);
 
         Project::MidiEvent ev;
         ev.track = 0;
-        ev.timeSec = baseEventFromForm().timeSec;
+        ev.timeSec = base.timeSec;
         ev.type = type;
         ev.channel = channel;
+        ev.channelMask = base.channelMask;
         ev.data1 = juce::jlimit (0, type == 4 ? 16383 : 127, data1);
         ev.data2 = juce::jlimit (0, type == 4 ? 16383 : 127, data2);
         ev.lengthSec = 0.0;
@@ -374,6 +478,7 @@ private:
         ev.track = 0;
         ev.timeSec = baseEventFromForm().timeSec;
         ev.channel = baseEventFromForm().channel;
+        ev.channelMask = baseEventFromForm().channelMask;
         ev.type = type;
         ev.data1 = intValue (const_cast<juce::TextEditor&> (data1Editor), 0, type == 4 ? 16383 : 127, 0);
         ev.data2 = intValue (const_cast<juce::TextEditor&> (data2Editor), 0, type == 4 ? 16383 : 127, 0);
@@ -458,13 +563,97 @@ private:
 
         if (ok)
         {
-            router.sendMessageNow (outputId, msg);
+            // Máscara: envia a mesma mensagem em cada canal marcado.
+            const auto channels = e.channelMask != 0 ? channelsFor (e.channelMask)
+                                                     : std::vector<int> { e.channel };
+
+            for (int ch : channels)
+            {
+                juce::MidiMessage out = msg;
+
+                if (out.getChannel() > 0)
+                    out.setChannel (ch);
+
+                router.sendMessageNow (outputId, out);
+            }
+
             info.setText (juce::String::fromUTF8 ("Enviado: ") + describeEvent (e), juce::dontSendNotification);
         }
         else
         {
             info.setText (juce::String::fromUTF8 ("Não foi possível enviar."), juce::dontSendNotification);
         }
+    }
+
+    // MIDI Learn: arma e preenche o formulário com a próxima mensagem recebida.
+    void armLearn()
+    {
+        if (learnHub == nullptr)
+        {
+            info.setText (juce::String::fromUTF8 ("MIDI Learn indisponível nesta janela."),
+                          juce::dontSendNotification);
+            return;
+        }
+
+        learnActive = true;
+        learnButton.setButtonText (juce::String::fromUTF8 ("Ouvindo..."));
+        info.setText (juce::String::fromUTF8 ("Aprender: toque/mova um controle no controlador MIDI..."),
+                      juce::dontSendNotification);
+
+        juce::Component::SafePointer<MidiSendEditor> safe (this);
+        learnHub->listen ([safe] (const juce::MidiMessage& msg)
+        {
+            if (safe != nullptr)
+                safe->applyLearned (msg);
+        });
+    }
+
+    void applyLearned (const juce::MidiMessage& msg)
+    {
+        int command = 0;
+        int data1 = 0, data2 = 0;
+        juce::String extra;
+
+        if (msg.isNoteOn())              { command = 1; data1 = msg.getNoteNumber(); data2 = msg.getVelocity(); }
+        else if (msg.isNoteOff())         { command = 2; data1 = msg.getNoteNumber(); data2 = msg.getVelocity(); }
+        else if (msg.isController())      { command = 3; data1 = msg.getControllerNumber(); data2 = msg.getControllerValue(); }
+        else if (msg.isProgramChange())   { command = 4; data1 = msg.getProgramChangeNumber(); }
+        else if (msg.isPitchWheel())      { command = 5; data1 = msg.getPitchWheelValue(); }
+        else if (msg.isChannelPressure()) { command = 6; data1 = msg.getChannelPressureValue(); }
+        else if (msg.isAftertouch())      { command = 7; data1 = msg.getNoteNumber(); data2 = msg.getAfterTouchValue(); }
+        else if (msg.isSysEx())
+        {
+            command = 8;
+            const std::vector<juce::uint8> raw (msg.getSysExData(),
+                                               msg.getSysExData() + msg.getSysExDataSize());
+            extra = sysExToHex (raw);
+        }
+        else
+        {
+            // Clock/active sensing etc.: ignora e CONTINUA ouvindo.
+            return;
+        }
+
+        if (learnHub != nullptr)
+            learnHub->cancel();
+
+        learnActive = false;
+        learnButton.setButtonText (juce::String::fromUTF8 ("Aprender"));
+
+        const int learnedChannel = juce::jlimit (1, 16, msg.getChannel());
+
+        typeBox.setSelectedId (command, juce::dontSendNotification);
+        channelEditor.setText (juce::String (learnedChannel), juce::dontSendNotification);
+        data1Editor.setText (juce::String (data1), juce::dontSendNotification);
+        data2Editor.setText (juce::String (data2), juce::dontSendNotification);
+
+        if (extra.isNotEmpty())
+            extraEditor.setText (extra, juce::dontSendNotification);
+
+        updateLabels();
+        info.setText (juce::String::fromUTF8 ("Aprendido: ") + typeName (command - 1)
+                          + " ch" + juce::String (learnedChannel),
+                      juce::dontSendNotification);
     }
 
     void applyChanges()
@@ -528,6 +717,8 @@ private:
     std::vector<Project::MidiEvent> messages;   // cópia: escritas voltam via onApply
     std::function<void (const std::vector<Project::MidiEvent>&)> onApply;
     double defaultTimeSec = 0.0;
+    MidiLearnHub* learnHub = nullptr;   // opcional: recebe mensagens do controlador
+    bool learnActive = false;
 
     int selected = -1;
 
@@ -540,7 +731,7 @@ private:
     juce::ComboBox typeBox;
     juce::TextEditor timeEditor, channelEditor, data1Editor, data2Editor, extraEditor;
     juce::Label typeLabel, timeLabel, channelLabel, data1Label, data2Label, extraLabel, info;
-    juce::TextButton sendButton, addButton, updateButton, deleteButton, clearButton, closeButton;
+    juce::TextButton sendButton, addButton, updateButton, deleteButton, clearButton, learnButton, closeButton;
 };
 
 //==============================================================================
@@ -556,7 +747,8 @@ public:
                           std::vector<Project::MidiEvent> messages,
                           std::function<void (const std::vector<Project::MidiEvent>&)> onApply,
                           juce::Component* owner,
-                          double defaultTimeSec = 0.0)
+                          double defaultTimeSec = 0.0,
+                          MidiLearnHub* learnHub = nullptr)
         : juce::DialogWindow (juce::String::fromUTF8 ("Mensagens MIDI de envio"),
                               juce::Colour (0xff232930),
                               true)   // escapeKeyTriggersCloseButton
@@ -567,7 +759,7 @@ public:
 
         auto* content = new MidiSendEditor (router, outputId, midiChannel,
                                             std::move (messages), std::move (onApply),
-                                            defaultTimeSec);
+                                            defaultTimeSec, learnHub);
         content->onClose = [this] { delete this; };
         setContentOwned (content, true);
 

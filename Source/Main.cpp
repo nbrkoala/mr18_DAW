@@ -1670,8 +1670,11 @@ class PluginListDialogComponent : public juce::Component
 public:
     PluginListDialogComponent (const juce::Array<juce::PluginDescription>& types,
                                 const std::map<juce::String, std::vector<int>>& byMaker,
-                                std::function<void (const juce::String&)> onSelect)
-        : allTypes (types), manufacturers (byMaker), onSelectCallback (onSelect)
+                                std::function<void (const juce::String&)> onSelect,
+                                juce::StringArray* favouritesIn = nullptr,
+                                std::function<void()> onFavouritesChangedIn = {})
+        : allTypes (types), manufacturers (byMaker), onSelectCallback (std::move (onSelect)),
+          favourites (favouritesIn), onFavouritesChanged (std::move (onFavouritesChangedIn))
     {
         setSize (700, 550);
 
@@ -1688,8 +1691,37 @@ public:
         filterMakerBox.onChange = [this] { filterList(); };
         addAndMakeVisible (filterMakerBox);
 
+        onlyFavToggle.setButtonText (TRANS ("Só favoritos"));
+        onlyFavToggle.onClick = [this] { filterList(); };
+        addAndMakeVisible (onlyFavToggle);
+
+        favToggle.setButtonText (juce::String::fromUTF8 ("★ Favoritar/desfavoritar"));
+        favToggle.onClick = [this]
+        {
+            if (favourites == nullptr)
+                return;
+
+            auto* pi = dynamic_cast<PluginItem*> (tree.getSelectedItem (0));
+
+            if (pi == nullptr)
+                return;
+
+            const auto id = pi->pluginDesc.createIdentifierString();
+
+            if (favourites->contains (id))
+                favourites->removeString (id);
+            else
+                favourites->add (id);
+
+            if (onFavouritesChanged)
+                onFavouritesChanged();
+
+            filterList();
+        };
+        addAndMakeVisible (favToggle);
+
         // TreeView para mostrar plugins agrupados
-        tree.setRootItem (new ManufacturerTreeItem (manufacturers, allTypes));
+        tree.setRootItem (new ManufacturerTreeItem (manufacturers, allTypes, {}, {}, {}, favourites, false));
         tree.setRootItemVisible (false);
         tree.setMultiSelectEnabled (false);
         tree.setColour (juce::TreeView::backgroundColourId, juce::Colour (0xff2d353f));
@@ -1714,9 +1746,13 @@ public:
     {
         auto r = getLocalBounds().reduced (10);
         auto top = r.removeFromTop (30);
-        searchBox.setBounds (top.removeFromLeft (250));
-        top.removeFromLeft (10);
-        filterMakerBox.setBounds (top.removeFromLeft (200));
+        searchBox.setBounds (top.removeFromLeft (220));
+        top.removeFromLeft (8);
+        filterMakerBox.setBounds (top.removeFromLeft (170));
+        top.removeFromLeft (8);
+        onlyFavToggle.setBounds (top.removeFromLeft (110));
+        top.removeFromLeft (8);
+        favToggle.setBounds (top.removeFromLeft (170));
         r.removeFromTop (8);
 
         auto bottom = r.removeFromBottom (36);
@@ -1729,9 +1765,13 @@ private:
     juce::Array<juce::PluginDescription> allTypes;
     std::map<juce::String, std::vector<int>> manufacturers;
     std::function<void (const juce::String&)> onSelectCallback;
+    juce::StringArray* favourites = nullptr;          // lista viva (MainComponent)
+    std::function<void()> onFavouritesChanged;         // persiste ao alternar
 
     juce::TextEditor searchBox;
     juce::ComboBox filterMakerBox;
+    juce::ToggleButton onlyFavToggle;
+    juce::TextButton favToggle;
     juce::TreeView tree;
     juce::TextButton closeButton;
 
@@ -1743,7 +1783,8 @@ private:
         tree.deleteRootItem();
         tree.setRootItem (new ManufacturerTreeItem (manufacturers, allTypes, searchText,
                                                      selectedMaker == TRANS ("(Todos os fabricantes)") ? juce::String() : selectedMaker,
-                                                     onSelectCallback));
+                                                     onSelectCallback, favourites,
+                                                     onlyFavToggle.getToggleState()));
     }
 
     // Item de fabricante no tree
@@ -1753,8 +1794,11 @@ private:
                               const juce::Array<juce::PluginDescription>& types,
                               const juce::String& filter = {},
                               const juce::String& makerFilter = {},
-                              std::function<void (const juce::String&)> cb = {})
-            : filterText (filter), makerFilterText (makerFilter), onSelectCallback (cb)
+                              std::function<void (const juce::String&)> cb = {},
+                              const juce::StringArray* favouritesIn = nullptr,
+                              bool onlyFavouritesIn = false)
+            : filterText (filter), makerFilterText (makerFilter), onSelectCallback (std::move (cb)),
+              favourites (favouritesIn), onlyFavourites (onlyFavouritesIn)
         {
             for (const auto& [maker, indices] : byMaker)
             {
@@ -1764,6 +1808,10 @@ private:
                 std::vector<int> filteredIndices;
                 for (int idx : indices)
                 {
+                    if (onlyFavourites && favourites != nullptr
+                        && ! favourites->contains (types[idx].createIdentifierString()))
+                        continue;
+
                     if (filterText.isEmpty() ||
                         types[idx].name.toLowerCase().contains (filterText) ||
                         types[idx].pluginFormatName.toLowerCase().contains (filterText))
@@ -1773,7 +1821,7 @@ private:
                 }
 
                 if (! filteredIndices.empty())
-                    addSubItem (new MakerItem (maker, filteredIndices, types, onSelectCallback));
+                    addSubItem (new MakerItem (maker, filteredIndices, types, onSelectCallback, favourites));
             }
         }
 
@@ -1782,14 +1830,18 @@ private:
 
         juce::String filterText, makerFilterText;
         std::function<void (const juce::String&)> onSelectCallback;
+        const juce::StringArray* favourites = nullptr;
+        bool onlyFavourites = false;
     };
 
     struct MakerItem : public juce::TreeViewItem
     {
         MakerItem (const juce::String& maker, const std::vector<int>& indices,
                    const juce::Array<juce::PluginDescription>& types,
-                   std::function<void (const juce::String&)> cb)
-            : makerName (maker), pluginIndices (indices), allTypes (types), onSelectCallback (cb) {}
+                   std::function<void (const juce::String&)> cb,
+                   const juce::StringArray* favouritesIn = nullptr)
+            : makerName (maker), pluginIndices (indices), allTypes (types),
+              onSelectCallback (std::move (cb)), favourites (favouritesIn) {}
 
         bool mightContainSubItems() override { return true; }
         juce::String getUniqueName() const override { return "maker_" + makerName; }
@@ -1811,7 +1863,7 @@ private:
             {
                 clearSubItems();
                 for (int idx : pluginIndices)
-                    addSubItem (new PluginItem (allTypes[idx], onSelectCallback));
+                    addSubItem (new PluginItem (allTypes[idx], onSelectCallback, favourites));
             }
         }
 
@@ -1819,12 +1871,14 @@ private:
         std::vector<int> pluginIndices;
         const juce::Array<juce::PluginDescription>& allTypes;
         std::function<void (const juce::String&)> onSelectCallback;
+        const juce::StringArray* favourites = nullptr;
     };
 
     struct PluginItem : public juce::TreeViewItem
     {
-        PluginItem (const juce::PluginDescription& desc, std::function<void (const juce::String&)> cb)
-            : pluginDesc (desc), onSelectCallback (cb) {}
+        PluginItem (const juce::PluginDescription& desc, std::function<void (const juce::String&)> cb,
+                    const juce::StringArray* favouritesIn = nullptr)
+            : pluginDesc (desc), onSelectCallback (std::move (cb)), favourites (favouritesIn) {}
 
         bool mightContainSubItems() override { return false; }
         juce::String getUniqueName() const override { return "plugin_" + pluginDesc.createIdentifierString(); }
@@ -1836,7 +1890,11 @@ private:
 
             g.setColour (juce::Colours::white);
             g.setFont (juce::Font (12.0f));
-            g.drawText (pluginDesc.name + "  [" + pluginDesc.pluginFormatName + "]  v" + pluginDesc.version,
+
+            const bool fav = favourites != nullptr
+                             && favourites->contains (pluginDesc.createIdentifierString());
+            const juce::String prefix = fav ? juce::String::fromUTF8 ("★ ") : juce::String();
+            g.drawText (prefix + pluginDesc.name + "  [" + pluginDesc.pluginFormatName + "]  v" + pluginDesc.version,
                         24, 0, width - 32, height, juce::Justification::centredLeft);
         }
 
@@ -1848,6 +1906,7 @@ private:
 
         juce::PluginDescription pluginDesc;
         std::function<void (const juce::String&)> onSelectCallback;
+        const juce::StringArray* favourites = nullptr;
     };
 };
 
@@ -2169,6 +2228,17 @@ public:
         if (auto xml = parseXML (appDataDir().getChildFile ("plugins.xml")))
             knownPlugins.recreateFromXml (*xml);
 
+        // Favoritos da lista de plugins (persistidos em texto simples).
+        if (favouritesFile().existsAsFile())
+        {
+            juce::StringArray lines;
+            lines.addLines (favouritesFile().loadFileAsString());
+
+            for (auto& l : lines)
+                if (l.trim().isNotEmpty())
+                    favouritePlugins.add (l.trim());
+        }
+
         // Áudio
         std::unique_ptr<XmlElement> saved = parseXML (appDataDir().getChildFile ("audio.xml"));
         auto error = deviceManager.initialise (18, 18, saved.get(), true);
@@ -2484,7 +2554,7 @@ public:
                                                      session.sendChangeMessage();
                                                  }
                                              },
-                                             &arrange, atSec);
+                                             &arrange, atSec, &midiLearnHub);
         };
 
         addAndMakeVisible (arrange);
@@ -4994,7 +5064,9 @@ private:
     juce::MidiDeviceListConnection midiDeviceListConnection;
     juce::StringArray midiDevices;
     MidiRecorder midiRecorder;
+    MidiLearnHub midiLearnHub;   // MIDI Learn das janelas de mensagens de envio
     bool midiOnlyRecording = false;
+    bool midiRecordingAlongsideAudio = false;   // gravação combinada: MIDI junto com áudio
     int midiLearnParam = -1;      // param id (XAirParams) aguardando CC
     int midiLearnChannel = 0;     // 0=all 1..16
     std::map<int,int> midiCcToParam;   // (canal*128+controller) -> paramId
@@ -5112,6 +5184,7 @@ private:
 
     void handleMidiMessageOnMessageThread (const juce::MidiMessage& msg, const juce::String& sourceId = {})
     {
+        midiLearnHub.deliver (msg);   // janelas "Aprender" (mensagens de envio)
         recordIncomingMidiMessage (msg, sourceId);
         routeIncomingMidiThru (sourceId, msg);
 
@@ -9858,7 +9931,7 @@ private:
 
     void recordIncomingMidiMessage (const juce::MidiMessage& msg, const juce::String& sourceId)
     {
-        if (! session.recording || ! midiOnlyRecording) return;
+        if (! session.recording || (! midiOnlyRecording && ! midiRecordingAlongsideAudio)) return;
         if (msg.isMidiClock() || msg.isMidiStart() || msg.isMidiStop() || msg.isMidiContinue()) return;
 
         const double wallClockMs = (double) juce::Time::getMillisecondCounter();
@@ -9988,6 +10061,16 @@ private:
         if (recorder.isRecording())
         {
             recorder.stop();              // PARAR imediato ao clicar gravar novamente; não espera salvar
+
+            // Fecha a captura MIDI combinada e grava os eventos no projeto.
+            if (midiRecordingAlongsideAudio)
+            {
+                midiRecorder.stopAtWallClock ((double) juce::Time::getMillisecondCounter());
+                auto recordedMidi = midiRecorder.allEvents();
+                midiRecordingAlongsideAudio = false;
+                appendRecordedMidiEvents (recordedMidi);
+            }
+
             regionPlaying = false;
             remoteSequenceActive = false;   // parar a gravação encerra a sequência (o timer captura antes, ver seqActiveAtEnd)
             remoteSequencePos = -1;
@@ -10129,6 +10212,14 @@ private:
             return;
         }
 
+        // Gravação combinada: se há faixas MIDI armadas junto com o áudio,
+        // captura MIDI na mesma passada (mesmo relógio/posição inicial).
+        if (hasArmedMidiTracks())
+        {
+            midiRecorder.start (recStartSec, (double) juce::Time::getMillisecondCounter(), armedMidiTracks());
+            midiRecordingAlongsideAudio = true;
+        }
+
         session.recording = true;
         session.playing = true;   // playhead acompanha enquanto grava
         session.lastTakeFolder = folder;
@@ -10183,13 +10274,26 @@ private:
     MR18Finder finder;
     AudioPluginFormatManager formatManager;
     KnownPluginList knownPlugins;
+    juce::StringArray favouritePlugins;   // identificadores estáveis (createIdentifierString)
+
+    juce::File favouritesFile() const { return appDataDir().getChildFile ("plugin-favorites.txt"); }
+
+    void saveFavouritePlugins() const
+    {
+        juce::String text;
+
+        for (const auto& f : favouritePlugins)
+            text << f << "\n";
+
+        favouritesFile().replaceWithText (text);
+    }
     AudioDeviceManager deviceManager;
     DryRecorder recorder;
     double playheadBeforeStart = 0.0;   // posição antes de gravar/tocar; volta aqui ao parar
     Player player { session, formatManager };
 
     ArrangeView arrange { session, osc };
-    TrackList trackList { session, osc, &player.getMidiRouter() };
+    TrackList trackList { session, osc, &player.getMidiRouter(), &midiLearnHub };
     juce::TooltipWindow tooltipWindow { this, 700 };   // sem isto, setTooltip() não aparece (ex.: seta "lista das regiões")
     juce::UndoManager undoManager;   // editar desfazer/refazer
 
@@ -11284,6 +11388,7 @@ private:
                     salvarComoItem.shortcutKeyDescription = "Cmd+Shift+S";
                     m.addItem (salvarComoItem);
                 }
+                m.addItem (105, juce::String::fromUTF8 ("Informações do projeto..."));
                 m.addSeparator();
                 m.addItem (104, juce::String::fromUTF8 ("Configurações"));            // abre aba Configurações
                 m.addItem (140, juce::String::fromUTF8 ("Limpar Pasta"));
@@ -11322,6 +11427,9 @@ private:
                 m.addItem (121, juce::String::fromUTF8 ("Duplicar"));     // duplica selecionadas (multi)
                 m.addItem (122, juce::String::fromUTF8 ("Apagar"));       // apaga selecionadas (multi)
                 m.addItem (123, juce::String::fromUTF8 ("Congelar"));
+                m.addSeparator();
+                m.addItem (124, juce::String::fromUTF8 ("Exportar mensagens MIDI de envio..."));
+                m.addItem (125, juce::String::fromUTF8 ("Importar mensagens MIDI de envio..."));
             }
             else if (topIndex == 4)   // Plugin
             {
@@ -11383,6 +11491,7 @@ private:
             case 102: salvarProjeto(); break;                      // salvar: sobrescreve o projeto aberto
             case 103: salvarProjetoComo(); break;                  // salvar como...: escolhe pasta + copia arquivos
             case 104: showSettingsDialog(); break;                  // Configurações (popup flutuante)
+            case 105: showProjectInfoDialog(); break;               // Informações do projeto (metadados)
             case 109: juce::JUCEApplication::getInstance()->systemRequestedQuit(); break;   // encerrar
             case 140: showCleanFolderDialog(); break;                   // MR18 DAW -> Limpar Pasta
             case 141: backupProjectFolder(); break;                     // MR18 DAW -> Backup portátil
@@ -11415,6 +11524,8 @@ private:
             case 121: arrange.duplicateSelectedTracks(); break;   // duplica selecionadas
             case 122: arrange.deleteSelectedTracks(); break;      // apaga selecionadas
             case 123: /* Congelar */ break;
+            case 124: exportMidiSendMessages(); break;             // exporta mensagens MIDI de envio
+            case 125: importMidiSendMessages(); break;             // importa mensagens MIDI de envio
             default: break;
         }
     }
@@ -11631,7 +11742,9 @@ private:
             new PluginListDialogComponent (types, byMaker, [this] (const juce::String& name)
             {
                 status.setText (TRANS ("Plugin selecionado: ") + name, dontSendNotification);
-            }), true);
+            },
+            &favouritePlugins,
+            [this] { saveFavouritePlugins(); }), true);
         opts.escapeKeyTriggersCloseButton = true;
         opts.useNativeTitleBar = true;
         opts.resizable = true;
@@ -11640,6 +11753,191 @@ private:
        #else
         opts.launchAsync();
        #endif
+    }
+
+    // Metadados do projeto (título/artista/gênero/comentário) salvos no .mr18.
+    void showProjectInfoDialog()
+    {
+        auto* aw = new juce::AlertWindow (juce::String::fromUTF8 ("Informações do projeto"),
+                                          juce::String::fromUTF8 ("Metadados gravados no arquivo .mr18."),
+                                          juce::AlertWindow::InfoIcon);
+        aw->addTextEditor ("name", projectData.name, juce::String::fromUTF8 ("Título"));
+        aw->addTextEditor ("artist", projectData.artist, juce::String::fromUTF8 ("Artista/Autor"));
+        aw->addTextEditor ("genre", projectData.genre, juce::String::fromUTF8 ("Gênero"));
+        aw->addTextEditor ("comment", projectData.comment, juce::String::fromUTF8 ("Comentário"));
+        aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (juce::String::fromUTF8 ("Cancelar"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+        juce::Component::SafePointer<MainComponent> safe (this);
+
+        aw->enterModalState (true,
+            juce::ModalCallbackFunction::create ([safe, aw] (int result)
+            {
+                if (result == 1 && safe != nullptr)
+                {
+                    safe->projectData.name = aw->getTextEditorContents ("name").trim();
+                    if (safe->projectData.name.isEmpty())
+                        safe->projectData.name = "Projeto";
+                    safe->projectData.artist = aw->getTextEditorContents ("artist").trim();
+                    safe->projectData.genre = aw->getTextEditorContents ("genre").trim();
+                    safe->projectData.comment = aw->getTextEditorContents ("comment").trim();
+                    safe->projectDirty = true;
+                    safe->status.setText (juce::String::fromUTF8 ("Informações do projeto atualizadas."),
+                                          juce::dontSendNotification);
+                }
+                delete aw;
+            }),
+            false);
+    }
+
+    // Mensagens MIDI de envio: exporta/importa por nome de faixa num arquivo
+    // `.mr18midi` (XML), independente do projeto. Import acrescenta mensagens
+    // às faixas de mesmo nome (sem duplicar em outra faixa).
+    void exportMidiSendMessages()
+    {
+        auto root = std::make_shared<juce::XmlElement> ("mr18MidiSend");
+        root->setAttribute ("version", 1);
+
+        int total = 0;
+
+        for (const auto& t : session.trackDefs)
+        {
+            if (t.midiSendMessages.empty())
+                continue;
+
+            auto* tx = root->createNewChildElement ("track");
+            tx->setAttribute ("name", t.name);
+
+            for (const auto& m : t.midiSendMessages)
+            {
+                auto* sx = tx->createNewChildElement ("midiSend");
+                sx->setAttribute ("time", m.timeSec);
+                sx->setAttribute ("type", m.type);
+                sx->setAttribute ("channel", m.channel);
+                sx->setAttribute ("data1", m.data1);
+                sx->setAttribute ("data2", m.data2);
+                sx->setAttribute ("length", m.lengthSec);
+                if (! m.sysEx.empty())
+                    sx->setAttribute ("sysEx", Project::midiBytesToHex (m.sysEx));
+                ++total;
+            }
+        }
+
+        if (total <= 0)
+        {
+            status.setText (juce::String::fromUTF8 ("Nenhuma mensagem MIDI de envio para exportar."),
+                            dontSendNotification);
+            return;
+        }
+
+        chooser = std::make_unique<juce::FileChooser> (
+            juce::String::fromUTF8 ("Exportar mensagens MIDI de envio"),
+            currentProjectDir.isDirectory() ? currentProjectDir : juce::File (settings.recordingsFolder),
+            "*.mr18midi");
+
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                  | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [this, root] (const juce::FileChooser& fc)
+                              {
+                                  juce::File dest = fc.getResult();
+                                  if (dest == juce::File()) return;
+                                  if (! dest.hasFileExtension ("mr18midi"))
+                                      dest = dest.withFileExtension ("mr18midi");
+
+                                  if (root->writeTo (dest))
+                                      status.setText (juce::String::fromUTF8 ("Mensagens MIDI exportadas: ")
+                                                          + dest.getFileName(),
+                                                      dontSendNotification);
+                                  else
+                                      status.setText (juce::String::fromUTF8 ("Falha ao exportar mensagens MIDI."),
+                                                      dontSendNotification);
+                              });
+    }
+
+    void importMidiSendMessages()
+    {
+        chooser = std::make_unique<juce::FileChooser> (
+            juce::String::fromUTF8 ("Importar mensagens MIDI de envio"),
+            currentProjectDir.isDirectory() ? currentProjectDir : juce::File (settings.recordingsFolder),
+            "*.mr18midi;*.xml");
+
+        chooser->launchAsync (juce::FileBrowserComponent::openMode
+                                  | juce::FileBrowserComponent::canSelectFiles,
+                              [this] (const juce::FileChooser& fc)
+                              {
+                                  const juce::File src = fc.getResult();
+                                  if (src == juce::File()) return;
+
+                                  auto xml = juce::parseXML (src);
+
+                                  if (xml == nullptr || xml->getTagName() != "mr18MidiSend")
+                                  {
+                                      juce::AlertWindow::showMessageBoxAsync (
+                                          juce::AlertWindow::WarningIcon,
+                                          juce::String::fromUTF8 ("Importar mensagens MIDI"),
+                                          juce::String::fromUTF8 ("Arquivo de mensagens MIDI inválido."));
+                                      return;
+                                  }
+
+                                  int applied = 0, skipped = 0;
+
+                                  for (auto* tx : xml->getChildWithTagNameIterator ("track"))
+                                  {
+                                      const auto name = tx->getStringAttribute ("name");
+                                      int idx = -1;
+
+                                      for (size_t i = 0; i < session.trackDefs.size(); ++i)
+                                          if (session.trackDefs[i].name.equalsIgnoreCase (name))
+                                          {
+                                              idx = (int) i;
+                                              break;
+                                          }
+
+                                      if (idx < 0)
+                                      {
+                                          ++skipped;
+                                          continue;
+                                      }
+
+                                      auto& list = session.trackDefs[(size_t) idx].midiSendMessages;
+
+                                      for (auto* sx : tx->getChildWithTagNameIterator ("midiSend"))
+                                      {
+                                          Project::MidiEvent m;
+                                          m.timeSec = sx->getDoubleAttribute ("time");
+                                          m.type = juce::jlimit (0, 7, sx->getIntAttribute ("type"));
+                                          m.channel = juce::jlimit (1, 16, sx->getIntAttribute ("channel", 1));
+                                          m.data1 = sx->getIntAttribute ("data1");
+                                          m.data2 = sx->getIntAttribute ("data2");
+                                          m.lengthSec = sx->getDoubleAttribute ("length");
+                                          const auto sysEx = sx->getStringAttribute ("sysEx");
+                                          if (sysEx.isNotEmpty())
+                                              m.sysEx = Project::midiHexToBytes (sysEx);
+                                          list.push_back (m);
+                                          ++applied;
+                                      }
+
+                                      std::stable_sort (list.begin(), list.end(),
+                                                        [] (const Project::MidiEvent& a, const Project::MidiEvent& b)
+                                                        { return a.timeSec < b.timeSec; });
+                                  }
+
+                                  if (applied > 0)
+                                  {
+                                      projectDirty = true;
+                                      session.sendChangeMessage();
+                                      arrange.repaint();
+                                  }
+
+                                  juce::String msg;
+                                  msg << juce::String::fromUTF8 ("Mensagens importadas: ") << applied;
+
+                                  if (skipped > 0)
+                                      msg << juce::String::fromUTF8 ("; faixas não encontradas: ") << skipped;
+
+                                  status.setText (msg, dontSendNotification);
+                              });
     }
 
     void iniciarNovoProjeto()

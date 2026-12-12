@@ -30,6 +30,7 @@ namespace Project
         double timeSec = 0.0;
         int type = 0;        // 0=noteOn 1=noteOff 2=CC 3=program 4=pitchBend 5=pressure 6=polyPressure 7=SysEx
         int channel = 1;
+        int channelMask = 0;       // bit0=canal 1..bit15=canal 16; 0 = só `channel`
         int data1 = 0, data2 = 0;   // pitchBend: data1=0..16383; others clamped 0..127 by renderer
         double lengthSec = 0.0;   // duração da nota (para note on / note + duração)
         std::vector<uint8> sysEx;   // SysEx inner bytes; renderer adds F0/F7. Stored as hex in .mr18.
@@ -138,6 +139,9 @@ namespace Project
     struct Data
     {
         String name = "Projeto";
+        String artist;            // metadados do projeto (Informações do projeto)
+        String genre;
+        String comment;
         double bpm = 120.0;
         int numerator = 4, denominator = 4;
         double sampleRate = 48000.0;
@@ -432,6 +436,8 @@ namespace Project
             sx->setAttribute ("time", m.timeSec);
             sx->setAttribute ("type", m.type);
             sx->setAttribute ("channel", m.channel);
+            if (m.channelMask != 0)
+                sx->setAttribute ("channelMask", m.channelMask);
             sx->setAttribute ("data1", m.data1);
             sx->setAttribute ("data2", m.data2);
             sx->setAttribute ("length", m.lengthSec);
@@ -471,6 +477,9 @@ namespace Project
         XmlElement root ("mr18project");
         root.setAttribute ("version", 2);
         root.setAttribute ("name", d.name);
+        root.setAttribute ("artist", d.artist);
+        root.setAttribute ("genre", d.genre);
+        root.setAttribute ("comment", d.comment);
         root.setAttribute ("bpm", d.bpm);
         root.setAttribute ("numerator", d.numerator);
         root.setAttribute ("denominator", d.denominator);
@@ -594,6 +603,8 @@ namespace Project
             x->setAttribute ("time", e.timeSec);
             x->setAttribute ("type", e.type);
             x->setAttribute ("channel", e.channel);
+            if (e.channelMask != 0)
+                x->setAttribute ("channelMask", e.channelMask);
             x->setAttribute ("data1", e.data1);
             x->setAttribute ("data2", e.data2);
             x->setAttribute ("length", e.lengthSec);
@@ -706,6 +717,9 @@ namespace Project
 
         d = {};
         d.name = xml->getStringAttribute ("name", "Projeto");
+        d.artist = xml->getStringAttribute ("artist");
+        d.genre = xml->getStringAttribute ("genre");
+        d.comment = xml->getStringAttribute ("comment");
         d.bpm = xml->getDoubleAttribute ("bpm", 120.0);
 
         if (std::isnan (d.bpm))   // NaN vindo de atributo inválido (ex.: bpm="nan")
@@ -803,6 +817,7 @@ namespace Project
                 m.timeSec = sx->getDoubleAttribute ("time", 0.0);
                 m.type = jlimit (0, 7, sx->getIntAttribute ("type", 2));
                 m.channel = jlimit (1, 16, sx->getIntAttribute ("channel", 1));
+                m.channelMask = sx->getIntAttribute ("channelMask", 0);
                 m.data1 = sx->getIntAttribute ("data1", 0);
                 m.data2 = sx->getIntAttribute ("data2", 0);
                 m.lengthSec = sx->getDoubleAttribute ("length", 0.0);
@@ -907,6 +922,7 @@ namespace Project
             ev.timeSec = x->getDoubleAttribute ("time");
             ev.type = x->getIntAttribute ("type");
             ev.channel = x->getIntAttribute ("channel", 1);
+            ev.channelMask = x->getIntAttribute ("channelMask", 0);
             ev.data1 = x->getIntAttribute ("data1");
             ev.data2 = x->getIntAttribute ("data2");
             ev.lengthSec = x->getDoubleAttribute ("length");

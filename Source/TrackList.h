@@ -11,8 +11,9 @@ class TrackRow : public Component, private ChangeListener
 {
 public:
     TrackRow (Session& s, MR18Osc& o, int idx, AudioFormatManager& fm, AudioThumbnailCache& cache,
-              MidiRouter* midiRouterIn = nullptr)
-        : session (s), osc (o), index (idx), thumb (512, fm, cache), midiRouter (midiRouterIn)
+              MidiRouter* midiRouterIn = nullptr, MidiLearnHub* midiLearnHubIn = nullptr)
+        : session (s), osc (o), index (idx), thumb (512, fm, cache),
+          midiRouter (midiRouterIn), midiLearnHub (midiLearnHubIn)
     {
         thumb.addChangeListener (this);
 
@@ -183,7 +184,7 @@ public:
                                              safeThis->session.trackDefs[(size_t) idx].midiSendMessages = updated;
                                              safeThis->session.sendChangeMessage();
                                          },
-                                         this, 0.0);
+                                         this, 0.0, midiLearnHub);
     }
 
     void paint (Graphics& g) override
@@ -270,6 +271,7 @@ private:
     int index;
     AudioThumbnail thumb;
     MidiRouter* midiRouter = nullptr;   // opcional: só para trilhas MIDI com saída
+    MidiLearnHub* midiLearnHub = nullptr;   // opcional: MIDI Learn do editor de mensagens
     TextEditor nameEditor;
     ComboBox inBox, outBox;
     TextButton arm { "R" }, mute { "M" }, solo { "S" }, removeButton { "×" };
@@ -296,8 +298,9 @@ public:
     std::function<void (const File&)> onTakeLoaded;
     File browseStartFolder;
 
-    explicit TrackList (Session& s, MR18Osc& o, MidiRouter* midiRouterIn = nullptr)
-        : session (s), osc (o), cache (32), midiRouter (midiRouterIn)
+    explicit TrackList (Session& s, MR18Osc& o, MidiRouter* midiRouterIn = nullptr,
+                        MidiLearnHub* midiLearnHubIn = nullptr)
+        : session (s), osc (o), cache (32), midiRouter (midiRouterIn), midiLearnHub (midiLearnHubIn)
     {
         formatManager.registerBasicFormats();
 
@@ -365,7 +368,7 @@ public:
 
         for (size_t i = 0; i < session.trackDefs.size(); ++i)
         {
-            auto* r = new TrackRow (session, osc, (int) i, formatManager, cache, midiRouter);
+            auto* r = new TrackRow (session, osc, (int) i, formatManager, cache, midiRouter, midiLearnHub);
             r->onRemoveTrack = [this] (TrackRow* rowToRemove)
             {
                 int idxToRemove = -1;
@@ -454,6 +457,7 @@ private:
     AudioFormatManager formatManager;
     AudioThumbnailCache cache;
     MidiRouter* midiRouter = nullptr;
+    MidiLearnHub* midiLearnHub = nullptr;
     OwnedArray<TrackRow> rows;
     Component content;
     Viewport viewport;

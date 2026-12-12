@@ -34,6 +34,39 @@ namespace MixRender
         int missingClips = 0;
     };
 
+    // Dither TPDF (triangular) para export em 16 bits: ruído de ±1 LSB
+    // (soma de duas uniformes) antes da quantização, evitando distorção de
+    // correlação em passagens baixas. 24/32 bits ficam sem dither.
+    struct TpdfDither
+    {
+        juce::uint32 state = 0x9e3779b9u;
+
+        float nextNoise() noexcept
+        {
+            // xorshift32 (rápido, sem alocação; qualidade suficiente p/ dither)
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            const float a = (float) (state & 0xffffff) / 16777216.0f;   // [0,1)
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            const float b = (float) (state & 0xffffff) / 16777216.0f;   // [0,1)
+            return (a + b - 1.0f) / 32768.0f;   // ±1 LSB p/ 16 bits
+        }
+
+        void apply (juce::AudioBuffer<float>& buffer, int numSamples) noexcept
+        {
+            for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            {
+                auto* data = buffer.getWritePointer (ch);
+
+                for (int i = 0; i < numSamples; ++i)
+                    data[i] += nextNoise();
+            }
+        }
+    };
+
     inline juce::int64 availableDiskSpace (const juce::File& folder)
     {
       #if JUCE_MAC || JUCE_LINUX
@@ -242,6 +275,7 @@ namespace MixRender
 
         constexpr int blockSize = 65536;
         juce::AudioBuffer<float> block (2, blockSize);
+        TpdfDither dither;
 
         for (juce::int64 pos = 0; pos < numSamples; pos += blockSize)
         {
@@ -331,6 +365,9 @@ namespace MixRender
                     block.addSample (1, i, r * gain * rGain);
                 }
             }
+
+            if (safeBits == 16)
+                dither.apply (block, n);   // antes da quantização p/ 16 bits
 
             if (! writer->writeFromAudioSampleBuffer (block, 0, n))
             {

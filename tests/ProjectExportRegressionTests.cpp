@@ -195,9 +195,13 @@ int main()
 
     // Project round trip + `CLICK` output type fields + `midi` separate.
     {
+        // Metadados do projeto persistem no .mr18.
+        d.artist = "Artista Teste"; d.genre = "Rock"; d.comment = "Comentario do projeto";
+
         // Mensagens MIDI de envio rápido persistem no .mr18 (com e sem SysEx).
         Project::MidiEvent sendMsg;
         sendMsg.track = 1; sendMsg.timeSec = 2.5; sendMsg.type = 2; sendMsg.channel = 3;
+        sendMsg.channelMask = (1 << 0) | (1 << 2) | (1 << 4);   // canais 1,3,5
         sendMsg.data1 = 7; sendMsg.data2 = 99;
         d.tracks[1].midiSendMessages.push_back (sendMsg);
         Project::MidiEvent sysExMsg;
@@ -212,6 +216,8 @@ int main()
         check (loaded.tracks.size()==d.tracks.size(), "project tracks roundtrip");
         check (loaded.clips.size()==d.clips.size(), "project clips roundtrip");
         check (loaded.clips[0].playRate==originalRate && loaded.clips[0].offsetSec==originalOffset, "project clip fields roundtrip");
+        check (loaded.artist == "Artista Teste" && loaded.genre == "Rock"
+               && loaded.comment == "Comentario do projeto", "project metadata roundtrip");
 
         const auto& msgs = loaded.tracks[1].midiSendMessages;
         check (msgs.size()==2, "midi send messages roundtrip count");
@@ -219,6 +225,8 @@ int main()
         {
             check (std::abs (msgs[0].timeSec-2.5) < 1.0e-9 && msgs[0].type==2 && msgs[0].channel==3
                    && msgs[0].data1==7 && msgs[0].data2==99, "midi send message fields roundtrip");
+            check (msgs[0].channelMask == ((1 << 0) | (1 << 2) | (1 << 4)),
+                   "midi send channel mask roundtrip");
             check (msgs[1].type==7 && msgs[1].sysEx.size()==3 && msgs[1].sysEx[2]==0x7F,
                    "midi send SysEx roundtrip");
         }

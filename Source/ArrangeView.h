@@ -631,6 +631,7 @@ public:
     void reorganizeClipFileForRegion (int index);   // move arquivo p/ subpasta da região
     void deleteClip (int index);
     void showClipContextMenu (int clipIdx, const juce::MouseEvent& e);
+    void normalizeClipPeak (int clipIdx, double targetDb = -0.1);
     void showMidiSendMenu (int trackIndex, const juce::MouseEvent& e);   // right-click em faixa MIDI na timeline
     void relinkClipFromDialog (int clipIdx);   // escolhe arquivo p/ clipe ausente
     void notifyProjectChanged();
@@ -7637,6 +7638,7 @@ inline void ArrangeView::showClipContextMenu (int clipIdx, const juce::MouseEven
     m.addItem (2, TRANS ("Duplicar"));
     m.addSeparator();
     m.addItem (3, TRANS ("Mostrar na pasta"));   // abre o Finder na pasta do arquivo
+    m.addItem (5, TRANS ("Normalizar (pico)..."));   // ajusta o ganho ao pico alvo
 
     if (missing)
         m.addItem (4, TRANS ("Localizar mídia..."));   // religa este clipe
@@ -7647,6 +7649,32 @@ inline void ArrangeView::showClipContextMenu (int clipIdx, const juce::MouseEven
                          if (result == 4)
                          {
                              relinkClipFromDialog (clipIdx);
+                             return;
+                         }
+
+                         if (result == 5)
+                         {
+                             if (clipIdx < 0 || clipIdx >= (int) data.clips.size())
+                                 return;
+
+                             auto* aw = new juce::AlertWindow (TRANS ("Normalizar clipe"),
+                                                               TRANS ("Ajusta o ganho do clipe para o pico alvo."),
+                                                               juce::AlertWindow::QuestionIcon);
+                             aw->addTextEditor ("target", "-0.1", TRANS ("Pico alvo (dBFS)"));
+                             aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+                             aw->addButton (TRANS ("Cancelar"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+                             juce::Component::SafePointer<ArrangeView> safe (this);
+                             aw->enterModalState (true,
+                                 juce::ModalCallbackFunction::create ([safe, aw, clipIdx] (int res)
+                                 {
+                                     if (res == 1 && safe != nullptr)
+                                         safe->normalizeClipPeak (clipIdx,
+                                                                  aw->getTextEditorContents ("target").getDoubleValue());
+
+                                     delete aw;
+                                 }),
+                                 false);
                              return;
                          }
 
@@ -7685,6 +7713,92 @@ inline void ArrangeView::showClipContextMenu (int clipIdx, const juce::MouseEven
                              }
                          }
                      });
+}
+
+// Normaliza o pico do clipe para `targetDb` (padrão -0,1 dBFS) ajustando o
+// ganho do clipe. A leitura do arquivo roda fora da UI thread.
+inline void ArrangeView::normalizeClipPeak (int clipIdx, double targetDb)
+{
+    if (clipIdx < 0 || clipIdx >= (int) data.clips.size())
+        return;
+
+    const Project::Clip clip = data.clips[(size_t) clipIdx];
+
+    if (clip.isClick || clip.isMidi)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon,
+                                                TRANS ("Normalizar clipe"),
+                                                TRANS ("Clipes de MIDI/clique não têm pico de áudio."));
+        return;
+    }
+
+    juce::File f (clip.file.isNotEmpty() ? clip.file : clip.sourceFile);
+
+    if (! f.existsAsFile() && clip.sourceFile.isNotEmpty())
+        f = juce::File (clip.sourceFile);
+
+    if (! f.existsAsFile())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                TRANS ("Normalizar clipe"),
+                                                TRANS ("Mídia do clipe não encontrada."));
+        return;
+    }
+
+    juce::Component::SafePointer<ArrangeView> safe (this);
+
+    juce::Thread::launch ([safe, f, clipIdx, targetDb]
+    {
+        double peak = 0.0;
+
+        {
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+           #if JUCE_MAC
+            fm.registerFormat (new juce::CoreAudioFormat(), true);
+           #endif
+
+            std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (f));
+
+            if (reader != nullptr && reader->lengthInSamples > 0)
+            {
+                constexpr int block = 65536;
+                const int numCh = (int) juce::jmax ((juce::uint32) 1, reader->numChannels);
+                juce::AudioBuffer<float> buf (numCh, block);
+
+                for (juce::int64 pos = 0; pos < reader->lengthInSamples; pos += block)
+                {
+                    const int n = (int) juce::jmin<juce::int64> (block, reader->lengthInSamples - pos);
+                    reader->read (&buf, 0, n, pos, true, true);
+
+                    for (int ch = 0; ch < numCh; ++ch)
+                        peak = juce::jmax (peak, (double) buf.getMagnitude (ch, 0, n));
+                }
+            }
+        }
+
+        juce::MessageManager::callAsync ([safe, clipIdx, targetDb, peak]
+        {
+            if (safe == nullptr)
+                return;
+
+            if (clipIdx < 0 || clipIdx >= (int) safe->data.clips.size())
+                return;
+
+            if (peak <= 1.0e-9)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                        TRANS ("Normalizar clipe"),
+                                                        TRANS ("Clipe silencioso (pico zero)."));
+                return;
+            }
+
+            const double target = juce::Decibels::decibelsToGain (targetDb);
+            safe->data.clips[(size_t) clipIdx].gain = target / peak;
+            safe->notifyProjectChanged();
+            safe->repaint();
+        });
+    });
 }
 
 // Localizar mídia de um clipe ausente: mantém track/posição/fades; atualiza só o caminho.
