@@ -2260,6 +2260,36 @@ public:
         plugins->onChainsChanged = [this] { saveChains(); mixerWeb.reload(); };   // preset carregado -> persiste já
         plugins->onBeforeChange = [this] { recordPluginUndo(); };
         player.onPluginStateChanged = [this] { session.sendChangeMessage(); };   // Carregando/Pronto/Erro -> redesenha painéis
+        // Plugin não abriu (movido/desinstalado/incompatível): avisa e OFERECE a
+        // busca manual nos plugins instalados. A lista conhecida só muda por busca.
+        player.onError = [this] (const String& message)
+        {
+            status.setText (message, dontSendNotification);
+
+            if (pluginScanOfferInFlight)
+                return;   // várias falhas em sequência: uma oferta só
+
+            pluginScanOfferInFlight = true;
+            juce::Component::SafePointer<MainComponent> safe (this);
+
+            juce::AlertWindow::showOkCancelBox (
+                juce::AlertWindow::WarningIcon,
+                juce::String::fromUTF8 ("Plugin não abriu"),
+                message + juce::String::fromUTF8 ("\n\nBuscar os plugins instalados (VST3/AU) agora?"),
+                juce::String::fromUTF8 ("Buscar plugins"),
+                juce::String::fromUTF8 ("Não"),
+                nullptr,
+                juce::ModalCallbackFunction::create ([safe] (int result)
+                {
+                    if (safe == nullptr)
+                        return;
+
+                    safe->pluginScanOfferInFlight = false;
+
+                    if (result == 1)
+                        safe->scanForNewPlugins();
+                }));
+        };
         plugins->onCopyChainRequested = [this] (int ch) { copyChainToClipboard (ch); };
         plugins->onPasteChainRequested = [this] (int ch) { pasteChainFromClipboard (ch); };
         plugins->canPasteChain = [this] { return hasCopiedChain; };
@@ -11524,18 +11554,20 @@ private:
             return;
         }
 
-        // Copiar ponteiros para o heap para o lambda (OwnedArray não é copiável)
-        std::vector<juce::AudioPluginFormat*> fmtPointers;
+        // Os formatos vivem além deste método: a thread do scan usa a mesma lista
+        // (ponteiros crus para um OwnedArray local ficariam pendurados).
+        auto sharedFormats = std::make_shared<juce::OwnedArray<juce::AudioPluginFormat>>();
         for (auto* f : formatsToScan)
-            fmtPointers.push_back (f);
+            sharedFormats->add (f);
+        formatsToScan.clear (false);   // posse transferida para sharedFormats
 
         // Escanear cada formato em sequência
-        juce::Thread::launch ([this, fmtPointers = std::move (fmtPointers)] () mutable
+        juce::Thread::launch ([this, sharedFormats] () mutable
         {
             int totalCount = 0;
             juce::String failed;
 
-            for (auto* fmt : fmtPointers)
+            for (auto* fmt : *sharedFormats)
             {
                 juce::FileSearchPath searchPaths (fmt->getDefaultLocationsToSearch());
                 juce::File deadMansPedal (appDataDir().getChildFile ("deadmanspedal_" + fmt->getName() + ".txt"));
@@ -11649,6 +11681,7 @@ private:
     bool settingsDialogOpen = false;
     std::vector<juce::Component::SafePointer<juce::DialogWindow>> extraDialogs;   // diálogos avulsos (fechados no destrutor)
     bool firewallPromptInFlight = false;   // prompt de admin do firewall em andamento (thread separada)
+    bool pluginScanOfferInFlight = false;  // oferta de scan após falha de plugin já aberta
     std::unique_ptr<FileChooser> chooser;
 
     // Fonte maior para os ícones do transporte.
