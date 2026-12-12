@@ -78,7 +78,13 @@ enum ShortcutId
     scPrevRegion,
     scNextRegion,
     scMinimizeTracks,
-    scDelete
+    scDelete,
+    scNewTrack,        // nova faixa
+    scDuplicate,       // duplicar seleção
+    scFocusMixer,      // aba Mixer (F5)
+    scFocusArrange,    // aba Gravação/arranjo (F6)
+    scImportAudio,     // importar áudio
+    scProjectInfo      // informações do projeto
 };
 
 struct ShortcutDef
@@ -3395,6 +3401,18 @@ public:
               juce::KeyPress ('F') },
             { scDelete,        TRANS ("Apagar seleção"),
               juce::KeyPress (juce::KeyPress::deleteKey) },
+            { scNewTrack,      TRANS ("Nova faixa"),
+              juce::KeyPress ('N', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0) },
+            { scDuplicate,     TRANS ("Duplicar seleção"),
+              juce::KeyPress ('D', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0) },
+            { scFocusMixer,    TRANS ("Ir para o Mixer"),
+              juce::KeyPress (juce::KeyPress::F5Key) },
+            { scFocusArrange,  TRANS ("Ir para Gravação/arranjo"),
+              juce::KeyPress (juce::KeyPress::F6Key) },
+            { scImportAudio,   TRANS ("Importar áudio"),
+              juce::KeyPress ('I', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0) },
+            { scProjectInfo,   TRANS ("Informações do projeto"),
+              juce::KeyPress ('I', juce::ModifierKeys::commandModifier, 0) },
         };
     }
 
@@ -3489,6 +3507,12 @@ public:
                 break;
 
             case scDelete: arrange.deleteSelected(); break;
+            case scNewTrack: arrange.askAddNovaTracks(); break;
+            case scDuplicate: arrange.duplicateSelected(); break;
+            case scFocusMixer: showTab (1); break;
+            case scFocusArrange: showTab (0); break;
+            case scImportAudio: showAudioImportDialog (juce::Array<juce::File>()); break;
+            case scProjectInfo: showProjectInfoDialog(); break;
             default: break;
         }
     }
@@ -11420,6 +11444,17 @@ private:
             {
                 m.addItem (110, juce::String::fromUTF8 ("Desfazer"), owner.canUndo());   // undo
                 m.addItem (111, juce::String::fromUTF8 ("Refazer"), owner.canRedo());    // redo
+                m.addSeparator();
+                m.addItem (112, juce::String::fromUTF8 ("Recortar"));
+                m.addItem (113, juce::String::fromUTF8 ("Copiar"));
+                m.addItem (114, juce::String::fromUTF8 ("Colar no playhead"));
+                m.addSeparator();
+                m.addItem (115, juce::String::fromUTF8 ("Dividir no playhead"));
+                m.addItem (116, juce::String::fromUTF8 ("Apagar seleção"));
+                m.addItem (117, juce::String::fromUTF8 ("Duplicar seleção"));
+                m.addSeparator();
+                m.addItem (118, juce::String::fromUTF8 ("Nova faixa"));
+                m.addItem (119, juce::String::fromUTF8 ("Informações do projeto..."));
             }
             else if (topIndex == 3)   // Track
             {
@@ -11520,6 +11555,14 @@ private:
             case 166: showPluginListDialog(); break;                    // Plugin -> Lista de plugins
             case 110: if (canUndo()) undo(); break;   // desfazer (até 20)
             case 111: if (canRedo()) redo(); break;   // refazer
+            case 112: arrange.cutSelectedClips(); break;          // Editar -> Recortar
+            case 113: arrange.copySelectedClips(); break;         // Editar -> Copiar
+            case 114: arrange.pasteClipsAtPlayhead(); break;      // Editar -> Colar
+            case 115: arrange.splitSelectedAtPlayhead(); break;   // Editar -> Dividir
+            case 116: arrange.deleteSelected(); break;            // Editar -> Apagar seleção
+            case 117: arrange.duplicateSelected(); break;         // Editar -> Duplicar
+            case 118: arrange.askAddNovaTracks(); break;          // Editar -> Nova faixa
+            case 119: showProjectInfoDialog(); break;             // Editar -> Informações do projeto
             case 120: /* Nova Track */ arrange.askAddNovaTracks(); break;
             case 121: arrange.duplicateSelectedTracks(); break;   // duplica selecionadas
             case 122: arrange.deleteSelectedTracks(); break;      // apaga selecionadas
