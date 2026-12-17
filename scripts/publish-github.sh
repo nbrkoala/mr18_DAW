@@ -9,6 +9,7 @@
 set -euo pipefail
 
 VERSION="${1:?uso: publish-github.sh <versão> (ex.: 0.9.0)}"
+NOTES="${2:-MR18 DAW $VERSION}"   # notas do manifesto (aparecem no diálogo de atualização)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 REPO="${MR18_GITHUB_REPO:-nbrkoala/mr18_DAW}"
@@ -40,7 +41,6 @@ if [[ -f "$SRC_DMG" ]]; then cp "$SRC_DMG" "$DMG"; fi
 
 SHA="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
 SIZE="$(stat -f%z "$ZIP")"
-NOTES="$(git log -1 --pretty=%s)"
 
 # Manifesto lido pelo app (canal estável: releases/latest/download/update.json).
 python3 - "$VERSION" "$REPO" "$SHA" "$SIZE" "$NOTES" > "$REL/update.json" <<'PY'
