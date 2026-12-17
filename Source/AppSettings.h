@@ -31,6 +31,9 @@ struct AppSettings
     bool autoCheckUpdates = true;      // procurar atualização ao abrir o app
     String skippedVersion;             // versão dispensada ("Depois"); não avisa de novo até sair outra
     int trackHeaderWidth = 300;        // largura do cabeçalho das faixas (300 = padrão; divisa arrastável)
+    int windowX = -1, windowY = -1;    // último layout da janela principal (-1 = centralizar)
+    int windowWidth = 1440, windowHeight = 900;
+    int lastMainTab = 0;              // 0 = Gravação, 1 = Mixer
     bool remoteShowFirewallConfigured = false; // macOS Application Firewall: autorização única p/ Modo Show remoto
     String shortcuts;                  // atalhos personalizados: "id=descrição;id=descrição"
 
@@ -64,6 +67,11 @@ struct AppSettings
             autoCheckUpdates = xml->getBoolAttribute ("autoCheckUpdates", true);
             skippedVersion = xml->getStringAttribute ("skippedVersion");
             trackHeaderWidth = xml->getIntAttribute ("trackHeaderWidth", 300);
+            windowX = xml->getIntAttribute ("windowX", -1);
+            windowY = xml->getIntAttribute ("windowY", -1);
+            windowWidth = xml->getIntAttribute ("windowWidth", 1440);
+            windowHeight = xml->getIntAttribute ("windowHeight", 900);
+            lastMainTab = xml->getIntAttribute ("lastMainTab", 0);
             remoteShowFirewallConfigured = xml->getBoolAttribute ("remoteShowFirewallConfigured", false);
             shortcuts = xml->getStringAttribute ("shortcuts");
         }
@@ -92,6 +100,11 @@ struct AppSettings
         x.setAttribute ("autoCheckUpdates", autoCheckUpdates ? 1 : 0);
         x.setAttribute ("skippedVersion", skippedVersion);
         x.setAttribute ("trackHeaderWidth", trackHeaderWidth);
+        x.setAttribute ("windowX", windowX);
+        x.setAttribute ("windowY", windowY);
+        x.setAttribute ("windowWidth", windowWidth);
+        x.setAttribute ("windowHeight", windowHeight);
+        x.setAttribute ("lastMainTab", lastMainTab);
         x.setAttribute ("remoteShowFirewallConfigured", remoteShowFirewallConfigured ? 1 : 0);
         x.setAttribute ("shortcuts", shortcuts);
 

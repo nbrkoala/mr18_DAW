@@ -3201,7 +3201,7 @@ public:
         }
 
         tabRec.setToggleState (true, dontSendNotification);
-        showTab (0);   // começa em Gravação
+        showTab (juce::jlimit (0, 1, settings.lastMainTab));   // reabre na última aba usada
 
         tabRec.onClick = [this] { showTab (0); };   // Gravação/projeto 1º
         tabMixer.onClick = [this] { showTab (1); };   // Mixer 2º
@@ -3254,6 +3254,40 @@ public:
     void applyAlwaysOnTopSetting()
     {
         getTopLevelComponent()->setAlwaysOnTop (settings.alwaysOnTop);
+    }
+
+    // ---------------- Layout lembrado entre aberturas ----------------
+    juce::Rectangle<int> savedWindowBounds() const
+    {
+        if (settings.windowX < 0 || settings.windowY < 0)
+            return {};
+
+        const int w = juce::jlimit (1280, 2600, settings.windowWidth);
+        const int h = juce::jlimit (860, 1700, settings.windowHeight);
+        const juce::Rectangle<int> b (settings.windowX, settings.windowY, w, h);
+
+        // Monitor removido ou valor inválido: cai no layout padrão (centralizado).
+        for (const auto& d : juce::Desktop::getInstance().getDisplays().displays)
+            if (d.userArea.intersects (b))
+                return b;
+
+        return {};
+    }
+
+    void rememberWindowBounds (juce::Rectangle<int> b) { pendingWindowBounds = b; }
+
+    void saveLayoutOnExit()
+    {
+        if (! pendingWindowBounds.isEmpty())
+        {
+            settings.windowX = pendingWindowBounds.getX();
+            settings.windowY = pendingWindowBounds.getY();
+            settings.windowWidth = pendingWindowBounds.getWidth();
+            settings.windowHeight = pendingWindowBounds.getHeight();
+        }
+
+        settings.lastMainTab = juce::jlimit (0, 1, currentTab);
+        settings.save();
     }
 
     // Salva configurações ao fechar. Projeto `.mr18` só é salvo se usuário escolher "Salvar".
@@ -3640,6 +3674,7 @@ public:
 
         // Fechamento já tratado em `requestQuit`; não auto-salva projeto aqui.
         saveSessionOnExit();
+        saveLayoutOnExit();   // último layout da janela/aba fica para a próxima abertura
     }
 
     void paint (Graphics& g) override { g.fillAll (Colour (0xff181c20)); }
@@ -4124,6 +4159,7 @@ private:
             t = 0;
 
         currentTab = t;
+        settings.lastMainTab = t;   // lembra a aba na próxima abertura
         arrange.setVisible (t == 0);
         mixer.setVisible (t == 1);           // Mixer: skin genérica nativa
         mixerWeb.setVisible (false);         // skin custom HTML mantida no código, mas não exibida
@@ -12880,6 +12916,7 @@ private:
     uint32 alertClearAt = 0, usbPendingSince = 0, simulatedLossUntil = 0;
     bool everLostUsb = false, lastConnected = false;
     int currentTab = 0, tick = 0, lastSelected = 0;
+    juce::Rectangle<int> pendingWindowBounds;   // capturado em moved()/resized(); salvo ao sair
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };
@@ -13258,11 +13295,38 @@ private:
             content->installMacMainMenu();                        // native macOS app menu
             setResizable (true, true);
             setResizeLimits (1280, 860, 2600, 1700);
-            centreWithSize (getWidth(), getHeight());
+
+            // Reabre no último layout; inválido/fora da tela = centraliza no padrão.
+            if (const auto saved = content->savedWindowBounds(); ! saved.isEmpty())
+                setBounds (saved);
+            else
+                centreWithSize (getWidth(), getHeight());
+
             setVisible (true);
         }
 
+        void moved() override
+        {
+            rememberBounds();
+            DocumentWindow::moved();
+        }
+
+        void resized() override
+        {
+            DocumentWindow::resized();
+            rememberBounds();
+        }
+
         void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+
+    private:
+        void rememberBounds()
+        {
+            auto* mc = static_cast<MainComponent*> (getContentComponent());
+
+            if (mc != nullptr)
+                mc->rememberWindowBounds (getBounds());
+        }
     };
 
     std::unique_ptr<MainWindow> window;

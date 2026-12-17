@@ -63,6 +63,9 @@ public:
 
         for (auto& l : rtaLevelDb)
             l.store (-90.0f, std::memory_order_relaxed);
+
+        for (auto& l : outLevelDb)
+            l.store (-90.0f, std::memory_order_relaxed);
     }
 
     ~Player() override
@@ -685,6 +688,14 @@ public:
     {
         if (ch < 0 || ch >= kNumChannels) return -90.0f;
         return rtaLevelDb[(size_t) ch].load (std::memory_order_relaxed);
+    }
+
+    // Nivel de SAÍDA USB em dBFS (o que o app envia à mesa), mesma suavização.
+    // É o que faz o VU do Mixer acompanhar o Click/guia/VS gerados pelo app.
+    float getOutputLevelDb (int ch) const
+    {
+        if (ch < 0 || ch >= kNumChannels) return -90.0f;
+        return outLevelDb[(size_t) ch].load (std::memory_order_relaxed);
     }
 
     // ---- Master do DAW: medidor/LUFS/mono (atomics lidos pela UI a 30 Hz) ----
@@ -1446,6 +1457,12 @@ public:
 
         for (auto& p : rtaPeak)
             p.store (0.0f, std::memory_order_relaxed);
+
+        for (auto& l : outLevelDb)
+            l.store (-90.0f, std::memory_order_relaxed);
+
+        for (auto& s : outLevelState)
+            s = -90.0f;
     }
 
     void audioDeviceIOCallbackWithContext (const float* const* inputChannelData, int numInputChannels,
@@ -1785,6 +1802,32 @@ private:
         if (out == nullptr || numOut <= 0 || out[0] == nullptr || n <= 0)
             return;
 
+        // ---- VU de SAÍDA por canal USB: mede o que o app envia à mesa ----
+        // (Click/guia/VS e monitoração). Mesmo esquema do RTA de entrada:
+        // smooth só neste lado da thread, publicado em atomics p/ a UI.
+        for (int ch = 0; ch < juce::jmin (numOut, kNumChannels); ++ch)
+        {
+            auto* data = out[ch];
+
+            if (data == nullptr)
+                continue;
+
+            double sumSq = 0.0;
+
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = data[i];
+                sumSq += (double) v * (double) v;
+            }
+
+            const float rms = std::sqrt ((float) (sumSq / (double) n));
+            const float levelDb = juce::Decibels::gainToDecibels (rms, -90.0f);
+            const float prev = outLevelState[(size_t) ch];
+            const float coeff = levelDb > prev ? 0.45f : 0.10f;   // ataque rápido, release suave
+            outLevelState[(size_t) ch] = prev + (levelDb - prev) * coeff;
+            outLevelDb[(size_t) ch].store (outLevelState[(size_t) ch], std::memory_order_relaxed);
+        }
+
         if (masterMono.load (std::memory_order_relaxed) && numOut >= 2 && out[1] != nullptr)
         {
             for (int i = 0; i < n; ++i)
@@ -1956,6 +1999,10 @@ private:
     std::array<std::atomic<int>, kNumChannels> rtaWrite {};
     std::array<std::atomic<float>, kNumChannels> rtaPeak {};
     std::array<std::atomic<float>, kNumChannels> rtaLevelDb {};
+
+    // VU de saída USB por canal (o que o app envia à mesa), lido pela UI.
+    std::array<std::atomic<float>, kNumChannels> outLevelDb {};
+    std::array<float, kNumChannels> outLevelState {};   // só a thread de áudio
 
     // Master do DAW (medidor/LUFS/mono): atomics lidos pela UI; estado fixo
     // tocado só pela thread de áudio.

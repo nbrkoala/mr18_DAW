@@ -273,13 +273,23 @@ public:
 
         auto peakDb = [] (float gain) { return juce::Decibels::gainToDecibels (gain, -90.0f); };
 
+        // VU = maior entre o que ENTRA da mesa pela USB e o que o app ENVIA
+        // pela USB (Click/guia/VS saem pela USB: antes só apareciam no M Air).
+        auto levelDb = [this] (int ch)
+        {
+            return juce::jmax (player.getInputLevelDb (ch), player.getOutputLevelDb (ch));
+        };
+
         for (int i = 0; i < 16; ++i)
-            channelStrips[i]->setMeterValues (player.getInputLevelDb (i), peakDb (player.getInputPeak (i)),
+            channelStrips[i]->setMeterValues (levelDb (i),
+                                              juce::jmax (peakDb (player.getInputPeak (i)), player.getOutputLevelDb (i)),
                                               -90.0f, -90.0f);
 
         // AUX estéreo: L = canal 17, R = canal 18 (índices 16 e 17).
-        channelStrips[16]->setMeterValues (player.getInputLevelDb (16), peakDb (player.getInputPeak (16)),
-                                           player.getInputLevelDb (17), peakDb (player.getInputPeak (17)));
+        channelStrips[16]->setMeterValues (levelDb (16),
+                                           juce::jmax (peakDb (player.getInputPeak (16)), player.getOutputLevelDb (16)),
+                                           levelDb (17),
+                                           juce::jmax (peakDb (player.getInputPeak (17)), player.getOutputLevelDb (17)));
 
         masterStrip->setMeterValues (player.getMasterLevelDb (0), player.getMasterPeakDb (0),
                                      player.getMasterLevelDb (1), player.getMasterPeakDb (1));
