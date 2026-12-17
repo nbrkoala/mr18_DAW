@@ -51,6 +51,7 @@
 #include "SettingsPanel.h"
 #include "UpdateChecker.h"
 #include "RemoteShowServer.h"
+#include "MacStatusItem.h"
 #include <qrcodegen.hpp>
 
 #if JUCE_MAC
@@ -3401,6 +3402,7 @@ public:
             tempoAnalysisThread.join();
 
         stopRemoteShow();   // servidor fora antes de session/arrange morrerem (callbacks [this])
+        MacStatusItem::remove();   // item da barra de menus do macOS
         quitAnimTimer.stopTimer();
         quitAnimTimer.owner = nullptr;
 
@@ -4797,6 +4799,10 @@ private:
         }
 
         cachedCpuMemText = parts.isEmpty() ? String() : (" | " + parts.joinIntoString (" | "));
+
+        // Espelho compacto na barra de menus do macOS (mesma amostra, ~1 Hz,
+        // na message thread do timer).
+        MacStatusItem::setText (parts.joinIntoString ("  "));
 #endif
     }
 

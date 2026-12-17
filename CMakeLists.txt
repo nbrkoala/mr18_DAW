@@ -62,6 +62,7 @@ target_sources(MR18Daw PRIVATE
     Source/ChannelPanel.h
     Source/PluginsPanel.h
     Source/SettingsPanel.h
+    Source/MacStatusItem.h
     Source/UpdateChecker.h
     Source/RemoteShowServer.h
     Source/Utf8Trans.h
@@ -85,7 +86,7 @@ target_sources(MR18Daw PRIVATE
     Source/ArrangeView.h)
 
 if (APPLE)
-    target_sources(MR18Daw PRIVATE Source/MacAlias.mm Source/LocalStems.cpp)
+    target_sources(MR18Daw PRIVATE Source/MacAlias.mm Source/MacStatusItem.mm Source/LocalStems.cpp)
 endif()
 
 target_compile_definitions(MR18Daw PRIVATE
