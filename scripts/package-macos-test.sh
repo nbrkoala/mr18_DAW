@@ -30,10 +30,28 @@ codesign --verify --deep --strict "$STAGE/MR18 DAW.app"
 ditto "$STAGE/MR18 DAW.app" "$ZIPSTAGE/MR18 DAW.app"
 
 rm -f "$DMG" "$ZIP" "$DIST_DIR/SHA256SUMS.txt"
-ditto -c -k --sequesterRsrc --keepParent "$ZIPSTAGE/MR18 DAW.app" "$ZIP"
+
+# O ditto ocasionalmente grava CRC errado em arquivos grandes (os dados ficam
+# corretos, mas `unzip -t` acusa). Regrava e retesta até o ZIP ficar válido.
+for attempt in 1 2 3; do
+    ditto -c -k --sequesterRsrc --keepParent "$ZIPSTAGE/MR18 DAW.app" "$ZIP"
+    if unzip -t "$ZIP" >/dev/null 2>&1; then break; fi
+    echo "ZIP com CRC inválido (tentativa $attempt): regravando..." >&2
+done
+unzip -t "$ZIP" >/dev/null
+
 hdiutil create -volname "MR18 DAW $VERSION (teste)" \
     -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$ZIPSTAGE"
+
+# Verificação real do pacote: extrai com ditto (é assim que o updater instala)
+# e confere a assinatura do app extraído.
+VERIFY_DIR="$DIST_DIR/zip-verify"
+rm -rf "$VERIFY_DIR"
+mkdir -p "$VERIFY_DIR"
+ditto -x -k "$ZIP" "$VERIFY_DIR"
+codesign --verify --deep --strict "$VERIFY_DIR/MR18 DAW.app"
+rm -rf "$VERIFY_DIR"
 
 (
     cd "$DIST_DIR"
