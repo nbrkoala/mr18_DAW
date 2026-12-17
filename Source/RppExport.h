@@ -299,7 +299,7 @@ namespace RppExport
 
         const long long stamp = juce::Time::getCurrentTime().toMilliseconds() / 1000;
 
-        line ("<REAPER_PROJECT 0.1 \"MR18 DAW 0.8.0\" " + juce::String (stamp));
+        line ("<REAPER_PROJECT 0.1 \"MR18 DAW " + juce::String (MR18_VERSION) + "\" " + juce::String (stamp));
         line ("  RECORD_PATH \"\" \"\"");
         line ("  SAMPLERATE " + fmtNum (d.sampleRate > 0.0 ? d.sampleRate : 48000.0) + " 0 0");
         line ("  TEMPO " + fmtNum (baseBpm) + " " + juce::String (baseNum) + " " + juce::String (baseDen));

@@ -28,6 +28,8 @@ struct AppSettings
     String metronomeSoundPath;         // WAV customizado p/ som do metrônomo; vazio = som padrão
     bool metronomeOn = true;           // metrônomo ligado/desligado (restaura ao reabrir)
     String lastProjectPath;            // último projeto aberto (.mr18); reabre ao iniciar
+    bool autoCheckUpdates = true;      // procurar atualização ao abrir o app
+    String skippedVersion;             // versão dispensada ("Depois"); não avisa de novo até sair outra
     int trackHeaderWidth = 300;        // largura do cabeçalho das faixas (300 = padrão; divisa arrastável)
     bool remoteShowFirewallConfigured = false; // macOS Application Firewall: autorização única p/ Modo Show remoto
     String shortcuts;                  // atalhos personalizados: "id=descrição;id=descrição"
@@ -59,6 +61,8 @@ struct AppSettings
             metronomeSoundPath = xml->getStringAttribute ("metronomeSoundPath");
             metronomeOn = xml->getBoolAttribute ("metronomeOn", true);
             lastProjectPath = xml->getStringAttribute ("lastProjectPath");
+            autoCheckUpdates = xml->getBoolAttribute ("autoCheckUpdates", true);
+            skippedVersion = xml->getStringAttribute ("skippedVersion");
             trackHeaderWidth = xml->getIntAttribute ("trackHeaderWidth", 300);
             remoteShowFirewallConfigured = xml->getBoolAttribute ("remoteShowFirewallConfigured", false);
             shortcuts = xml->getStringAttribute ("shortcuts");
@@ -85,6 +89,8 @@ struct AppSettings
         x.setAttribute ("metronomeSoundPath", metronomeSoundPath);
         x.setAttribute ("metronomeOn", metronomeOn ? 1 : 0);
         x.setAttribute ("lastProjectPath", lastProjectPath);
+        x.setAttribute ("autoCheckUpdates", autoCheckUpdates ? 1 : 0);
+        x.setAttribute ("skippedVersion", skippedVersion);
         x.setAttribute ("trackHeaderWidth", trackHeaderWidth);
         x.setAttribute ("remoteShowFirewallConfigured", remoteShowFirewallConfigured ? 1 : 0);
         x.setAttribute ("shortcuts", shortcuts);

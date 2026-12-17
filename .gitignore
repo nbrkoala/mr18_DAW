@@ -40,6 +40,7 @@ __MACOSX/
 # Source packages generated locally
 MR18-DAW-*.zip
 MR18-DAW-*.sha256
+*.zip.sha256
 
 # Local models can be regenerated / downloaded; uncomment for source repo policy
 Source/Models/*.onnx

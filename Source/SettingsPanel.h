@@ -13,14 +13,14 @@ public:
     std::function<void (int outputChannel)> onMetronomeOutputChanged;   // saída padrão do metrônomo
     std::function<void (const String& soundPath)> onMetronomeSoundChanged; // WAV customizado (vazio=padrão)
     std::function<void (bool)> onAlwaysOnTopChanged;   // checkbox "sempre por cima" das Configurações
+    std::function<void()> onCheckForUpdates;           // botão "Verificar agora" (updater)
 
     SettingsPanel (AppSettings& s, AudioDeviceManager& deviceManager) : settings (s)
     {
-        for (auto* l : { &generalTitle, &audioTitle })
-        {
-            l->setFont (Font (16.0f));
-            addAndMakeVisible (l);
-        }
+        generalTitle.setFont (Font (16.0f));
+        audioTitle.setFont (Font (16.0f));
+        leftContent.addAndMakeVisible (generalTitle);
+        addAndMakeVisible (audioTitle);
 
         generalTitle.setText (TRANS ("Geral"), dontSendNotification);
         audioTitle.setText (TRANS ("Áudio (dispositivo, sample rate e buffer)"), dontSendNotification);
@@ -144,13 +144,34 @@ public:
         restartNote.setColour (Label::textColourId, Colour (0xffef9f27));
         restartNote.setVisible (false);
 
+        // Atualizações: verificar/baixar/instalar pelo próprio app.
+        updatesTitle.setText (TRANS ("Atualizações"), dontSendNotification);
+        updatesTitle.setFont (Font (16.0f));
+        updateStatus.setText (TRANS ("Versão atual: ") + String ("0.0.0"), dontSendNotification);
+        updateStatus.setFont (Font (13.0f));
+        updateStatus.setColour (Label::textColourId, Colour (0xffb8c2c8));
+        checkUpdatesButton.onClick = [this] { if (onCheckForUpdates) onCheckForUpdates(); };
+        autoCheckToggle.setToggleState (settings.autoCheckUpdates, dontSendNotification);
+        autoCheckToggle.onClick = [this]
+        {
+            settings.autoCheckUpdates = autoCheckToggle.getToggleState();
+            settings.save();
+        };
+
         for (auto* c : std::initializer_list<Component*> { &langLabel, &langBox, &folderLabel, &folderValue,
                                                             &folderButton, &ipLabel, &ipEditor, &autoConnect,
                                                             &autoDiscover, &usbFailsafe, &alwaysOnTopToggle, &simulateUsbLoss,
                                                             &metronomeLabel, &metronomeOutputLabel, &metronomeOutputBox,
                                                             &metronomeSoundLabel, &metronomeSoundValue, &chooseMetronomeSoundButton, &resetMetronomeSoundButton,
-                                                            &pluginsLabel, &vst3Toggle, &auToggle, &restartNote })
-            addAndMakeVisible (c);
+                                                            &pluginsLabel, &vst3Toggle, &auToggle, &restartNote,
+                                                            &updatesTitle, &updateStatus, &checkUpdatesButton, &autoCheckToggle })
+            leftContent.addAndMakeVisible (c);
+
+        // Coluna esquerda rolável: a lista já é mais alta que a janela e cresce com novas opções.
+        addAndMakeVisible (leftViewport);
+        leftViewport.setViewedComponent (&leftContent, false);
+        leftViewport.setScrollBarsShown (true, false);
+        leftViewport.setScrollBarThickness (10);
 
         selector = std::make_unique<AudioDeviceSelectorComponent> (deviceManager, 0, 18, 0, 18,
                                                                    false, false, false, false);
@@ -158,6 +179,22 @@ public:
     }
 
     void setFolderText (const File& f) { folderValue.setText (f.getFullPathName(), dontSendNotification); }
+
+    void setVersionText (const String& version)
+    {
+        updateStatus.setText (TRANS ("Versão atual: ") + version, dontSendNotification);
+    }
+
+    void setUpdateStatus (const String& text)
+    {
+        updateStatus.setText (text, dontSendNotification);
+    }
+
+    void setChecking (bool checking)
+    {
+        checkUpdatesButton.setEnabled (! checking);
+        checkUpdatesButton.setButtonText (checking ? TRANS ("Aguarde...") : TRANS ("Verificar agora"));
+    }
 
     void paint (Graphics& g) override { g.fillAll (Colour (0xff323e44)); }
 
@@ -167,10 +204,16 @@ public:
         auto left = r.removeFromLeft (430);
         r.removeFromLeft (16);
 
-        generalTitle.setBounds (left.removeFromTop (28));
-        left.removeFromTop (8);
+        leftViewport.setBounds (left);
 
-        auto row = [&left] (int h = 30) { auto a = left.removeFromTop (h); left.removeFromTop (8); return a; };
+        // Layout da coluna esquerda num conteúdo mais alto que a janela (Viewport rola).
+        const int contentW = jmax (200, left.getWidth() - leftViewport.getScrollBarThickness());
+        Rectangle<int> content (0, 0, contentW, 4000);
+
+        auto row = [&content] (int h = 30) { auto a = content.removeFromTop (h); content.removeFromTop (8); return a; };
+
+        generalTitle.setBounds (row (28));
+        content.removeFromTop (8);
 
         langLabel.setBounds (row (22));
         langBox.setBounds (row().removeFromLeft (250));
@@ -201,6 +244,15 @@ public:
         auToggle.setBounds (row());
 
         restartNote.setBounds (row (24));
+
+        updatesTitle.setBounds (row (22));
+        auto updateRow = row();
+        checkUpdatesButton.setBounds (updateRow.removeFromLeft (160));
+        updateRow.removeFromLeft (8);
+        updateStatus.setBounds (updateRow);
+        autoCheckToggle.setBounds (row());
+
+        leftContent.setSize (contentW, content.getY() + 8);
 
         audioTitle.setBounds (r.removeFromTop (28));
         r.removeFromTop (8);
@@ -289,6 +341,15 @@ private:
                  auToggle { "AU (Audio Units)" },
                  alwaysOnTopToggle { TRANS ("Manter janela sempre por cima") };
     TextButton simulateUsbLoss { TRANS ("Simular queda da USB (teste)") };
+
+    // Atualizações
+    Label updatesTitle, updateStatus;
+    TextButton checkUpdatesButton { TRANS ("Verificar agora") };
+    ToggleButton autoCheckToggle { TRANS ("Verificar atualizações ao abrir") };
+
+    // Coluna esquerda rolável (o conteúdo é mais alto que a janela).
+    Component leftContent;
+    Viewport leftViewport;
 
     std::unique_ptr<AudioDeviceSelectorComponent> selector;
     std::unique_ptr<FileChooser> chooser;

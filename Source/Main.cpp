@@ -1,4 +1,4 @@
-// MR18 DAW v0.8.0
+// MR18 DAW
 //  - Exportação > Importar áudio...: diálogo (só importar / dividir em faixas), BPM
 //    e fase/downbeat/variações Beat This! (offline), região com 2+2 compassos e nós de tempo;
 //    separação local neste Mac (HT-Demucs 6s offline) + andamento Beat This! offline;
@@ -49,6 +49,7 @@
 #include "ChannelPanel.h"
 #include "PluginsPanel.h"
 #include "SettingsPanel.h"
+#include "UpdateChecker.h"
 #include "RemoteShowServer.h"
 #include <qrcodegen.hpp>
 
@@ -2409,6 +2410,53 @@ public:
             checkMixer();
         };
 
+        // Atualização pelo próprio app (canal GitHub Releases).
+        settingsPanel->onCheckForUpdates = [this] { checkForUpdates (false); };
+        settingsPanel->setVersionText (MR18_VERSION);
+
+        updateChecker.onCheckDone = [safe = juce::Component::SafePointer<MainComponent> (this)] (const UpdateChecker::Release& r)
+        {
+            if (safe != nullptr)
+                safe->handleUpdateCheckResult (r);
+        };
+
+        updateChecker.onDownloadProgress = [safe = juce::Component::SafePointer<MainComponent> (this)] (double p)
+        {
+            if (safe != nullptr && safe->settingsPanel != nullptr)
+                safe->settingsPanel->setUpdateStatus (TRANS ("Baixando atualização... ") + String (roundToInt (p * 100.0)) + "%");
+        };
+
+        updateChecker.onDownloaded = [safe = juce::Component::SafePointer<MainComponent> (this)] (juce::File zip)
+        {
+            if (safe != nullptr)
+                safe->installUpdate (zip);
+        };
+
+        updateChecker.onError = [safe = juce::Component::SafePointer<MainComponent> (this)] (juce::String message)
+        {
+            if (safe == nullptr)
+                return;
+
+            safe->updateCheckInFlight = false;
+
+            if (safe->settingsPanel != nullptr)
+            {
+                safe->settingsPanel->setChecking (false);
+                safe->settingsPanel->setUpdateStatus (TRANS ("Falha na atualização: ") + message);
+            }
+
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                    TRANS ("Atualização"),
+                                                    message);
+        };
+
+        if (settings.autoCheckUpdates)
+            juce::Timer::callAfterDelay (5000, [safe = juce::Component::SafePointer<MainComponent> (this)]
+            {
+                if (safe != nullptr)
+                    safe->checkForUpdates (true);
+            });
+
         arrange.browseStartFolder = settings.recordingsFolder;
         arrange.onTakeLoaded = [this] (const File& folder)
         {
@@ -3864,6 +3912,148 @@ private:
 
         settingsDialog = opts.launchAsync();
         settingsDialogOpen = true;
+    }
+
+    //==========================================================================
+    // Atualização pelo próprio app: verifica o manifesto, baixa o ZIP,
+    // confere o SHA-256 e instala (o app fecha e o script troca o bundle).
+    void checkForUpdates (bool silent)
+    {
+        if (updateCheckInFlight)
+            return;
+
+        updateCheckInFlight = true;
+        silentUpdateCheck = silent;
+
+        if (settingsPanel != nullptr)
+        {
+            settingsPanel->setChecking (true);
+            settingsPanel->setUpdateStatus (TRANS ("Verificando atualizações..."));
+        }
+
+        updateChecker.checkForUpdates();
+    }
+
+    void handleUpdateCheckResult (const UpdateChecker::Release& r)
+    {
+        updateCheckInFlight = false;
+
+        if (settingsPanel != nullptr)
+            settingsPanel->setChecking (false);
+
+        if (r.error.isNotEmpty())
+        {
+            if (settingsPanel != nullptr && ! silentUpdateCheck)
+                settingsPanel->setUpdateStatus (TRANS ("Falha ao verificar: ") + r.error);
+
+            return;
+        }
+
+        if (! r.isValid() || UpdateChecker::compareVersions (r.version, MR18_VERSION) <= 0)
+        {
+            if (settingsPanel != nullptr && ! silentUpdateCheck)
+                settingsPanel->setUpdateStatus (TRANS ("Você está na versão mais recente (") + MR18_VERSION + ").");
+
+            return;
+        }
+
+        // Já dispensou esta versão: só avisa de novo na verificação manual.
+        if (silentUpdateCheck && r.version == settings.skippedVersion)
+            return;
+
+        if (settingsPanel != nullptr)
+            settingsPanel->setUpdateStatus (TRANS ("Versão ") + r.version + TRANS (" disponível."));
+
+        askToInstallUpdate (r);
+    }
+
+    void askToInstallUpdate (const UpdateChecker::Release& r)
+    {
+        String message;
+        message << TRANS ("Uma nova versão está disponível: ") << r.version << "\n\n";
+
+        if (r.notes.isNotEmpty())
+            message << r.notes << "\n\n";
+
+        if (r.size > 0)
+            message << TRANS ("Tamanho do download: ") << File::descriptionOfSizeInBytes (r.size) << "\n\n";
+
+        message << TRANS ("Baixar e instalar agora? O app vai fechar e reabrir.");
+
+        auto opts = juce::MessageBoxOptions()
+                        .withIconType (juce::MessageBoxIconType::InfoIcon)
+                        .withTitle (TRANS ("Atualização disponível"))
+                        .withMessage (message)
+                        .withButton (TRANS ("Instalar"))
+                        .withButton (TRANS ("Depois"));
+
+        juce::Component::SafePointer<MainComponent> safeThis (this);
+
+        juce::AlertWindow::showAsync (opts, [safeThis, r] (int result)
+        {
+            if (safeThis == nullptr)
+                return;
+
+            auto* self = safeThis.getComponent();
+
+            if (result != 1)
+            {
+                self->settings.skippedVersion = r.version;
+                self->settings.save();
+                return;
+            }
+
+            if (self->player.isPlaying() || self->recorder.isRecording() || self->session.recording)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                        TRANS ("Atualização"),
+                                                        TRANS ("Pare a gravação e o playback antes de atualizar."));
+                return;
+            }
+
+            if (self->hasUnsavedChanges())
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                        TRANS ("Atualização"),
+                                                        TRANS ("Salve o projeto antes de atualizar."));
+                return;
+            }
+
+            if (self->settingsPanel != nullptr)
+            {
+                self->settingsPanel->setChecking (true);
+                self->settingsPanel->setUpdateStatus (TRANS ("Baixando atualização..."));
+            }
+
+            self->updateCheckInFlight = true;
+            self->updateChecker.download (r);
+        });
+    }
+
+    void installUpdate (const File& zip)
+    {
+        String error;
+
+        if (updateChecker.install (zip, error))
+        {
+            if (settingsPanel != nullptr)
+                settingsPanel->setUpdateStatus (TRANS ("Instalando... o app vai reabrir."));
+
+            juce::JUCEApplication::getInstance()->quit();
+            return;
+        }
+
+        updateCheckInFlight = false;
+
+        if (settingsPanel != nullptr)
+        {
+            settingsPanel->setChecking (false);
+            settingsPanel->setUpdateStatus (TRANS ("Falha ao instalar: ") + error);
+        }
+
+        juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                                TRANS ("Atualização"),
+                                                error);
     }
 
     // Ativa todas as entradas e saídas do dispositivo (18/18 na MR18)
@@ -8308,7 +8498,7 @@ private:
     {
         juce::String report;
         report << "MR18 DAW diagnostic" << juce::newLine;
-        report << "version=0.8.0" << juce::newLine;
+        report << "version=" << MR18_VERSION << juce::newLine;
         report << "os=" << juce::SystemStats::getOperatingSystemName() << juce::newLine;
         report << "os64=" << (juce::SystemStats::isOperatingSystem64Bit() ? "yes" : "no") << juce::newLine;
         report << "arch=" << juce::SystemStats::getCpuModel() << juce::newLine;
@@ -12020,6 +12210,9 @@ private:
     std::unique_ptr<SettingsPanel> settingsPanel;
     juce::Component::SafePointer<juce::DialogWindow> settingsDialog;   // popup de Configurações (null = fechado)
     bool settingsDialogOpen = false;
+    UpdateChecker updateChecker;              // verifica/baixa/instala atualizações
+    bool updateCheckInFlight = false;         // verificação ou download em andamento
+    bool silentUpdateCheck = false;           // verificação automática (sem aviso se nada mudou)
     std::vector<juce::Component::SafePointer<juce::DialogWindow>> extraDialogs;   // diálogos avulsos (fechados no destrutor)
     bool firewallPromptInFlight = false;   // prompt de admin do firewall em andamento (thread separada)
     bool pluginScanOfferInFlight = false;  // oferta de scan após falha de plugin já aberta
@@ -12145,7 +12338,7 @@ class MR18DawApplication : public JUCEApplication
 {
 public:
     const String getApplicationName() override       { return "MR18 DAW"; }
-    const String getApplicationVersion() override    { return "0.8.0"; }
+    const String getApplicationVersion() override    { return MR18_VERSION; }
     bool moreThanOneInstanceAllowed() override       { return false; }
 
     void initialise (const String&) override

@@ -59,6 +59,7 @@ target_sources(MR18Daw PRIVATE
     Source/ChannelPanel.h
     Source/PluginsPanel.h
     Source/SettingsPanel.h
+    Source/UpdateChecker.h
     Source/RemoteShowServer.h
     Source/Utf8Trans.h
     Source/MuteGroup.h
@@ -85,6 +86,7 @@ if (APPLE)
 endif()
 
 target_compile_definitions(MR18Daw PRIVATE
+    MR18_VERSION="${PROJECT_VERSION}"
     JUCE_WEB_BROWSER=1
     JUCE_USE_CURL=0
     JUCE_PLUGINHOST_VST3=1
@@ -98,6 +100,7 @@ target_link_libraries(MR18Daw PRIVATE
     juce::juce_gui_extra     # WebBrowserComponent (mixer M AIR embutido)
     MR18MixerHtml           # BinaryData::interface_html
     qrcodegen
+    juce::juce_cryptography # SHA-256 do updater
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags)
 
@@ -204,8 +207,14 @@ if (MR18_BUILD_TESTS)
 
     add_executable(ProjectExportRegressionTests tests/ProjectExportRegressionTests.cpp)
     target_include_directories(ProjectExportRegressionTests PRIVATE Source)
+    target_compile_definitions(ProjectExportRegressionTests PRIVATE MR18_VERSION="${PROJECT_VERSION}")
     target_link_libraries(ProjectExportRegressionTests PRIVATE juce::juce_audio_formats juce::juce_audio_basics juce::juce_core juce::juce_gui_basics)
     add_test(NAME ProjectExportRegressionTests COMMAND ProjectExportRegressionTests)
+
+    add_executable(UpdateCheckerTests tests/UpdateCheckerTests.cpp)
+    target_include_directories(UpdateCheckerTests PRIVATE Source)
+    target_link_libraries(UpdateCheckerTests PRIVATE juce::juce_events juce::juce_cryptography)
+    add_test(NAME UpdateCheckerTests COMMAND UpdateCheckerTests)
 
     add_executable(MidiRecorderTests tests/MidiRecorderTests.cpp)
     target_include_directories(MidiRecorderTests PRIVATE Source)
