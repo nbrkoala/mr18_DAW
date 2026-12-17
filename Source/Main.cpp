@@ -5949,7 +5949,7 @@ private:
             bool backupVerified = false;
             {
                 Project::Data verifyBackup;
-                backupVerified = Project::load (verifyBackup, backupTmp);
+                backupVerified = Project::load (verifyBackup, backupTmp, false);
             }
 
             if (! backupVerified)
@@ -5979,7 +5979,7 @@ private:
         // Verifica output temporário antes de tocar no original.
         {
             Project::Data verifyTemp;
-            if (! Project::load (verifyTemp, temp))
+            if (! Project::load (verifyTemp, temp, false))
             {
                 temp.deleteFile();
                 return false;   // original não foi modificado
@@ -6021,7 +6021,7 @@ private:
         // Verifica output real antes de `ok`. Se falhar, restaura `.bak`.
         {
             Project::Data verifyFinal;
-            if (! Project::load (verifyFinal, file))
+            if (! Project::load (verifyFinal, file, false))
             {
                 if (hadOriginal) (void) recoverOriginal();
                 else if (file.existsAsFile())

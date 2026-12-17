@@ -4,6 +4,7 @@
 #include <juce_core/juce_core.h>
 #include <vector>
 #include <cmath>
+#include <cstring>
 
 using namespace juce;
 
@@ -616,7 +617,9 @@ namespace Project
         return root.writeTo (file);
     }
 
-    inline bool load (Data& d, const File& file)
+    // resolveMediaFiles=false: só valida o XML, sem procurar mídia no disco.
+    // Usado pelas verificações do saveProject (o resultado é descartado).
+    inline bool load (Data& d, const File& file, bool resolveMediaFiles = true)
     {
         // Proteção contra XML profundamente aninhado: o parser (e o destrutor)
         // do JUCE são recursivos — um .mr18 hostil derrubaria o app só ao abrir.
@@ -625,34 +628,39 @@ namespace Project
 
         {
             const String text = file.loadFileAsString();
+
+            // Varredura em BYTES (UTF-8): text.length()/text[i] dentro do loop
+            // eram O(n²) e dominavam o tempo de abrir/salvar projetos grandes.
+            const char* bytes = text.toRawUTF8();
+            const int byteLen = (int) text.getNumBytesAsUTF8();
             int depth = 0;
 
-            auto findFrom = [&text] (const char* needle, int from) -> int
+            auto findFrom = [bytes, byteLen] (const char* needle, int needleLen, int from) -> int
             {
-                if (from >= text.length())
-                    return -1;
+                for (int i = juce::jmax (0, from); i + needleLen <= byteLen; ++i)
+                    if (std::memcmp (bytes + i, needle, (size_t) needleLen) == 0)
+                        return i;
 
-                const int rel = text.substring (from).indexOf (needle);
-                return rel < 0 ? -1 : from + rel;
+                return -1;
             };
 
-            for (int i = 0; i < text.length(); ++i)
+            for (int i = 0; i < byteLen; ++i)
             {
-                if (text[i] != '<')
+                if (bytes[i] != '<')
                     continue;
 
-                if (text.substring (i, 4) == "<!--")
+                if (i + 4 <= byteLen && std::memcmp (bytes + i, "<!--", 4) == 0)
                 {
-                    const int commentEnd = findFrom ("-->", i + 4);
+                    const int commentEnd = findFrom ("-->", 3, i + 4);
                     if (commentEnd < 0)
                         break;
                     i = commentEnd + 2;
                     continue;
                 }
 
-                if (text.substring (i, 9) == "<![CDATA[")
+                if (i + 9 <= byteLen && std::memcmp (bytes + i, "<![CDATA[", 9) == 0)
                 {
-                    const int cdataEnd = findFrom ("]]>", i + 9);
+                    const int cdataEnd = findFrom ("]]>", 3, i + 9);
                     if (cdataEnd < 0)
                         break;
                     i = cdataEnd + 2;
@@ -664,9 +672,9 @@ namespace Project
                 bool inQuotes = false;
                 char quoteChar = 0;
 
-                for (; gt < text.length(); ++gt)
+                for (; gt < byteLen; ++gt)
                 {
-                    const auto c = text[gt];
+                    const char c = bytes[gt];
 
                     if (inQuotes)
                     {
@@ -676,7 +684,7 @@ namespace Project
                     else if (c == '"' || c == '\'')
                     {
                         inQuotes = true;
-                        quoteChar = (char) c;
+                        quoteChar = c;
                     }
                     else if (c == '>')
                     {
@@ -684,22 +692,22 @@ namespace Project
                     }
                 }
 
-                if (gt >= text.length())
+                if (gt >= byteLen)
                     break;
 
-                if (i + 1 < text.length() && text[i + 1] == '/')
+                if (i + 1 < byteLen && bytes[i + 1] == '/')
                 {
                     if (depth > 0)
                         --depth;
                 }
-                else if (i + 1 < text.length() && text[i + 1] != '?' && text[i + 1] != '!')
+                else if (i + 1 < byteLen && bytes[i + 1] != '?' && bytes[i + 1] != '!')
                 {
                     // Tag auto-fechada (<tag .../>) não abre nível.
                     int last = gt - 1;
-                    while (last > i && text[last] == ' ')
+                    while (last > i && bytes[last] == ' ')
                         --last;
 
-                    if (last <= i || text[last] != '/')
+                    if (last <= i || bytes[last] != '/')
                     {
                         if (++depth > 200)
                             return false;
@@ -860,6 +868,9 @@ namespace Project
         // Re-resolve a mídia contra a pasta atual do `.mr18` e a pasta antiga.
         for (auto& c : d.clips)
         {
+            if (! resolveMediaFiles)   // verificação de salvamento: só o XML importa
+                continue;
+
             if (c.isClick || c.isMidi)
                 continue;
 
