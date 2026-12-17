@@ -72,9 +72,27 @@ Notes:
 
 ## Downloads
 
-Pre-built DMG and ZIP packages are published under [Releases](https://github.com/nbrkoala/mr18_DAW/releases). The app is not notarized by Apple yet, so the first launch may require right-click → Open (or System Settings → Privacy & Security → Open Anyway).
+Pre-built DMG and ZIP packages are published under [Releases](https://github.com/nbrkoala/mr18_DAW/releases).
 
 Updates are checked from GitHub Releases: `https://github.com/nbrkoala/mr18_DAW/releases/latest/download/update.json`.
+
+### First launch (macOS Gatekeeper)
+
+The app is ad-hoc signed but **not notarized by Apple yet**, so the first launch may show
+"MR18 DAW can't be opened because Apple cannot check it for malicious software" (unidentified developer).
+This is expected; two ways to allow it:
+
+**Finder:** right-click the app → **Open** → **Open** again (or System Settings → Privacy & Security → **Open Anyway**).
+
+**Terminal** (after copying the app to Applications):
+
+```bash
+xattr -cr "/Applications/MR18 DAW.app"
+open "/Applications/MR18 DAW.app"
+```
+
+The browser marks the downloaded file with a quarantine attribute; removing it is a one-time fix per copy.
+Updates installed by the app itself are not affected (the updater clears the attribute).
 
 ## Repository layout
 
