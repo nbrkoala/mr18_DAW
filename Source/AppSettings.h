@@ -34,6 +34,7 @@ struct AppSettings
     int windowX = -1, windowY = -1;    // último layout da janela principal (-1 = centralizar)
     int windowWidth = 1440, windowHeight = 900;
     int lastMainTab = 0;              // 0 = Gravação, 1 = Mixer
+    double arrangeZoomPps = 0.0;       // zoom horizontal da timeline (0 = padrão)
     bool remoteShowFirewallConfigured = false; // macOS Application Firewall: autorização única p/ Modo Show remoto
     String shortcuts;                  // atalhos personalizados: "id=descrição;id=descrição"
 
@@ -72,6 +73,7 @@ struct AppSettings
             windowWidth = xml->getIntAttribute ("windowWidth", 1440);
             windowHeight = xml->getIntAttribute ("windowHeight", 900);
             lastMainTab = xml->getIntAttribute ("lastMainTab", 0);
+            arrangeZoomPps = xml->getDoubleAttribute ("arrangeZoomPps", 0.0);
             remoteShowFirewallConfigured = xml->getBoolAttribute ("remoteShowFirewallConfigured", false);
             shortcuts = xml->getStringAttribute ("shortcuts");
         }
@@ -105,6 +107,7 @@ struct AppSettings
         x.setAttribute ("windowWidth", windowWidth);
         x.setAttribute ("windowHeight", windowHeight);
         x.setAttribute ("lastMainTab", lastMainTab);
+        x.setAttribute ("arrangeZoomPps", arrangeZoomPps);
         x.setAttribute ("remoteShowFirewallConfigured", remoteShowFirewallConfigured ? 1 : 0);
         x.setAttribute ("shortcuts", shortcuts);
 

@@ -2419,6 +2419,10 @@ public:
     MainComponent()
     {
         settings.load();
+
+        if (settings.arrangeZoomPps > 0.0)
+            arrange.setZoom (settings.arrangeZoomPps);   // reabre no último zoom da timeline
+
         loadShortcuts();   // atalhos padrão + personalizados do usuário
         setWantsKeyboardFocus (true);
 
@@ -3287,6 +3291,7 @@ public:
         }
 
         settings.lastMainTab = juce::jlimit (0, 1, currentTab);
+        settings.arrangeZoomPps = arrange.getZoom();   // último zoom horizontal da timeline
         settings.save();
     }
 

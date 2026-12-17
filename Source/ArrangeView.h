@@ -474,6 +474,7 @@ public:
     void restoreAllTrackHeights();       // F novamente: restaura alturas anteriores
     void toggleMinimizeAllTracks();      // F alterna: minimiza <-> restaura
     void setZoom (double pps);
+    double getZoom() const { return pixelsPerSecond; }   // p/ persistir nas Configurações
     std::function<void (double totalSec)> onMetronomeLengthChange;
     std::function<void()> onMetronomeBpmRequest;                // duplo clique na linha -> diálogo de BPM
     std::function<void (double timeSec)> onTempoPointRequest;   // clique longo/botão direito/duplo clique na faixa de tempo
