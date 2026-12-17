@@ -22,9 +22,10 @@ jobs:
           set -o pipefail
           cmake -S . -B build-ci -G Xcode -DMR18_BUILD_TESTS=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
           cmake --build build-ci --config Release --parallel 2 2>&1 | tee /tmp/mr18-build.log
-          # Gate de warnings só para o nosso código: avisos de dependências
-          # vendorizadas (JUCE em _deps, third_party) não são acionáveis aqui.
-          if grep -E 'warning:' /tmp/mr18-build.log | grep -v -E '/(_deps|third_party)/'; then
+          # Gate de warnings só para o nosso código (Source/ e tests/): avisos
+          # de dependências vendorizadas (JUCE em _deps, third_party) e dos SDKs
+          # do Xcode não são acionáveis aqui.
+          if grep -E 'warning:' /tmp/mr18-build.log | grep -E "^${GITHUB_WORKSPACE}/(Source|tests)/"; then
             echo 'Warnings found in project sources'; exit 1
           fi
           ctest --test-dir build-ci --output-on-failure -C Release

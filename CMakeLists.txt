@@ -173,6 +173,19 @@ endif()
 if (APPLE)
     set (MR18_DR_FILE "${CMAKE_BINARY_DIR}/mr18-designated-requirement.txt")
     file (WRITE "${MR18_DR_FILE}" "designated => identifier \"com.meuprojeto.mr18daw\"")
+
+    # O beat_this.onnx (83 MB) não vai no repositório (gitignore): quando
+    # ausente (ex.: CI), o app compila sem o modelo e cai no fallback de BPM
+    # local (BeatThisTempo::modelAvailable). A cópia fica antes da assinatura.
+    set (MR18_BEAT_THIS_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/Source/Models/beat_this.onnx")
+    set (MR18_BEAT_THIS_COPY)
+    if (EXISTS "${MR18_BEAT_THIS_MODEL}")
+        set (MR18_BEAT_THIS_COPY COMMAND cmake -E copy_if_different "${MR18_BEAT_THIS_MODEL}"
+                                "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Resources/Models/beat_this.onnx")
+    else()
+        message (STATUS "Source/Models/beat_this.onnx ausente: pacote sem o modelo Beat This! (fallback de BPM local).")
+    endif()
+
     add_custom_command (TARGET MR18Daw POST_BUILD
         COMMAND cmake -E make_directory "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Frameworks"
         COMMAND cmake -E copy_if_different "${MR18_ORT_DYLIB}"
@@ -180,8 +193,7 @@ if (APPLE)
         COMMAND cmake -E make_directory "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Resources/Models"
         COMMAND cmake -E copy_if_different "${MR18_MODEL_FILE}"
                 "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Resources/Models/htdemucs_6s_fp16weights.onnx"
-        COMMAND cmake -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/Source/Models/beat_this.onnx"
-                "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Resources/Models/beat_this.onnx"
+        ${MR18_BEAT_THIS_COPY}
         COMMAND cmake -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/Source/THIRD-PARTY-NOTICES.txt"
                 "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Resources/THIRD-PARTY-NOTICES.txt"
         COMMAND codesign --force -s - "$<TARGET_BUNDLE_DIR:MR18Daw>/Contents/Frameworks/libonnxruntime.1.19.2.dylib"
