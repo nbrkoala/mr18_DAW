@@ -4756,7 +4756,7 @@ private:
             if (elapsed > 0.05)
             {
                 const double pct = juce::jmax (0.0, (cpuSec - lastCpuSeconds) / elapsed * 100.0);
-                parts.add ("CPU " + String (pct, 0) + "%");
+                parts.add ("CPU " + String (juce::roundToInt (pct)) + "%");
             }
         }
 
@@ -4764,7 +4764,7 @@ private:
         lastCpuSampleMs = nowMs;
 
         const double memMB = (double) info.resident_size / (1024.0 * 1024.0);
-        parts.add ("Mem " + String (memMB, 0) + " MB");
+        parts.add ("Mem " + String (juce::roundToInt (memMB)) + " MB");
 
         // Memória do Mac: (ativa + wired + comprimida) / total.
         // hw.memsize e o page size são fixos: consulta uma vez e cacheia.
