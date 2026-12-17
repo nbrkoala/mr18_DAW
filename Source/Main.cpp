@@ -11760,18 +11760,27 @@ private:
 
         juce::StringArray getMenuBarNames() override
         {
-            return { juce::String::fromUTF8 ("MR18 DAW"),
-                     juce::String::fromUTF8 ("Exportação"),
+            return { juce::String::fromUTF8 ("Arquivo"),
                      juce::String::fromUTF8 ("Editar"),
                      juce::String::fromUTF8 ("Track"),
                      juce::String::fromUTF8 ("Plugin"),
-                     juce::String::fromUTF8 ("Atalhos") };
+                     juce::String::fromUTF8 ("Ajuda") };
+        }
+
+        // Itens do menu da aplicação (o do nome em negrito), onde o macOS
+        // espera Preferências. Entregues ao menuItemSelected() com
+        // topLevelIndex = -1 (o id continua sendo tratado por handleMenuCommand).
+        static juce::PopupMenu appMenuExtras()
+        {
+            juce::PopupMenu m;
+            m.addItem (104, juce::String::fromUTF8 ("Configurações"));   // abre as Configurações
+            return m;
         }
 
         juce::PopupMenu getMenuForIndex (int topIndex, const juce::String&) override
         {
             juce::PopupMenu m;
-            if (topIndex == 0)   // MR18 DAW
+            if (topIndex == 0)   // Arquivo: projeto, importação e exportação
             {
                 m.addItem (100, juce::String::fromUTF8 ("Iniciar novo projeto"));     // novo
                 m.addItem (101, juce::String::fromUTF8 ("Abrir..."));                 // abrir
@@ -11808,34 +11817,36 @@ private:
                 }
                 m.addItem (105, juce::String::fromUTF8 ("Informações do projeto..."));
                 m.addSeparator();
-                m.addItem (104, juce::String::fromUTF8 ("Configurações"));            // abre aba Configurações
+                m.addItem (147, juce::String::fromUTF8 ("Importar áudio..."));
+
+                {
+                    juce::PopupMenu exportMenu;
+                    exportMenu.addItem (142, juce::String::fromUTF8 ("Converter para Reaper para MR18 DAW..."));
+                    exportMenu.addItem (143, juce::String::fromUTF8 ("Exportar para Reaper..."));
+                    exportMenu.addSeparator();
+                    exportMenu.addItem (144, juce::String::fromUTF8 ("Exportar stems (projeto completo)..."));
+                    exportMenu.addItem (145, juce::String::fromUTF8 ("Exportar stems (por região)..."));
+                    exportMenu.addItem (146, juce::String::fromUTF8 ("Exportar para Cakewalk..."));
+                    exportMenu.addItem (158, juce::String::fromUTF8 ("Exportar clique MIDI..."));
+                    exportMenu.addItem (148, juce::String::fromUTF8 ("Renderizar mix/master WAV..."));
+                    exportMenu.addItem (149, juce::String::fromUTF8 ("Renderizar mix/master WAV + CLICK..."));
+                    exportMenu.addItem (152, juce::String::fromUTF8 ("Renderizar intervalo WAV..."));
+                    exportMenu.addItem (153, juce::String::fromUTF8 ("Renderizar intervalo WAV + CLICK..."));
+                    exportMenu.addItem (154, juce::String::fromUTF8 ("Renderizar mix por regiões..."));
+                    exportMenu.addItem (155, juce::String::fromUTF8 ("Renderizar mix por regiões + CLICK..."));
+                    exportMenu.addItem (156, juce::String::fromUTF8 ("Renderizar mix por faixas..."));
+                    exportMenu.addItem (157, juce::String::fromUTF8 ("Renderizar mix por faixas + CLICK..."));
+                    m.addSubMenu (juce::String::fromUTF8 ("Exportação"), exportMenu);
+                }
+
+                m.addSeparator();
                 m.addItem (140, juce::String::fromUTF8 ("Limpar Pasta"));
                 m.addItem (141, juce::String::fromUTF8 ("Backup do projeto..."));
                 m.addSeparator();
                 m.addItem (151, juce::String::fromUTF8 ("Copiar diagnóstico sanitizado"));
                 m.addItem (109, juce::String::fromUTF8 ("Encerrar programa"));        // quit
             }
-            else if (topIndex == 1)   // Exportação
-            {
-                m.addItem (147, juce::String::fromUTF8 ("Importar áudio..."));
-                m.addSeparator();
-                m.addItem (142, juce::String::fromUTF8 ("Converter para Reaper para MR18 DAW..."));
-                m.addItem (143, juce::String::fromUTF8 ("Exportar para Reaper..."));
-                m.addSeparator();
-                m.addItem (144, juce::String::fromUTF8 ("Exportar stems (projeto completo)..."));
-                m.addItem (145, juce::String::fromUTF8 ("Exportar stems (por região)..."));
-                m.addItem (146, juce::String::fromUTF8 ("Exportar para Cakewalk..."));
-                m.addItem (158, juce::String::fromUTF8 ("Exportar clique MIDI..."));
-                m.addItem (148, juce::String::fromUTF8 ("Renderizar mix/master WAV..."));
-                m.addItem (149, juce::String::fromUTF8 ("Renderizar mix/master WAV + CLICK..."));
-                m.addItem (152, juce::String::fromUTF8 ("Renderizar intervalo WAV..."));
-                m.addItem (153, juce::String::fromUTF8 ("Renderizar intervalo WAV + CLICK..."));
-                m.addItem (154, juce::String::fromUTF8 ("Renderizar mix por regiões..."));
-                m.addItem (155, juce::String::fromUTF8 ("Renderizar mix por regiões + CLICK..."));
-                m.addItem (156, juce::String::fromUTF8 ("Renderizar mix por faixas..."));
-                m.addItem (157, juce::String::fromUTF8 ("Renderizar mix por faixas + CLICK..."));
-            }
-            else if (topIndex == 2)   // Editar
+            else if (topIndex == 1)   // Editar
             {
                 m.addItem (110, juce::String::fromUTF8 ("Desfazer"), owner.canUndo());   // undo
                 m.addItem (111, juce::String::fromUTF8 ("Refazer"), owner.canRedo());    // redo
@@ -11851,7 +11862,7 @@ private:
                 m.addItem (118, juce::String::fromUTF8 ("Nova faixa"));
                 m.addItem (119, juce::String::fromUTF8 ("Informações do projeto..."));
             }
-            else if (topIndex == 3)   // Track
+            else if (topIndex == 2)   // Track
             {
                 m.addItem (120, juce::String::fromUTF8 ("Nova Track"));
                 m.addItem (121, juce::String::fromUTF8 ("Duplicar"));     // duplica selecionadas (multi)
@@ -11861,7 +11872,7 @@ private:
                 m.addItem (124, juce::String::fromUTF8 ("Exportar mensagens MIDI de envio..."));
                 m.addItem (125, juce::String::fromUTF8 ("Importar mensagens MIDI de envio..."));
             }
-            else if (topIndex == 4)   // Plugin
+            else if (topIndex == 3)   // Plugin
             {
                 m.addItem (166, juce::String::fromUTF8 ("Lista de plugins..."));
                 m.addSeparator();
@@ -11876,8 +11887,10 @@ private:
                 m.addSeparator();
                 m.addItem (165, juce::String::fromUTF8 ("Buscar novos plugins VST3/AudioUnit"));
             }
-            else if (topIndex == 5)   // Atalhos: lista atual + personalização
+            else if (topIndex == 4)   // Ajuda: atalhos (lista atual + personalização)
             {
+                juce::PopupMenu atalhos;
+
                 for (const auto& d : owner.shortcutDefs)
                 {
                     const auto it = owner.shortcuts.find (d.id);
@@ -11885,9 +11898,10 @@ private:
                                                ? it->second.getTextDescription()
                                                : juce::String ("-");
 
-                    m.addItem (2000 + d.id, d.name + "    " + k, false);   // só exibe
+                    atalhos.addItem (2000 + d.id, d.name + "    " + k, false);   // só exibe
                 }
 
+                m.addSubMenu (juce::String::fromUTF8 ("Atalhos"), atalhos);
                 m.addSeparator();
                 m.addItem (150, juce::String::fromUTF8 ("Personalizar atalhos..."));
             }
@@ -11910,6 +11924,14 @@ private:
 
 public:
     juce::MenuBarModel* getMenuBarModel() { return &dawMenuBar; }
+
+    // Menu nativo do macOS: menus do modelo + Configurações no menu da
+    // aplicação (convenção do macOS). Chamado pela MainWindow.
+    void installMacMainMenu()
+    {
+        auto extras = DawMenuBar::appMenuExtras();
+        juce::MenuBarModel::setMacMainMenu (&dawMenuBar, &extras);
+    }
 
 private:
     void handleMenuCommand (int itemID)
@@ -12910,7 +12932,7 @@ private:
             content->applyAlwaysOnTopSetting();   // "sempre por cima" lembrado das Configurações
             // MAC NATIVE top menu bar (black bar, next to apple + app + wifi) — NOT in-app menu
             setMenuBar (nullptr);                                  // remove in-app menu bar
-            juce::MenuBarModel::setMacMainMenu (content->getMenuBarModel());   // native macOS app menu
+            content->installMacMainMenu();                        // native macOS app menu
             setResizable (true, true);
             setResizeLimits (1280, 860, 2600, 1700);
             centreWithSize (getWidth(), getHeight());
