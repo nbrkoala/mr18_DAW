@@ -131,6 +131,37 @@ public:
         return f;
     }
 
+    // Script que troca o bundle depois que o app fecha (roda destacado).
+    static juce::String buildApplyScript()
+    {
+        return juce::String::fromUTF8 (R"(
+#!/bin/sh
+# Troca o bundle depois que o app fecha. Args: APP NOVO_APP PID LOG
+APP="$1"; NEW="$2"; PID="$3"; LOG="$4"
+exec >>"$LOG" 2>&1
+while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
+BACKUP="$APP.old"
+rm -rf "$BACKUP"
+mv "$APP" "$BACKUP" || exit 1
+if ditto "$NEW" "$APP"; then
+    xattr -cr "$APP"
+    open "$APP"
+else
+    rm -rf "$APP"
+    mv "$BACKUP" "$APP"
+    exit 1
+fi
+)");
+    }
+
+    // Sempre com LF: File::replaceWithText usa CRLF por padrão no JUCE, e um
+    // script CRLF falha no /bin/sh ("syntax error: unexpected end of file") —
+    // a atualização nunca era aplicada e o erro ficava só no update.log.
+    static bool writeApplyScript (const juce::File& script)
+    {
+        return script.replaceWithText (buildApplyScript(), false, false, "\n");
+    }
+
     // Instala o ZIP baixado: extrai, confere a assinatura, grava um script que
     // espera o app fechar e troca o bundle. Retorna true se o script iniciou;
     // o chamador deve fechar o app em seguida.
@@ -177,24 +208,13 @@ public:
         }
 
         const auto script = work.getChildFile ("apply-update.sh");
-        script.replaceWithText (juce::String::fromUTF8 (R"(
-#!/bin/sh
-# Troca o bundle depois que o app fecha. Args: APP NOVO_APP PID LOG
-APP="$1"; NEW="$2"; PID="$3"; LOG="$4"
-exec >>"$LOG" 2>&1
-while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
-BACKUP="$APP.old"
-rm -rf "$BACKUP"
-mv "$APP" "$BACKUP" || exit 1
-if ditto "$NEW" "$APP"; then
-    xattr -cr "$APP"
-    open "$APP"
-else
-    rm -rf "$APP"
-    mv "$BACKUP" "$APP"
-    exit 1
-fi
-)"));
+
+        if (! writeApplyScript (script))
+        {
+            error = "não foi possível gravar o instalador";
+            return false;
+        }
+
         script.setExecutePermission (true);
 
         const auto log = work.getChildFile ("update.log");
@@ -271,26 +291,64 @@ private:
         const auto dir = updatesDir().getChildFile (release.version);
         dir.createDirectory();
         const auto zip = dir.getChildFile ("update.zip");
+
+        // Duas tentativas: downloads grandes podem ser cortados pela rede.
+        DownloadResult result;
+
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            result = downloadOnce (zip, release.size);
+
+            if (result.error.isEmpty() || ! result.retryable || threadShouldExit())
+                break;
+
+            postProgress (0.0);   // reinicia a barra na nova tentativa
+        }
+
+        if (threadShouldExit())
+            return;
+
+        if (result.error.isNotEmpty())
+        {
+            postError (result.error);
+            return;
+        }
+
+        auto cb = onDownloaded;
+
+        juce::MessageManager::callAsync ([cb, zip]
+        {
+            if (cb) cb (zip);
+        });
+    }
+
+    struct DownloadResult
+    {
+        juce::String error;      // vazio = arquivo íntegro
+        bool retryable = false;  // erro de rede: vale tentar de novo
+    };
+
+    // Um download completo; só retorna sem erro se o arquivo chegou inteiro
+    // (tamanho esperado) e com o SHA-256 do manifesto.
+    DownloadResult downloadOnce (const juce::File& zip, juce::int64 expectedSize)
+    {
         zip.deleteFile();
 
         juce::WebInputStream in (juce::URL (release.zipUrl), false);
         in.withConnectionTimeout (15000);   // não trava para sempre se a rede cair
 
         if (! in.connect (nullptr))
-        {
-            postError ("não foi possível conectar ao servidor de atualização");
-            return;
-        }
+            return { "não foi possível conectar ao servidor de atualização", true };
+
+        if (in.getStatusCode() >= 400)
+            return { "servidor de atualização respondeu " + juce::String (in.getStatusCode()), false };
 
         juce::FileOutputStream out (zip);
 
         if (! out.openedOk())
-        {
-            postError ("não foi possível gravar o download");
-            return;
-        }
+            return { "não foi possível gravar o download", false };
 
-        const auto total = in.getTotalLength() > 0 ? in.getTotalLength() : release.size;
+        const auto total = in.getTotalLength() > 0 ? in.getTotalLength() : expectedSize;
         juce::int64 done = 0;
         int lastPercent = -1;
         char buffer[64 * 1024];
@@ -303,10 +361,7 @@ private:
                 break;
 
             if (! out.write (buffer, (size_t) n))
-            {
-                postError ("falha ao gravar o download");
-                return;
-            }
+                return { "falha ao gravar o download", false };
 
             done += n;
 
@@ -325,27 +380,24 @@ private:
         out.flush();
 
         if (threadShouldExit())
-            return;
+            return {};
 
-        if (done != zip.getSize())
+        // read() devolve 0 no fim do arquivo E quando a conexão cai: sem esta
+        // conferência de tamanho, um download cortado só aparecia como SHA-256
+        // divergente. (Antes: done != zip.getSize(), sempre falso.)
+        if (in.isError() || (total > 0 && done != total))
         {
-            postError ("download incompleto");
-            return;
+            zip.deleteFile();
+            return { "download incompleto (" + juce::String (done) + " de " + juce::String (total) + " bytes)", true };
         }
 
         if (juce::SHA256 (zip).toHexString().toLowerCase() != release.sha256)
         {
             zip.deleteFile();
-            postError ("o arquivo baixado não confere (SHA-256)");
-            return;
+            return { "o arquivo baixado não confere (SHA-256)", false };
         }
 
-        auto cb = onDownloaded;
-
-        juce::MessageManager::callAsync ([cb, zip]
-        {
-            if (cb) cb (zip);
-        });
+        return {};
     }
 
     void postCheck (const Release& r)

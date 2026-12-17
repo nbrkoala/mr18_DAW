@@ -37,6 +37,28 @@ int main()
     const auto incomplete = U::parseManifest (R"({"version":"1.0"})");
     check (! incomplete.isValid(), "manifesto incompleto é recusado");
 
+    // Script do instalador: precisa ser LF. File::replaceWithText usa CRLF por
+    // padrão no JUCE e o /bin/sh recusa um script CRLF (a atualização falhava
+    // em silêncio, com o erro só no update.log).
+    const auto scriptFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                .getChildFile ("mr18-apply-update-test.sh");
+    scriptFile.deleteFile();
+    check (U::writeApplyScript (scriptFile), "grava o script do instalador");
+
+    const auto scriptText = scriptFile.loadFileAsString();
+    check (! scriptText.containsChar ('\r'), "script do instalador sem CR (LF)");
+    check (scriptText.contains ("#!/bin/sh"), "script do instalador com shebang");
+    check (scriptText.contains ("ditto \"$NEW\" \"$APP\""), "script do instalador troca o bundle");
+
+    juce::ChildProcess sh;
+
+    if (sh.start (juce::StringArray { "/bin/sh", "-n", scriptFile.getFullPathName() }))
+        check (sh.waitForProcessToFinish (5000) && sh.getExitCode() == 0, "script do instalador passa no sh -n");
+    else
+        check (false, "inicia o sh para validar o script");
+
+    scriptFile.deleteFile();
+
     if (failures == 0)
         std::cout << "UpdateCheckerTests: OK" << std::endl;
     else
