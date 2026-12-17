@@ -19,6 +19,9 @@ public:
     explicit MR18Osc (Session& s) : session (s)
     {
         busVolumes.fill (0.75f);   // sobrescrito por /bus/N/mix/fader quando a mesa responde
+
+        for (auto& row : channelSendOn)
+            row.fill (true);
     }
 
     ~MR18Osc() override
@@ -56,6 +59,56 @@ public:
         send (m);
     }
 
+    // Liga/desliga o envio do canal para o Bus/AUX: /ch/NN/mix/MM/on (1 = ligado).
+    void sendChannelSendOn (int ch, int targetOneBased, bool on)
+    {
+        const int source = juce::jlimit (0, kNumChannels - 1, ch);
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        const String mix = String (target).paddedLeft ('0', 2);
+        OSCMessage m (OSCAddressPattern (path (source, "mix/" + mix + "/on")));
+        m.addInt32 (on ? 1 : 0);
+        send (m);
+    }
+
+    // Endereço cru de parâmetro de canal (ex.: "preamp/trim", "dyn/hold").
+    void sendRawChannelParam (int ch, const String& tail, float value)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, tail)));
+        m.addFloat32 (value);
+        send (m);
+    }
+
+    void setChannelSendOn (int ch, int targetOneBased, bool on)
+    {
+        if (ch < 0 || ch >= kNumChannels)
+            return;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        channelSendOn[(size_t) (target - 1)][(size_t) ch] = on;
+        sendChannelSendOn (ch, target, on);
+    }
+
+    bool getChannelSendOn (int ch, int targetOneBased) const
+    {
+        if (ch < 0 || ch >= kNumChannels)
+            return true;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased) - 1;
+        return channelSendOn[(size_t) target][(size_t) ch];
+    }
+
+    void setBusMuted (int busZeroBased, bool muted)
+    {
+        const int bus = juce::jlimit (0, kMonitorTargets - 1, busZeroBased);
+        busMuted[(size_t) bus] = muted;
+        sendBusMute (bus, muted);
+    }
+
+    bool getBusMuted (int busZeroBased) const
+    {
+        return busMuted[(size_t) juce::jlimit (0, kMonitorTargets - 1, busZeroBased)];
+    }
+
     void sendMonitorBusVolume (int targetOneBased, float value)
     {
         const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
@@ -69,6 +122,14 @@ public:
         OSCMessage m ((OSCAddressPattern (address)));
         m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
         send (m);
+    }
+
+    // Atualiza o valor exibido na UI e manda o fader do Bus para a mesa.
+    void setMonitorBusVolume (int targetOneBased, float value)
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased) - 1;
+        busVolumes[(size_t) target] = juce::jlimit (0.0f, 1.0f, value);
+        sendMonitorBusVolume (targetOneBased, value);
     }
 
     void queryMonitorBus (int targetOneBased)
@@ -162,6 +223,16 @@ public:
         sendQuery ("/lr/mix/fader");
         sendQuery ("/lr/mix/on");
 
+        // Nomes dos 6 buses (+ FX) para os envios do mixer.
+        queryMonitorBusNames();
+
+        // Estado real dos 6 buses (fader + mute).
+        for (int bus = 1; bus <= 6; ++bus)
+        {
+            sendQuery ("/bus/" + String (bus) + "/mix/fader");
+            sendQuery ("/bus/" + String (bus) + "/mix/on");
+        }
+
         // Reaplica a fonte USB/ANL de cada canal: o que foi decidido enquanto
         // o link estava caído pode não ter chegado à mesa (send() descarta
         // quando !active, e o estado local já tinha mudado).
@@ -210,6 +281,36 @@ public:
         OSCMessage m (OSCAddressPattern ("/lr/mix/fader"));
         m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
         send (m);
+    }
+
+    // Mute do Main LR (mesmo esquema do canal: "on" = 1 significa sem mute).
+    void sendMainMute (bool muted)
+    {
+        OSCMessage m (OSCAddressPattern ("/lr/mix/on"));
+        m.addInt32 (muted ? 0 : 1);
+        send (m);
+    }
+
+    void setMainMuted (bool muted) { mainMuted = muted; }
+
+    // Pan do canal (0..1, 0.5 = centro). Endereço a validar na mesa: se ela
+    // ignorar, o valor continua guardado na Session para a UI.
+    void sendPan (int ch, float value)
+    {
+        OSCMessage m (OSCAddressPattern (path (ch, "mix/pan")));
+        m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));
+        send (m);
+    }
+
+    // Atualiza o envio exibido na UI e manda o valor para a mesa.
+    void setChannelMonitorSendLevel (int ch, int targetOneBased, float value)
+    {
+        if (ch < 0 || ch >= kNumChannels)
+            return;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        channelSendLevels[(size_t) (target - 1)][(size_t) ch] = juce::jlimit (0.0f, 1.0f, value);
+        sendChannelMonitorSend (ch, target, value);
     }
 
     // Grupo de mute NATIVO (X Air `Parameters.txt`): /config/mute/1..4 i 0-1
@@ -311,6 +412,10 @@ public:
         for (int id = 0; id < kNumParams; ++id)
             if (! (paramDef (id).headamp && ch >= 16))
                 pending.push_back (paramAddress (ch, id));
+
+        // Parâmetros fora da tabela (Inspector do mixer).
+        pending.push_back (path (ch, "preamp/trim"));
+        pending.push_back (path (ch, "dyn/hold"));
     }
 
 private:
@@ -395,6 +500,16 @@ private:
         {
             sendQuery ("/-stat/solosw/" + String (soloSweepIndex + 1).paddedLeft ('0', 2));
             sendQuery (path (soloSweepIndex, "dyn/on"));
+
+            // Níveis dos envios para os 6 buses: mantém o mixer mostrando o que
+            // está configurado na mesa (~9 s para varrer os 18 canais).
+            for (int bus = 1; bus <= 6; ++bus)
+            {
+                const auto mix = String (bus).paddedLeft ('0', 2);
+                sendQuery (path (soloSweepIndex, "mix/" + mix + "/level"));
+                sendQuery (path (soloSweepIndex, "mix/" + mix + "/on"));
+            }
+
             soloSweepIndex = (soloSweepIndex + 1) % kNumChannels;
         }
 
@@ -631,6 +746,11 @@ private:
                     busChanged = true;
                 }
             }
+            else if (busParts[2] == "mix" && busParts[3] == "on" && m[0].isInt32())
+            {
+                busMuted[(size_t) bus] = (m[0].getInt32() == 0);   // "on"=1 = sem mute
+                busChanged = true;
+            }
 
             if (busChanged)
             {
@@ -675,6 +795,23 @@ private:
                 changed = true;
             }
         }
+        else if (parts.size() >= 5 && parts[2] == "mix" && parts[4] == "on"
+                 && parts[3].length() <= 6 && m[0].isInt32())
+        {
+            const int bus = juce::jlimit (1, kMonitorTargets, parts[3].getIntValue()) - 1;
+            channelSendOn[(size_t) bus][(size_t) ch] = (m[0].getInt32() != 0);
+            changed = true;
+        }
+        else if (kind == "preamp/trim" && m[0].isFloat32())
+        {
+            session[ch].trimDb = juce::jlimit (-18.0f, 18.0f, m[0].getFloat32());
+            changed = true;
+        }
+        else if (kind == "dyn/hold" && m[0].isFloat32())
+        {
+            session[ch].dynHoldMs = juce::jlimit (0.0f, 2000.0f, m[0].getFloat32());
+            changed = true;
+        }
         else if (kind == "mix/fader" && m[0].isFloat32())
         {
             const float fv = m[0].getFloat32();
@@ -682,6 +819,16 @@ private:
             if (fv == fv)   // ignora NaN; satura na faixa do fader
             {
                 session[ch].fader = juce::jlimit (0.0f, 1.0f, fv);
+                changed = true;
+            }
+        }
+        else if (kind == "mix/pan" && m[0].isFloat32())
+        {
+            const float pv = m[0].getFloat32();
+
+            if (pv == pv)
+            {
+                session[ch].pan = juce::jlimit (0.0f, 1.0f, pv);
                 changed = true;
             }
         }
@@ -722,8 +869,10 @@ private:
     size_t pendingPos = 0;
 
     std::array<std::array<float, kNumChannels>, kMonitorTargets> channelSendLevels {};
+    std::array<std::array<bool, kNumChannels>, kMonitorTargets> channelSendOn {};
     std::array<float, kMonitorTargets> busVolumes {};
     std::array<String, kMonitorTargets> busNames {};
+    std::array<bool, kMonitorTargets> busMuted {};
     float mainFader = 0.75f;   // LR (0..1, escala X Air)
     bool mainMuted = false;
 

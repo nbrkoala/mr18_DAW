@@ -441,7 +441,7 @@ public:
 
     static constexpr int toolbarH = 34;
     static constexpr int rulerH = 30;
-    int tempoLaneH = 34;   // envelope de BPM compacto acima da track 1 (ajustável)
+    int tempoLaneH = 72;   // envelope de BPM compacto acima da track 1 (ajustável)
     int markerLaneH = 26;  // faixa compacta de marcadores/regiões ACIMA do envelope de BPM
     int tempoTop() const { return markerLaneH; }                 // y onde começa o envelope de BPM
     int tracksTop() const { return markerLaneH + tempoLaneH; }   // y onde começa a track 1
@@ -454,7 +454,7 @@ public:
     static constexpr int kRegionTabW = 22;               // largura da seta recolhida (borda direita)
     static constexpr int minTrackH = 24;
     static constexpr int maxTrackH = 220;   // track pode crescer p/ mostrar tudo
-    static constexpr int kDefaultTrackH = 52;   // padrão confortável (nome + R/M/S/IN/OUT/VU visíveis)
+    static constexpr int kDefaultTrackH = 34;   // linha recolhida compacta (R/M/S/IO visíveis)
     static constexpr int kResizeMargin = 9;
     static constexpr int kClipEdgeMargin = 7;    // borda lateral p/ trim/resize
     static constexpr int kFadeCornerMargin = 14; // canto superior p/ fade-in/out   // área de atuação da divisa de resize (seta ↕), margem maior
@@ -1206,10 +1206,16 @@ inline ArrangeView::ArrangeView (Session& s, MR18Osc& o)
 
     for (auto* b : { &addTrackButton, &openButton, &relinkButton, &zoomInButton, &zoomOutButton, &fitButton, &dupButton })
     {
-        b->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff4a4a4a));
+        b->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1F242E));
+        b->setColour (juce::TextButton::textColourOffId, juce::Colour (0xffE6EDF3));
         addAndMakeVisible (b);
         b->setVisible (false);   // removido da toolbar
     }
+
+    // Toolbar de 34 px no topo: só o essencial (+ faixa e abrir gravação).
+    addTrackButton.setButtonText ("+");
+    addTrackButton.setVisible (true);
+    openButton.setVisible (true);
 
     addTrackButton.onClick = [this]
     {
@@ -4234,10 +4240,10 @@ inline void ArrangeView::rebuildHeaders()
         w->arm = std::make_unique<RoundToggleButton> ("R");   // círculo (estilo Reaper)
         w->arm->setClickingTogglesState (true);
         w->arm->setToggleState (d.isFolder ? folderAllArmed (idx) : d.armed, juce::dontSendNotification);
-        w->arm->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffe02020));
-        w->arm->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff4a4a4a));
-        w->arm->setColour (juce::TextButton::textColourOnId,   juce::Colours::white);
-        w->arm->setColour (juce::TextButton::textColourOffId,  juce::Colour (0xffc8d2d8));
+        w->arm->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffEF4444));
+        w->arm->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff2A171A));
+        w->arm->setColour (juce::TextButton::textColourOnId,   juce::Colour (0xffFFFFFF));
+        w->arm->setColour (juce::TextButton::textColourOffId,  juce::Colour (0xff94A3B8));
         w->arm->onClick = [this, idx]
         {
             if (session.trackDefs[(size_t) idx].isFolder)
@@ -4255,9 +4261,9 @@ inline void ArrangeView::rebuildHeaders()
         w->mute = std::make_unique<juce::TextButton> ("M");
         w->mute->setClickingTogglesState (true);
         w->mute->setToggleState (d.isFolder ? folderAllMuted (idx) : d.muted, juce::dontSendNotification);
-        w->mute->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffe02020));
-        w->mute->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff4a4a4a));
-        w->mute->setColour (juce::TextButton::textColourOnId,   juce::Colours::white);
+        w->mute->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffF59E0B));
+        w->mute->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff1F242E));
+        w->mute->setColour (juce::TextButton::textColourOnId,   juce::Colour (0xff111318));
         w->mute->setColour (juce::TextButton::textColourOffId,  juce::Colour (0xffc8d2d8));
         w->mute->onClick = [this, idx]
         {
@@ -4280,9 +4286,9 @@ inline void ArrangeView::rebuildHeaders()
         w->solo = std::make_unique<juce::TextButton> ("S");
         w->solo->setClickingTogglesState (true);
         w->solo->setToggleState (d.solo, juce::dontSendNotification);
-        w->solo->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffffc540));
-        w->solo->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff4a4a4a));
-        w->solo->setColour (juce::TextButton::textColourOnId,   juce::Colour (0xff2b2b2b));
+        w->solo->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff38BDF8));
+        w->solo->setColour (juce::TextButton::buttonColourId,   juce::Colour (0xff1F242E));
+        w->solo->setColour (juce::TextButton::textColourOnId,   juce::Colour (0xff111318));
         w->solo->setColour (juce::TextButton::textColourOffId,  juce::Colour (0xffc8d2d8));
         w->solo->onClick = [this, idx]
         {
@@ -4466,7 +4472,7 @@ inline void ArrangeView::layoutHeaderWidgets()
         // Faixa minimizada: só o nome. A partir de 48 px: nome em cima + controles embaixo.
         const bool metro = (i < session.trackDefs.size())
                         && (session.trackDefs[i].isMetronome || session.trackDefs[i].inputMetronome);
-        const bool showControls = th >= 48;
+        const bool showControls = th >= 32;
 
         const bool isFolder = (i < session.trackDefs.size()) && session.trackDefs[i].isFolder;
         const bool isChild = (i < session.trackDefs.size()) && ! session.trackDefs[i].isFolder
@@ -4476,7 +4482,7 @@ inline void ArrangeView::layoutHeaderWidgets()
         const bool folderHasArrow = isFolder && folderChildCount ((int) i) > 0;   // seta ▲▼ à direita do nome
 
         // Recolhido, o fader só aparece se a altura comporta a 3ª linha (68px). Pasta não tem fader.
-        const bool showFader = showControls && ! isFolder && (! wrappedControls || th >= 68);
+        const bool showFader = showControls && ! isFolder && th >= 68;
 
         // Pasta em largura normal: R/M sempre visíveis (mesmo minimizada na vertical);
         // só somem quando o cabeçalho encolhe na horizontal (modo recolhido).
@@ -4762,7 +4768,7 @@ inline void ArrangeView::paintRuler (juce::Graphics& g)
 
     if (px >= -4 && px <= w + 4)
     {
-        g.setColour (juce::Colour (0xffdcdcdc));
+        g.setColour (juce::Colour (0xff38BDF8));
         g.drawVerticalLine (px, 0.0f, (float) rulerCanvas.getHeight());
         juce::Path p;
         p.addTriangle ((float) px - 5.0f, 0.0f, (float) px + 5.0f, 0.0f, (float) px, 7.0f);
@@ -4785,7 +4791,7 @@ inline void ArrangeView::paintHeaders (juce::Graphics& g)
     g.drawHorizontalLine (laneTop + tempoLaneH - 1, 0.0f, (float) headerWidth);
     const int textW = headerWidth - 16;
 
-    g.setColour (juce::Colour (0xff7fc4ff));
+    g.setColour (juce::Colour (0xff38BDF8));
     g.setFont (juce::Font (11.0f, juce::Font::bold));
     g.drawText ("TEMPO", 8, laneTop + 2, textW, 14, juce::Justification::centredLeft);
     g.setColour (juce::Colours::white.withAlpha (0.7f));
@@ -5229,7 +5235,7 @@ inline void ArrangeView::paintTimeline (juce::Graphics& g)
 
     // Playhead (por cima de tudo).
     const int px = (int) xForSec (playheadSec);
-    g.setColour (juce::Colour (0xffdcdcdc));
+    g.setColour (juce::Colour (0xff38BDF8));
     g.drawVerticalLine (px, 0.0f, (float) h);
 }
 
@@ -5377,7 +5383,7 @@ inline void ArrangeView::paintTempoLane (juce::Graphics& g, int w, double t0, do
         g.setColour (juce::Colour (0xff4aa3d8).withAlpha (0.20f));
         g.fillRect (selX0, laneTop, juce::jmax (1, selX1 - selX0), tempoLaneH);
 
-        g.setColour (juce::Colour (0xff7fc4ff).withAlpha (0.75f));
+        g.setColour (juce::Colour (0xff38BDF8).withAlpha (0.75f));
         g.drawVerticalLine (selX0, (float) laneTop, (float) (laneTop + tempoLaneH));
         g.drawVerticalLine (selX1, (float) laneTop, (float) (laneTop + tempoLaneH));
     }
@@ -5461,13 +5467,13 @@ inline void ArrangeView::paintTempoLane (juce::Graphics& g, int w, double t0, do
         const bool selectedNode = nodeIsSelected (map[i].timeSec);
 
         g.setColour (selectedNode ? juce::Colour (0xffffc540)
-                                  : juce::Colour (0xff7fc4ff).withAlpha (0.85f));
+                                  : juce::Colour (0xff38BDF8).withAlpha (0.85f));
         g.drawLine (x0, y, x1, y, 3.0f);
 
         if (i > 0)
         {
             g.setColour (selectedNode ? juce::Colour (0xffffc540).withAlpha (0.9f)
-                                      : juce::Colour (0xff7fc4ff).withAlpha (0.7f));
+                                      : juce::Colour (0xff38BDF8).withAlpha (0.7f));
             g.drawLine (x0, y, x0, yForBpm (map[(size_t) i - 1].bpm), 2.0f);
         }
 
@@ -5481,7 +5487,7 @@ inline void ArrangeView::paintTempoLane (juce::Graphics& g, int w, double t0, do
         }
         else
         {
-            g.setColour (juce::Colour (0xff7fc4ff));
+            g.setColour (juce::Colour (0xff38BDF8));
             g.fillEllipse (x0 - 6.0f, y - 6.0f, 12.0f, 12.0f);
         }
 
@@ -5529,10 +5535,12 @@ inline void ArrangeView::paintMarkerLane (juce::Graphics& g, int w, double t0, d
     const int vx0 = juce::jmax (0, (int) xForSec (t0));
     const int vx1 = juce::jmin (w, (int) xForSec (t1) + 2);
 
-    g.setColour (juce::Colour (0xff14181c));
+    g.setColour (juce::Colour (0xff141820));
     g.fillRect (vx0, 0, juce::jmax (1, vx1 - vx0), markerLaneH);
-    g.setColour (juce::Colours::white.withAlpha (0.18f));
+    g.setColour (juce::Colour (0xff232A36));
     g.drawHorizontalLine (markerLaneH - 1, (float) vx0, (float) vx1);
+
+    const int currentRegion = regionIndexAtSec (playheadSec);
 
     // Regiões numeradas + nomeadas.
     int number = 0;
@@ -5554,10 +5562,13 @@ inline void ArrangeView::paintMarkerLane (juce::Graphics& g, int w, double t0, d
         const int x1 = (int) xForSec (re);
 
         const juce::Colour regionColour ((juce::uint32) r.colour);
-        g.setColour (regionColour.withAlpha (0.30f));
+        const bool isCurrent = ((int) i == currentRegion);
+        g.setColour (isCurrent ? juce::Colour (0xff272E3B) : juce::Colour (0xff1F242E));
         g.fillRect (x0, 1, juce::jmax (1, x1 - x0), markerLaneH - 2);
-        g.setColour (regionColour.brighter (0.4f).withAlpha (0.9f));
+        g.setColour (isCurrent ? juce::Colour (0xff38BDF8) : juce::Colour (0xff2C3442));
         g.drawRect (juce::Rectangle<int> (x0, 1, juce::jmax (1, x1 - x0), markerLaneH - 2), 1.0f);
+        g.setColour (regionColour.withAlpha (0.9f));
+        g.fillRect (x0, 1, 3, markerLaneH - 2);
 
         // marcadores de início e fim
         g.fillRect (x0 - 1, 0, 2, markerLaneH);
@@ -5566,7 +5577,7 @@ inline void ArrangeView::paintMarkerLane (juce::Graphics& g, int w, double t0, d
         // Rótulo estilo REAPER: número + nome; o BPM médio (se fosse um só)
         // aparece ao lado, em fonte monoespaçada de metade do tamanho e cor
         // ciano. No zoom out encolhe para só o número e some se nem ele couber.
-        const juce::Font nameFont (16.0f, juce::Font::bold);
+        const juce::Font nameFont (13.5f, juce::Font::bold);
         const juce::Font bpmFont (juce::Font::getDefaultMonospacedFontName(), 8.0f, juce::Font::italic);
         const int avail = (x1 - x0) - 12;
         const juce::String base = juce::String (number)

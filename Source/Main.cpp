@@ -726,7 +726,16 @@ public:
         // tocar/parar (e não "clica" no botão focado, ex.: Organizar).
         for (auto* b : { &organizeButton, &playButton, &recButton, &refreshButton, &remoteButton })
             b->setWantsKeyboardFocus (false);
-        addAndMakeVisible (remoteLabel); remoteLabel.setFont (juce::Font (18.0f)); remoteLabel.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.9f));
+
+        // Bloco /show + QR Code na paleta do app.
+        for (auto* b : { &remoteButton, &remoteOnlyAllowedButton })
+        {
+            b->setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1F242E));
+            b->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff272E3B));
+            b->setColour (juce::TextButton::textColourOffId, juce::Colour (0xffE6EDF3));
+            b->setColour (juce::TextButton::textColourOnId, juce::Colour (0xff38BDF8));
+        }
+        addAndMakeVisible (remoteLabel); remoteLabel.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain)); remoteLabel.setColour (juce::Label::textColourId, juce::Colour (0xff38BDF8)); remoteLabel.setJustificationType (juce::Justification::centredLeft); remoteLabel.setMinimumHorizontalScale (0.6f);
         addAndMakeVisible (pauseAfterLabel); pauseAfterLabel.setText (juce::String::fromUTF8 ("Pausa após (s)"), juce::dontSendNotification); pauseAfterLabel.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.9f));
         addAndMakeVisible (pauseAfterEditor); pauseAfterEditor.setMultiLine (false); ; pauseAfterEditor.setJustification (juce::Justification::centred); pauseAfterEditor.setFont (juce::Font (14.0f));
         pauseAfterEditor.onTextChange = [this]
@@ -823,14 +832,14 @@ public:
         const bool isNow  = (regionIndex == nowPlayingRegion);
         const bool isNext = (! isNow && regionIndex == nextRegion);
 
-        if (isNow)            g.fillAll (juce::Colour (0xff1d3325));   // verde: tocando/gravando agora
-        else if (isNext)      g.fillAll (juce::Colour (0xff33301d));   // âmbar escuro: a seguir
+        if (isNow)            g.fillAll (juce::Colour (0xff272E3B));   // verde: tocando/gravando agora
+        else if (isNext)      g.fillAll (juce::Colour (0xff232A36));   // âmbar escuro: a seguir
         else if (rowIsSelected) g.fillAll (juce::Colour (0xff2d4150));
         else               g.fillAll ((rowNumber % 2 == 0) ? juce::Colour (0xff1f262b) : juce::Colour (0xff232b31));
 
         if (isNow || isNext)
         {
-            g.setColour (isNow ? juce::Colour (0xff35c26a) : juce::Colour (0xffd9a441));
+            g.setColour (isNow ? juce::Colour (0xff38BDF8) : juce::Colour (0xffFBBF24));
             g.fillRect (0, 0, 6, height);
         }
 
@@ -982,7 +991,7 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
-        auto remoteRow = r.removeFromBottom (44);
+        auto remoteRow = r.removeFromBottom (30);
         remoteButton.setBounds (remoteRow.removeFromRight (140));
         remoteRow.removeFromRight (6);
         remoteLabel.setBounds (remoteRow);
@@ -991,7 +1000,7 @@ public:
         remoteOnlyAllowedButton.setBounds (remoteOnlyAllowedRow);
         r.removeFromBottom (4);
 
-        auto buttons = r.removeFromBottom (34);
+        auto buttons = r.removeFromBottom (30);
         r.removeFromBottom (6);
         auto actionRow = r.removeFromBottom (28);
         r.removeFromBottom (6);
@@ -1212,7 +1221,7 @@ public:
     // Altura de cada linha da lista + altura fixa do restante do diálogo
     // (mantida em sincronia com resized(): 16 padding + 44 remoto + 34 botões
     // + 6 + 28 ação + 6). Usadas p/ a janela adaptativa ao nº de regiões.
-    static constexpr int kRowHeight = 30;
+    static constexpr int kRowHeight = 48;   // linha alta: leitura e toque em palco
     static constexpr int kChromeHeight = 160;   // inclui abertura de permissões por Bus
 
     ArrangeView& arrange;
@@ -2515,7 +2524,7 @@ public:
         arrange.onCanReorder = [this] { return ! remoteSequenceActive; };
 
         // Largura do cabeçalho das faixas (divisa arrastável): restaura e salva nas Configurações.
-        arrange.setHeaderWidth (settings.trackHeaderWidth);
+        arrange.setHeaderWidth (juce::jlimit (310, 320, settings.trackHeaderWidth));
         arrange.onHeaderWidthChanged = [this] (int w)
         {
             settings.trackHeaderWidth = w;
@@ -2612,7 +2621,8 @@ public:
         };
 
         addAndMakeVisible (arrange);
-        addAndMakeVisible (trackList);   // lista de faixas com suporte a mensagens MIDI de envio
+        addChildComponent (trackList);   // substituída pelo header interno do ArrangeView
+        trackList.setVisible (false);
         addChildComponent (mixer);   // visível só na guia Mixer
         mixer.setVisible (false);
         addChildComponent (mixerWeb);   // Mixer visual M AIR (HTML embutido)
@@ -2687,7 +2697,7 @@ public:
 
             juce::Component::SafePointer<MainComponent> safe (this);
             juce::PopupMenu::dismissAllActiveMenus();   // só uma instância do menu por vez
-            menu.showMenuAsync (juce::PopupMenu::Options(),
+            menu.showMenuAsync (juce::PopupMenu::Options().withStandardItemHeight (27),
                                 [safe, ch] (int result)
                                 {
                                     if (safe == nullptr || result <= 0)
@@ -2723,6 +2733,42 @@ public:
 
         // Botão direito no slot de plugin do mixer: copiar, recortar, colar e apagar.
         mixer.onPluginRightClicked = [this] (int ch, int slot) { showPluginSlotMenu (ch, slot); };
+
+        // ---- Aba MIXER (nova): abas próprias, transporte, exportações e REC ARM ----
+        mixer.onTabSelected = [this] (int t) { showTab (t); };
+        mixer.onPlay = [this] { if (allowToggleShortcut (9102)) alternarReproducao(); };
+        mixer.onStop = [this] { if (allowToggleShortcut (9103)) pararReproducao(); };
+        mixer.getBpm = [this] { return projectData.bpmAt (player.getPositionSeconds()); };
+
+        // REC ARM: arma/desarma as faixas EXISTENTES que gravam deste canal
+        // (não cria faixa nenhuma; criação continua na aba Record & Analysis).
+        mixer.onArmChanged = [this] (int ch, bool armed)
+        {
+            bool found = false;
+
+            for (auto& t : session.trackDefs)
+                if (! t.isMetronome && ! t.isFolder && t.inputChannel == ch)
+                {
+                    t.armed = armed;
+                    found = true;
+                }
+
+            if (! found)
+            {
+                status.setText (juce::String::fromUTF8 ("REC ARM: sem faixa de gravação para o canal ")
+                                    + juce::String (ch + 1),
+                                juce::dontSendNotification);
+                session.sendChangeMessage();   // devolve o botão ao estado real
+                return;
+            }
+
+            session.sendChangeMessage();
+            arrange.repaint();
+        };
+
+        mixer.onExportStems = [this] { exportarStems (StemExport::Scope::FullProject); };
+        mixer.onExportCakewalk = [this] { exportarCakewalk(); };
+        mixer.onExportRpp = [this] { exportarRpp(); };
 
         // Drag-and-drop de slot: move a MESMA instância/estado/descrição e salva já.
         channel.onMovePluginSlot = [this] (int fromCh, int fromSlot, int toCh, int toSlot) -> bool
@@ -2829,7 +2875,7 @@ public:
         }
 
         transportInfoLabel.setJustificationType (Justification::centredRight);
-        transportInfoLabel.setFont (Font (13.0f, Font::bold));
+        transportInfoLabel.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 12.0f, juce::Font::bold));
         transportInfoLabel.setColour (Label::textColourId, Colour (0xffffc540));
         // ícones removidos da tela; pasta de gravação + abrir + salvar projeto só via Mac menu / app
         folderButton.setVisible (false);
@@ -2848,9 +2894,9 @@ public:
 
         timeLabel.setJustificationType (Justification::centred);
         status.setFont (Font (10.0f));   // fonte menor; status na parte de baixo
-        cpuMemLabel.setFont (Font (10.0f));
+        cpuMemLabel.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 10.5f, juce::Font::plain));
         cpuMemLabel.setJustificationType (Justification::centredRight);
-        cpuMemLabel.setColour (Label::textColourId, Colours::white.withAlpha (0.75f));
+        cpuMemLabel.setColour (Label::textColourId, MixerTheme::textSecondary);
 
         for (auto* c : std::initializer_list<Component*> { &recordButton, &playButton, &stopButton,
                                                             &startButton,
@@ -2885,6 +2931,14 @@ public:
         // GRID: grudar trilhas/clipes + playhead no grid; desligado = livre.
         addAndMakeVisible (gridSnapToggle);
         gridSnapToggle.setTooltip (TRANS ("Grudar no grid"));
+
+        // Paleta de estúdio nos toggles da tela de gravação.
+        for (auto* t : { &gridSnapToggle, &clickToggle, &processPluginsToggle })
+        {
+            t->setColour (ToggleButton::textColourId, MixerTheme::textSecondary);
+            t->setColour (ToggleButton::tickColourId, MixerTheme::focus);
+            t->setColour (ToggleButton::tickDisabledColourId, MixerTheme::well);
+        }
         gridSnapToggle.onClick = [this]
         {
             const bool on = gridSnapToggle.getToggleState();
@@ -2932,6 +2986,8 @@ public:
         {
             muteGroupButtons[(size_t) g]->onToggle = [this, g] (int) { toggleMuteGroup (g); };
             muteGroupButtons[(size_t) g]->onHold   = [this, g] (int) { openMuteGroupEditor (g); };
+            muteGroupButtons[(size_t) g]->setTooltip (TRANS ("Mute Group ") + String (g + 1)
+                                                        + juce::String::fromUTF8 (" \xE2\x80\x94 clique liga/desliga, segure para editar"));
             addAndMakeVisible (*muteGroupButtons[(size_t) g]);
         }
 
@@ -2943,6 +2999,15 @@ public:
         tabMixer.setRadioGroupId (1);
         tabMixer.setClickingTogglesState (true);
         addAndMakeVisible (tabMixer);
+
+        // Mesma linguagem visual da barra de abas do MIXER.
+        for (auto* b : { &tabRec, &tabMixer })
+        {
+            b->setColour (TextButton::buttonColourId, MixerTheme::panel);
+            b->setColour (TextButton::buttonOnColourId, MixerTheme::interactive);
+            b->setColour (TextButton::textColourOffId, MixerTheme::textSecondary);
+            b->setColour (TextButton::textColourOnId, MixerTheme::focus);
+        }
 
         tabRec.setToggleState (true, dontSendNotification);
         showTab (0);   // começa em Gravação
@@ -2990,7 +3055,7 @@ public:
         // Reabre exatamente o que estava quando o programa foi fechado.
         restoreLastSession();
 
-        setSize (1180, 860);
+        setSize (1440, 900);
     }
 
     // Aplica o "sempre por cima" das Configurações na janela principal (top-level):
@@ -3612,77 +3677,58 @@ public:
         }
 
         // Exemplo 4 linhas: região 1–2 + projeto 3 + tabs/mutes/USB/Rede 4.
+        // ---- Barra superior unificada: 52 px ----
         addAndMakeVisible (regionNameLabel);
-        projectNameLabel.setFont (juce::Font (24.0f));   // nome do projeto com o dobro do tamanho
-        projectNameLabel.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.62f));
-        projectNameLabel.setJustificationType (juce::Justification::centred);   // projeto centralizado entre Canal e Modo Show
-        projectNameLabel.setMinimumHorizontalScale (0.7f);
         addAndMakeVisible (projectNameLabel);
+        projectNameLabel.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 10.5f, juce::Font::plain));
+        projectNameLabel.setColour (juce::Label::textColourId, MixerTheme::textTertiary);
+        projectNameLabel.setJustificationType (juce::Justification::centredLeft);
+        projectNameLabel.setMinimumHorizontalScale (0.7f);
 
-        // status (mesa + sample rate + buffer + canais) na PARTE DE BAIXO
-        // (removido de cima; layout bottom após os outros componentes - place at bottom of r)
-        r.removeFromTop (4);
-
-        auto bottomRow = r.removeFromBottom (16);   // rodapé: status (esq.) + CPU/Mem/Mac (dir.)
-        cpuMemLabel.setBounds (bottomRow.removeFromRight (340));
-        bottomRow.removeFromRight (10);
-        status.setBounds (bottomRow);
-
-        auto gridRow = r.removeFromTop (24);
-        const int checkboxW = 120;
-        gridSnapToggle.setBounds (gridRow.removeFromLeft (checkboxW));
-
-        auto optRow = r.removeFromTop (24);
-        clickToggle.setBounds (optRow.removeFromLeft (checkboxW));
-        optRow.removeFromLeft (6);
-        // Processar plugins logo abaixo do metrônomo.
-        auto processRow = r.removeFromTop (24);
-        processPluginsToggle.setBounds (processRow);
-
-        // Região: linhas 1–2; scroll interno se exceder; não inflar header.
-        const int titleX = gridRow.getX();
-        const int titleY = gridRow.getY();
-        const int titleW = juce::jmax (120, gridRow.getWidth() - 120 - 8);
-        const int titleH = optRow.getBottom() - titleY;
-        regionNameLabel.setBounds (titleX + 4, titleY, titleW - 4, titleH);
-
-        r.removeFromTop (4);
-
-        // Linha: Gravação + Projeto + Modo Show + Mute groups + USB + Rede.
-        auto tabs = r.removeFromTop (30);
-        tabRec.setBounds (tabs.removeFromLeft (110));
-        tabs.removeFromLeft (4);
-        tabMixer.setBounds (tabs.removeFromLeft (110));
-        tabs.removeFromLeft (4);
-
-        const int mgw = 38;
-        const int netW = 34;
-        const bool usbOn = session.mixerUsbRecognized;
-        const juce::String usbName = mixerInterfaceName.isNotEmpty() ? mixerInterfaceName : juce::String ("MR18");
-        int usbW = 34;
-        if (usbOn)
+        auto topRow = r.removeFromTop (52);
         {
-            const juce::Font usbFont (12.0f, juce::Font::bold);
-            const int nameW = juce::roundToInt (usbFont.getStringWidthFloat (usbName));
-            usbW = juce::jmax (34, nameW + 38);
+            auto full = topRow.reduced (12, 0);
+            auto row = full.withSizeKeepingCentre (juce::jmax (0, full.getWidth()), 30);
+
+            tabRec.setBounds (row.removeFromLeft (85));
+            row.removeFromLeft (4);
+            tabMixer.setBounds (row.removeFromLeft (85));
+            row.removeFromLeft (10);
+
+            gridSnapToggle.setBounds (row.removeFromLeft (62));
+            row.removeFromLeft (4);
+            clickToggle.setBounds (row.removeFromLeft (108));
+            row.removeFromLeft (4);
+            processPluginsToggle.setBounds (row.removeFromLeft (216));
+
+            // direita: M1..M4, USB, rede e Modo Show
+            const int mgw = 56;
+            for (int g = kNumMuteGroups - 1; g >= 0; --g)
+                muteGroupButtons[(size_t) g]->setBounds (full.removeFromRight (mgw).reduced (1, 5));
+
+            const bool usbOn = session.mixerUsbRecognized;
+            const juce::String usbName = mixerInterfaceName.isNotEmpty() ? mixerInterfaceName : juce::String ("MR18");
+            int usbW = 34;
+            if (usbOn)
+            {
+                const juce::Font usbFont (12.0f, juce::Font::bold);
+                usbW = juce::jmax (34, juce::roundToInt (usbFont.getStringWidthFloat (usbName)) + 38);
+            }
+
+            full.removeFromRight (6);
+            netChip.setBounds (full.removeFromRight (34).reduced (0, 5));
+            full.removeFromRight (6);
+            usbChip.setBounds (full.removeFromRight (usbW).reduced (0, 5));
+            full.removeFromRight (4);
+            modoShowButton.setBounds (full.removeFromRight (120).reduced (0, 6));
+
+            // centro: região/música (destaque) + projeto (subtítulo)
+            auto centre = juce::Rectangle<int> (row.getX(), topRow.getY(),
+                                               juce::jmax (0, full.getRight() - row.getX()),
+                                               topRow.getHeight()).reduced (10, 0);
+            projectNameLabel.setBounds (centre.removeFromBottom (14));
+            regionNameLabel.setBounds (centre.removeFromBottom (30));
         }
-
-        const int modeShowW = 120;
-        const int modeShowGap = 4;
-        const int reservedRightW = kNumMuteGroups * mgw + 6 + netW + 6 + usbW + modeShowW + modeShowGap;
-        const int projectW = juce::jmax (120, tabs.getWidth() - reservedRightW);
-        projectNameLabel.setBounds (tabs.removeFromLeft (projectW));
-
-        for (int g = kNumMuteGroups - 1; g >= 0; --g)   // M1–M4 da esquerda p/ direita
-            muteGroupButtons[(size_t) g]->setBounds (tabs.removeFromRight (mgw).reduced (1, 0));
-        tabs.removeFromRight (6);   // separar Mutes/USB
-
-        // USB (ícone + nome real) e WiFi/Rede à direita; verde/vermelho.
-        netChip.setBounds (tabs.removeFromRight (netW));
-        tabs.removeFromRight (6);
-        usbChip.setBounds (tabs.removeFromRight (usbW));
-        tabs.removeFromRight (modeShowGap);
-        modoShowButton.setBounds (tabs.removeFromRight (modeShowW));   // Modo Show à esquerda de USB
 
         r.removeFromTop (6);
 
@@ -3690,31 +3736,31 @@ public:
         // relógio grande, slider de posição e BPM/compasso à direita.
         {
             // Cores metal dos botões de transporte (Rec mantém o vermelho).
-            const juce::Colour metalBg (0xff252b31), metalOn (0xff8a4a2a);
+            const juce::Colour metalBg (0xff1F242E), metalOn (0xff162B38);
             for (auto* b : { &startButton, &playButton, &stopButton, &recordButton })
             {
                 b->setColour (TextButton::buttonColourId, metalBg);
                 b->setColour (TextButton::buttonOnColourId, metalOn);
-                b->setColour (TextButton::textColourOffId, juce::Colour (0xffc8d2d8));
-                b->setColour (TextButton::textColourOnId, juce::Colours::white);
+                b->setColour (TextButton::textColourOffId, MixerTheme::textSecondary);
+                b->setColour (TextButton::textColourOnId, MixerTheme::focus);
             }
             recordButton.setColour (TextButton::buttonOnColourId, juce::Colour (0xffa33a2f));   // REC vermelho
-            recordButton.setColour (TextButton::textColourOffId, juce::Colour (0xffff3b30));
-            recordButton.setColour (TextButton::textColourOnId,  juce::Colour (0xffff3b30));
+            recordButton.setColour (TextButton::textColourOffId, juce::Colour (0xffEF4444));
+            recordButton.setColour (TextButton::textColourOnId,  juce::Colour (0xffEF4444));
 
             auto bar = r.removeFromBottom (58).reduced (0, 7);
 
-            startButton.setBounds (bar.removeFromLeft (68));  bar.removeFromLeft (6);
-            playButton.setBounds  (bar.removeFromLeft (64));  bar.removeFromLeft (6);
-            stopButton.setBounds  (bar.removeFromLeft (64));  bar.removeFromLeft (6);
-            recordButton.setBounds(bar.removeFromLeft (64));  bar.removeFromLeft (6);
+            startButton.setBounds (bar.removeFromLeft (46).reduced (0, 3));  bar.removeFromLeft (4);
+            playButton.setBounds  (bar.removeFromLeft (46).reduced (0, 3));  bar.removeFromLeft (4);
+            stopButton.setBounds  (bar.removeFromLeft (46).reduced (0, 3));  bar.removeFromLeft (4);
+            recordButton.setBounds(bar.removeFromLeft (46).reduced (0, 3));  bar.removeFromLeft (4);
             bar.removeFromLeft (10);
 
-            timeLabel.setBounds (bar.removeFromLeft (120));
+            timeLabel.setBounds (bar.removeFromLeft (130).reduced (0, 3));
             bar.removeFromLeft (10);
             timeLabel.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 24.0f, juce::Font::bold));
             timeLabel.setJustificationType (juce::Justification::centred);
-            timeLabel.setColour (juce::Label::textColourId, juce::Colour (0xffffc540));
+            timeLabel.setColour (juce::Label::textColourId, juce::Colour (0xffFBBF24));
             timeLabel.setColour (juce::Label::backgroundColourId, juce::Colour (0xff14181c));
 
             const int infoW = 210;
@@ -3725,7 +3771,6 @@ public:
 
         auto content = r;
         // Lista de faixas (com mensagens MIDI de envio) à esquerda + arranjo integrado à direita.
-        trackList.setBounds (content.removeFromLeft (280));
         arrange.setBounds (content);
         mixer.setBounds (content);   // guia Mixer
         mixerWeb.setBounds (content);
@@ -3740,6 +3785,19 @@ public:
         // Com o popup aberto, o painel é filho do DialogWindow: não mexer nos bounds aqui.
         if (settingsPanel->getParentComponent() == this)
             settingsPanel->setBounds (content);
+
+        applyMixerModeVisibility();
+
+        if (currentTab == 1)
+        {
+            // A aba MIXER ocupa a janela inteira (o chrome antigo fica oculto).
+            auto mb = getLocalBounds();
+
+            if (alertText.isNotEmpty())
+                mb.removeFromTop (36);
+
+            mixer.setBounds (mb);
+        }
     }
 
 private:
@@ -3881,6 +3939,42 @@ private:
 
         tabRec.setToggleState (t == 0, dontSendNotification);
         tabMixer.setToggleState (t == 1, dontSendNotification);
+
+        mixer.setActiveTab (t);
+        applyMixerModeVisibility();
+        resized();   // a aba Mixer ocupa a janela inteira
+    }
+
+    // Na aba MIXER o mixer ocupa a janela toda (top bar, strips e painel inferior
+    // têm layout próprio); o chrome antigo é ocultado e volta nas outras abas.
+    void applyMixerModeVisibility()
+    {
+        const bool m = (currentTab == 1);
+
+        auto show = [m] (juce::Component* c)
+        {
+            if (c != nullptr)
+                c->setVisible (! m);
+        };
+
+        for (auto* c : std::initializer_list<juce::Component*> { &regionNameLabel, &projectNameLabel,
+                         &gridSnapToggle, &clickToggle, &processPluginsToggle,
+                         &tabRec, &tabMixer, &netChip, &usbChip, &modoShowButton,
+                         &startButton, &playButton, &stopButton, &recordButton,
+                         &timeLabel, &posSlider, &transportInfoLabel,
+                         &status, &cpuMemLabel })
+            show (c);
+
+        for (auto& b : muteGroupButtons)
+            show (b.get());
+
+        if (m)
+        {
+            trackList.setVisible (false);
+            arrange.setVisible (false);
+            channel.setVisible (false);
+            mixerWeb.setVisible (false);
+        }
     }
 
     // Configurações (MR18 DAW -> Configurações): popup flutuante centralizado,
@@ -8107,6 +8201,114 @@ private:
         task->launchThread();
     }
 
+    // Exporta o clique do metrônomo como MIDI padrão (.mid): mapa de tempo,
+    // compasso e uma nota por tempo (acento no 1º tempo do compasso).
+    void exportarCliqueMidi()
+    {
+        syncProjectFromTrackDefs();
+
+        chooser = std::make_unique<juce::FileChooser> (
+            juce::String::fromUTF8 ("Exportar clique MIDI"),
+            currentProjectDir.isDirectory() ? currentProjectDir : juce::File (settings.recordingsFolder),
+            "*.mid");
+
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                  | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [this] (const juce::FileChooser& fc)
+                              {
+                                  juce::File dest = fc.getResult();
+
+                                  if (dest == juce::File())
+                                      return;
+
+                                  if (! dest.hasFileExtension ("mid"))
+                                      dest = dest.withFileExtension ("mid");
+
+                                  constexpr int ppq = 960;
+                                  const double endSec = juce::jmax (1.0, projectData.lengthSeconds());
+                                  const auto segs = CakewalkExport::buildTempoSegments (projectData);
+
+                                  auto toTicks = [&segs] (double sec)
+                                  {
+                                      return juce::jmax (0.0, std::round (CakewalkExport::beatsAt (segs, sec) * ppq));
+                                  };
+
+                                  juce::MidiMessageSequence seq;
+                                  seq.addEvent (juce::MidiMessage::textMetaEvent (3, "MR18 DAW: clique e mapa de tempo")
+                                                    .withTimeStamp (0.0));
+
+                                  for (size_t k = 0; k < segs.size(); ++k)
+                                  {
+                                      const double ticks = toTicks (segs[k].t);
+
+                                      seq.addEvent (juce::MidiMessage::tempoMetaEvent (
+                                                        (int) std::round (60000000.0 / juce::jmax (1.0, segs[k].bpm)))
+                                                        .withTimeStamp (ticks));
+
+                                      if (k == 0 || segs[k].num != segs[k - 1].num || segs[k].den != segs[k - 1].den)
+                                          seq.addEvent (juce::MidiMessage::timeSignatureMetaEvent (
+                                                            juce::jmax (1, segs[k].num), juce::jmax (1, segs[k].den))
+                                                            .withTimeStamp (ticks));
+                                  }
+
+                                  int beatInBar = 0;
+
+                                  for (size_t k = 0; k < segs.size(); ++k)
+                                  {
+                                      const double segStart = juce::jmax (0.0, segs[k].t);
+                                      const double segEnd = (k + 1 < segs.size()) ? juce::jmin (endSec, segs[k + 1].t)
+                                                                                : endSec;
+                                      const double beatDur = 60.0 / juce::jmax (1.0, segs[k].bpm);
+                                      const int beatsPerBar = juce::jmax (1, segs[k].num);
+
+                                      for (double t = segStart; t < segEnd - 1.0e-6; t += beatDur)
+                                      {
+                                          const double ticks = toTicks (t);
+                                          const bool accent = (beatInBar == 0);
+                                          const int note = accent ? 37 : 36;
+
+                                          seq.addEvent (juce::MidiMessage::noteOn (10, note,
+                                                                                  (juce::uint8) (accent ? 110 : 80))
+                                                            .withTimeStamp (ticks));
+                                          seq.addEvent (juce::MidiMessage::noteOff (10, note)
+                                                            .withTimeStamp (ticks + ppq * 0.25));
+
+                                          beatInBar = (beatInBar + 1) % beatsPerBar;
+                                      }
+                                  }
+
+                                  seq.updateMatchedPairs();
+
+                                  juce::MidiFile midi;
+                                  midi.setTicksPerQuarterNote (ppq);
+                                  midi.addTrack (seq);
+
+                                  dest.deleteFile();
+                                  juce::FileOutputStream out (dest);
+                                  bool ok = false;
+
+                                  if (out.openedOk())
+                                  {
+                                      out.setPosition (0);
+                                      out.truncate();
+                                      ok = midi.writeTo (out, 1);
+                                  }
+
+                                  if (ok)
+                                  {
+                                      status.setText (juce::String::fromUTF8 ("Clique MIDI exportado: ")
+                                                          + dest.getFileName(),
+                                                      dontSendNotification);
+                                  }
+                                  else
+                                  {
+                                      status.setText (juce::String::fromUTF8 ("Falha ao exportar o clique MIDI."),
+                                                      dontSendNotification);
+                                  }
+                              });
+    }
+
     // Arquivo -> Exportar stems alinhados: projeto completo (1 WAV/faixa) ou
     // por regiões selecionadas (pasta por região, WAVs cortados na região).
     void exportarStems (StemExport::Scope scope)
@@ -11621,6 +11823,7 @@ private:
                 m.addItem (144, juce::String::fromUTF8 ("Exportar stems (projeto completo)..."));
                 m.addItem (145, juce::String::fromUTF8 ("Exportar stems (por região)..."));
                 m.addItem (146, juce::String::fromUTF8 ("Exportar para Cakewalk..."));
+                m.addItem (158, juce::String::fromUTF8 ("Exportar clique MIDI..."));
                 m.addItem (148, juce::String::fromUTF8 ("Renderizar mix/master WAV..."));
                 m.addItem (149, juce::String::fromUTF8 ("Renderizar mix/master WAV + CLICK..."));
                 m.addItem (152, juce::String::fromUTF8 ("Renderizar intervalo WAV..."));
@@ -11727,6 +11930,7 @@ private:
             case 144: exportarStems (StemExport::Scope::FullProject); break;  // Exportação -> Stems completo
             case 145: exportarStems (StemExport::Scope::PerRegion); break;    // Exportação -> Stems por região
             case 146: exportarCakewalk(); break;                    // Exportação -> Cakewalk
+            case 158: exportarCliqueMidi(); break;                    // Exportação -> Clique MIDI
             case 148: renderMixWavExport (false); break;               // Exportação -> Render mix WAV
             case 149: renderMixWavExport (true); break;                // Exportação -> Render mix WAV + CLICK
             case 152: renderMixWavCustomRangeExport (false); break;    // Exportação -> Render intervalo
@@ -12313,10 +12517,10 @@ private:
 
     // 4 grupos de mute NATIVOS (X Air /config/mute/1..4)
     std::array<std::unique_ptr<MuteGroupButton>, kNumMuteGroups> muteGroupButtons {
-        std::make_unique<MuteGroupButton> (0, TRANS ("Mute Group 1")),
-        std::make_unique<MuteGroupButton> (1, TRANS ("Mute Group 2")),
-        std::make_unique<MuteGroupButton> (2, TRANS ("Mute Group 3")),
-        std::make_unique<MuteGroupButton> (3, TRANS ("Mute Group 4")) };
+        std::make_unique<MuteGroupButton> (0, "M1"),
+        std::make_unique<MuteGroupButton> (1, "M2"),
+        std::make_unique<MuteGroupButton> (2, "M3"),
+        std::make_unique<MuteGroupButton> (3, "M4") };
     std::array<std::array<bool, kNumChannels>, kNumMuteGroups> muteGroupMembers {};
     std::array<bool, kNumMuteGroups> muteGroupActive {};
     std::unique_ptr<MuteGroupEditor> muteGroupEditor;
@@ -12348,6 +12552,56 @@ public:
         macLookAndFeel.setColourScheme (dark ? juce::LookAndFeel_V4::getDarkColourScheme()
                                              : juce::LookAndFeel_V4::getLightColourScheme());
         juce::LookAndFeel::setDefaultLookAndFeel (&macLookAndFeel);   // padrão Mac
+
+        // Paleta de estúdio compartilhada (Configurações, popup de plugins, combos...).
+        {
+            auto& laf = macLookAndFeel;
+
+            laf.setColour (juce::PopupMenu::backgroundColourId,          MixerTheme::panel);
+            laf.setColour (juce::PopupMenu::textColourId,                MixerTheme::textPrimary);
+            laf.setColour (juce::PopupMenu::headerTextColourId,          MixerTheme::textSecondary);
+            laf.setColour (juce::PopupMenu::highlightedBackgroundColourId, MixerTheme::interactive);
+            laf.setColour (juce::PopupMenu::highlightedTextColourId,     MixerTheme::focus);
+
+            laf.setColour (juce::ComboBox::backgroundColourId,           MixerTheme::surface);
+            laf.setColour (juce::ComboBox::textColourId,                 MixerTheme::textPrimary);
+            laf.setColour (juce::ComboBox::outlineColourId,              MixerTheme::border);
+            laf.setColour (juce::ComboBox::focusedOutlineColourId,       MixerTheme::focus);
+            laf.setColour (juce::ComboBox::arrowColourId,                MixerTheme::textSecondary);
+
+            laf.setColour (juce::TextEditor::backgroundColourId,         MixerTheme::surface);
+            laf.setColour (juce::TextEditor::textColourId,               MixerTheme::textPrimary);
+            laf.setColour (juce::TextEditor::outlineColourId,            MixerTheme::border);
+            laf.setColour (juce::TextEditor::focusedOutlineColourId,     MixerTheme::focus);
+            laf.setColour (juce::TextEditor::highlightColourId,          MixerTheme::focus.withAlpha (0.35f));
+            laf.setColour (juce::TextEditor::highlightedTextColourId,    MixerTheme::bg);
+
+            laf.setColour (juce::ToggleButton::textColourId,             MixerTheme::textPrimary);
+            laf.setColour (juce::ToggleButton::tickColourId,             MixerTheme::focus);
+            laf.setColour (juce::ToggleButton::tickDisabledColourId,     MixerTheme::textTertiary);
+
+            laf.setColour (juce::TextButton::buttonColourId,             MixerTheme::surface);
+            laf.setColour (juce::TextButton::buttonOnColourId,           MixerTheme::interactive);
+            laf.setColour (juce::TextButton::textColourOffId,            MixerTheme::textPrimary);
+            laf.setColour (juce::TextButton::textColourOnId,             MixerTheme::focus);
+
+            laf.setColour (juce::Label::textColourId,                    MixerTheme::textPrimary);
+            laf.setColour (juce::AlertWindow::backgroundColourId,        MixerTheme::panel);
+            laf.setColour (juce::AlertWindow::textColourId,              MixerTheme::textPrimary);
+            laf.setColour (juce::AlertWindow::outlineColourId,           MixerTheme::border);
+            laf.setColour (juce::ResizableWindow::backgroundColourId,    MixerTheme::bg);
+            laf.setColour (juce::ListBox::backgroundColourId,            MixerTheme::well);
+            laf.setColour (juce::ListBox::textColourId,                  MixerTheme::textPrimary);
+            laf.setColour (juce::ScrollBar::thumbColourId,               MixerTheme::focus);
+            laf.setColour (juce::ScrollBar::trackColourId,               MixerTheme::panel);
+            laf.setColour (juce::ScrollBar::backgroundColourId,          MixerTheme::panel);
+            laf.setColour (juce::Slider::thumbColourId,                  MixerTheme::focus);
+            laf.setColour (juce::Slider::trackColourId,                  MixerTheme::border);
+            laf.setColour (juce::Slider::backgroundColourId,             MixerTheme::well);
+            laf.setColour (juce::Slider::textBoxTextColourId,            MixerTheme::textPrimary);
+            laf.setColour (juce::Slider::textBoxOutlineColourId,         MixerTheme::border);
+            laf.setColour (juce::Slider::textBoxBackgroundColourId,      MixerTheme::well);
+        }
 
         auto args = getCommandLineParameterArray();
 
@@ -12633,7 +12887,13 @@ public:
     }
 
     // Mac native theme: LookAndFeel_V4 + cores/fundo do tema do sistema
-    juce::LookAndFeel_V4 macLookAndFeel;
+    // LookAndFeel do app: paleta de estúdio + fonte compacta dos menus de plugin.
+    struct AppLookAndFeel : juce::LookAndFeel_V4
+    {
+        juce::Font getPopupMenuFont() override { return juce::Font (12.5f); }
+    };
+
+    AppLookAndFeel macLookAndFeel;
 
 private:
     class MainWindow : public DocumentWindow
@@ -12650,7 +12910,7 @@ private:
             setMenuBar (nullptr);                                  // remove in-app menu bar
             juce::MenuBarModel::setMacMainMenu (content->getMenuBarModel());   // native macOS app menu
             setResizable (true, true);
-            setResizeLimits (1000, 700, 2600, 1700);
+            setResizeLimits (1280, 860, 2600, 1700);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
         }

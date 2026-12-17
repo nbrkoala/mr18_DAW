@@ -1,0 +1,105 @@
+// Testes das contas puras da aba MIXER: curva do fader X Air, escala dos
+// medidores, formatação numérica e larguras do layout.
+#include "MixerTheme.h"
+#include "MixerWidgets.h"
+
+#include <iostream>
+#include <cmath>
+
+static int failures = 0;
+
+static void check (bool cond, const char* what)
+{
+    if (! cond)
+    {
+        ++failures;
+        std::cerr << "FAIL: " << what << std::endl;
+    }
+}
+
+static bool near (float a, float b, float eps = 1.0e-3f)
+{
+    return std::abs (a - b) <= eps;
+}
+
+static juce::MouseEvent makeMouse (juce::Component& c, float y, int clicks, bool dragged)
+{
+    const auto now = juce::Time::getCurrentTime();
+    const juce::Point<float> pos { (float) c.getWidth() * 0.5f, y };
+
+    return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(),
+                            pos, {}, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                            &c, &c, now, pos, now, clicks, dragged);
+}
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI guiInit;
+    // Curva do fader X Air (mesma da mesa): pontos de ancoragem.
+    check (near (MixerTheme::xairFaderToDb (0.75f), 0.0f), "0.75 -> 0 dB");
+    check (near (MixerTheme::xairFaderToDb (1.0f), 10.0f), "1.0 -> +10 dB");
+    check (near (MixerTheme::xairFaderToDb (0.5f), -10.0f), "0.5 -> -10 dB");
+    check (near (MixerTheme::xairFaderToDb (0.25f), -30.0f), "0.25 -> -30 dB");
+    check (near (MixerTheme::xairFaderToDb (0.0f), -90.0f), "0.0 -> -90 dB");
+
+    // Ida e volta dB -> fader -> dB.
+    for (float db : { -80.0f, -60.0f, -40.0f, -20.0f, -6.0f, 0.0f, 4.0f })
+    {
+        const float f = MixerTheme::dbToXairFader (db);
+        check (near (MixerTheme::xairFaderToDb (f), db, 0.05f), "ida e volta dB");
+        check (f >= 0.0f && f <= 1.0f, "fader dentro de 0..1");
+    }
+
+    // Escala dos medidores (faixa completa do fader: -90..+10 dB).
+    check (near (MixerTheme::meterPosition (-90.0f), 0.0f), "fundo da escala");
+    check (near (MixerTheme::meterPosition (10.0f), 1.0f), "topo da escala");
+    check (near (MixerTheme::meterPosToDb (MixerTheme::meterPosition (-18.0f)), -18.0f), "escala e inversa");
+
+    // O fader precisa alcançar os extremos da mesa: 0 = -inf e 1 = +10 dB.
+    check (near (MixerTheme::xairFaderToDb (MixerTheme::dbToXairFader (-90.0f)), -90.0f), "fader chega ao fundo");
+    check (near (MixerTheme::xairFaderToDb (MixerTheme::dbToXairFader (10.0f)), 10.0f), "fader chega ao topo (+10 dB)");
+
+    // Formatação numérica.
+    check (MixerTheme::formatDb (-90.0f).contains ("inf"), "-inf em silencio");
+    check (MixerTheme::formatDb (-3.14f) == "-3.1", "dB com 1 casa");
+    check (MixerTheme::formatClock (84.32) == "01:24.32", "relogio mm:ss.cc");
+    check (MixerTheme::formatClock (0.0) == "00:00.00", "relogio zero");
+    check (MixerTheme::formatClock (59.999) == "01:00.00", "arredonda centesimos");
+
+    // Largura total das strips do briefing:
+    // 16*82 + 15*6 = 1402; + 6 (gap) + 104 (AUX) = 1512.
+    check (MixerTheme::mixerContentWidth == 1512, "largura total das strips");
+
+    // Fader: mouseDown e mouseDrag precisam notificar (drag é o gesto que falhava).
+    {
+        FaderControl f;
+        f.setBounds (0, 0, 34, 400);
+
+        float last = -1.0f;
+        int count = 0;
+        f.onValueChange = [&] (float v) { last = v; ++count; };
+
+        f.mouseDown (makeMouse (f, 200.0f, 1, false));
+        check (count == 1, "fader: mouseDown notifica");
+        check (last > 0.0f && last < 1.0f, "fader: mouseDown dentro de 0..1");
+
+        const float v1 = last;
+        f.mouseDrag (makeMouse (f, 100.0f, 1, true));
+        check (count == 2, "fader: mouseDrag notifica");
+        check (last > v1, "fader: arrastar para cima aumenta o valor");
+
+        const float v2 = last;
+        f.mouseDrag (makeMouse (f, 300.0f, 1, true));
+        check (count == 3, "fader: segundo mouseDrag notifica");
+        check (last < v2, "fader: arrastar para baixo diminui o valor");
+
+        // Duplo clique = 0 dB (0.75 na escala X Air).
+        f.mouseDoubleClick (makeMouse (f, 200.0f, 2, false));
+        check (count == 4 && near (last, 0.75f), "fader: duplo clique = 0 dB");
+    }
+
+    if (failures == 0)
+        std::cout << "MixerMathTests: OK" << std::endl;
+
+    return failures == 0 ? 0 : 1;
+}

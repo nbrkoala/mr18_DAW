@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MR18Daw VERSION 0.8.0)
+project(MR18Daw VERSION 0.8.1)
 
 if (APPLE)
     enable_language(OBJCXX)
@@ -55,6 +55,9 @@ target_sources(MR18Daw PRIVATE
     Source/Player.h
     Source/TrackList.h
     Source/MixerPanel.h
+    Source/MixerTheme.h
+    Source/MixerWidgets.h
+    Source/MixerInspector.h
     Source/MixerWebPanel.h
     Source/ChannelPanel.h
     Source/PluginsPanel.h
@@ -231,4 +234,9 @@ if (MR18_BUILD_TESTS)
     target_compile_definitions(MidiInstrumentRenderTests PRIVATE JUCE_PLUGINHOST_VST3=1)
     target_link_libraries(MidiInstrumentRenderTests PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_audio_basics juce::juce_core juce::juce_gui_basics)
     add_test(NAME MidiInstrumentRenderTests COMMAND MidiInstrumentRenderTests)
+
+    add_executable(MixerMathTests tests/MixerMathTests.cpp)
+    target_include_directories(MixerMathTests PRIVATE Source)
+    target_link_libraries(MixerMathTests PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_gui_basics)
+    add_test(NAME MixerMathTests COMMAND MixerMathTests)
 endif()

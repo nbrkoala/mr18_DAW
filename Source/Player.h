@@ -687,6 +687,36 @@ public:
         return rtaLevelDb[(size_t) ch].load (std::memory_order_relaxed);
     }
 
+    // ---- Master do DAW: medidor/LUFS/mono (atomics lidos pela UI a 30 Hz) ----
+    void setMasterMeterEnabled (bool on)
+    {
+        masterMeterEnabled.store (on, std::memory_order_relaxed);
+
+        if (! on)
+        {
+            for (auto& v : masterPeakDb)  v.store (-90.0f, std::memory_order_relaxed);
+            for (auto& v : masterLevelDb) v.store (-90.0f, std::memory_order_relaxed);
+            masterLufs.store (-70.0f, std::memory_order_relaxed);
+        }
+    }
+
+    bool isMasterMeterEnabled() const { return masterMeterEnabled.load (std::memory_order_relaxed); }
+
+    void setMasterMono (bool on) { masterMono.store (on, std::memory_order_relaxed); }
+    bool isMasterMono() const { return masterMono.load (std::memory_order_relaxed); }
+
+    float getMasterPeakDb (int ch) const
+    {
+        return masterPeakDb[(size_t) juce::jlimit (0, 1, ch)].load (std::memory_order_relaxed);
+    }
+
+    float getMasterLevelDb (int ch) const
+    {
+        return masterLevelDb[(size_t) juce::jlimit (0, 1, ch)].load (std::memory_order_relaxed);
+    }
+
+    float getMasterLufs() const { return masterLufs.load (std::memory_order_relaxed); }
+
     // Importa `.rpp` (Reaper/SWS) e já prepara o playback da timeline completa.
     Project::Data loadReaper (const File& rpp)
     {
@@ -1372,6 +1402,17 @@ public:
         sampleRate = device->getCurrentSampleRate();
         blockSize = device->getCurrentBufferSizeSamples();
 
+        prepareKWeighting (sampleRate.load());
+
+        for (auto& v : masterPeakDb)  v.store (-90.0f, std::memory_order_relaxed);
+        for (auto& v : masterLevelDb) v.store (-90.0f, std::memory_order_relaxed);
+        masterLufs.store (-70.0f, std::memory_order_relaxed);
+        masterLevelState[0] = masterLevelState[1] = -90.0f;
+        masterPeakHold[0] = masterPeakHold[1] = 0.0f;
+        lufsEnergy = 0.0;
+        lufsSum = 0.0;
+        kState = {};
+
         const int capacity = jmax (4096, blockSize.load());
         const SpinLock::ScopedLockType sl (lock);
 
@@ -1433,7 +1474,10 @@ public:
 
             // RTA / analisador: guarda o sinal de entrada cru (PRE-EQ) de cada canal
             // num ring buffer sem alocar na thread de áudio.
-            for (int ch = 0; ch < nCh; ++ch)
+            // Percorre os 18 canais internos (16 mono + L/R do AUX estéreo) para o
+            // medidor da AUX mostrar os dois lados; a cadeia de plugins continua
+            // limitada a kNumInputChannels (16 mono + canal 17).
+            for (int ch = 0; ch < jmin (numInputChannels, numOutputChannels, kNumChannels); ++ch)
             {
                 if (inputChannelData[ch] == nullptr)
                     continue;
@@ -1490,7 +1534,10 @@ public:
 
         // NÃO tocar timeline sem comando! `playing` gate OUTPUT. `timelineBuffered` avança só quando `playing`.
         if (! playing.load())
+        {
+            applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
             return;
+        }
 
         // ---- MIDI externo por faixa (comandos MIDI; separado de audio/CLICK) ----
         if (timelineMode.load())
@@ -1544,6 +1591,7 @@ public:
                 }
             }
 
+            applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
             return;
         }
 
@@ -1582,6 +1630,8 @@ public:
             midiRouter.panic();
             triggerAsyncUpdate();
         }
+
+        applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
     }
 
 private:
@@ -1690,6 +1740,117 @@ private:
         }
     }
 
+    //==========================================================================
+    // Master do DAW: mono de escuta + medidor de pico/RMS + LUFS momentâneo.
+    // Roda na thread de áudio, sem alocar: só estado de tamanho fixo + atomics.
+    struct Biquad { float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f; };
+
+    void prepareKWeighting (double sr)
+    {
+        if (sr <= 0.0)
+            return;
+
+        // ITU-R BS.1770: high-shelf (1) + high-pass (2).
+        constexpr double f0h = 1681.974450955533, Gh = 3.999843853973347, Qh = 0.7071752369554196;
+        double K = std::tan (juce::MathConstants<double>::pi * f0h / sr);
+        const double Vh = std::pow (10.0, Gh / 20.0);
+        const double Vb = std::pow (Vh, 0.4996667741545416);
+        double a0 = 1.0 + K / Qh + K * K;
+        kStage1.b0 = (float) ((Vh + Vb * K / Qh + K * K) / a0);
+        kStage1.b1 = (float) (2.0 * (K * K - Vh) / a0);
+        kStage1.b2 = (float) ((Vh - Vb * K / Qh + K * K) / a0);
+        kStage1.a1 = (float) (2.0 * (K * K - 1.0) / a0);
+        kStage1.a2 = (float) ((1.0 - K / Qh + K * K) / a0);
+
+        constexpr double f0p = 38.13547087602444, Qp = 0.5003270373238773;
+        K = std::tan (juce::MathConstants<double>::pi * f0p / sr);
+        a0 = 1.0 + K / Qp + K * K;
+        kStage2.b0 = (float) (1.0 / a0);
+        kStage2.b1 = (float) (-2.0 / a0);
+        kStage2.b2 = (float) (1.0 / a0);
+        kStage2.a1 = (float) (2.0 * (K * K - 1.0) / a0);
+        kStage2.a2 = (float) ((1.0 - K / Qp + K * K) / a0);
+    }
+
+    static float biquad (const Biquad& f, float x, float& z1, float& z2)
+    {
+        const float y = f.b0 * x + z1;
+        z1 = f.b1 * x - f.a1 * y + z2;
+        z2 = f.b2 * x - f.a2 * y;
+        return y;
+    }
+
+    void applyMasterProcessing (float* const* out, int numOut, int n)
+    {
+        if (out == nullptr || numOut <= 0 || out[0] == nullptr || n <= 0)
+            return;
+
+        if (masterMono.load (std::memory_order_relaxed) && numOut >= 2 && out[1] != nullptr)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const float m = 0.5f * (out[0][i] + out[1][i]);
+                out[0][i] = m;
+                out[1][i] = m;
+            }
+        }
+
+        if (! masterMeterEnabled.load (std::memory_order_relaxed))
+            return;
+
+        const int nCh = juce::jmin (2, numOut);
+
+        for (int c = 0; c < nCh; ++c)
+        {
+            auto* data = out[c];
+            if (data == nullptr)
+                continue;
+
+            float z1a = kState[(size_t) c][0][0], z2a = kState[(size_t) c][0][1];
+            float z1b = kState[(size_t) c][1][0], z2b = kState[(size_t) c][1][1];
+            float peak = 0.0f;
+            double sumSq = 0.0;
+
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = data[i];
+                peak = juce::jmax (peak, std::abs (x));
+                sumSq += (double) x * (double) x;
+                const float y = biquad (kStage2, biquad (kStage1, x, z1a, z2a), z1b, z2b);
+                lufsSum += (double) y * (double) y;
+            }
+
+            kState[(size_t) c][0][0] = z1a; kState[(size_t) c][0][1] = z2a;
+            kState[(size_t) c][1][0] = z1b; kState[(size_t) c][1][1] = z2b;
+
+            const float rms = std::sqrt ((float) (sumSq / (double) n));
+            const float levelDb = juce::Decibels::gainToDecibels (rms, -90.0f);
+            const float prev = masterLevelState[c];
+            const float coeff = levelDb > prev ? 0.45f : 0.10f;   // ataque rápido, release suave
+            masterLevelState[c] = prev + (levelDb - prev) * coeff;
+            masterLevelDb[(size_t) c].store (masterLevelState[c], std::memory_order_relaxed);
+
+            masterPeakHold[c] = juce::jmax (peak, masterPeakHold[c] * 0.92f);
+            masterPeakDb[(size_t) c].store (juce::Decibels::gainToDecibels (masterPeakHold[c], -90.0f),
+                                           std::memory_order_relaxed);
+        }
+
+        const double sr = sampleRate.load (std::memory_order_relaxed);
+
+        if (sr > 0.0)
+        {
+            const double blockSec = (double) n / sr;
+            const double meanSq = lufsSum / (double) n;   // soma dos canais (BS.1770)
+            lufsSum = 0.0;
+
+            // Janela momentânea de 400 ms aproximada por média exponencial.
+            const double alpha = juce::jlimit (0.0, 1.0, blockSec / 0.4);
+            lufsEnergy += (meanSq - lufsEnergy) * alpha;
+            masterLufs.store ((float) (-0.691 + 10.0 * std::log10 (juce::jmax (1.0e-12, lufsEnergy))),
+                              std::memory_order_relaxed);
+        }
+    }
+
     void preparePlugin (AudioPluginInstance& p)
     {
         const double sr = sampleRate.load() > 0.0 ? sampleRate.load() : 48000.0;
@@ -1795,6 +1956,19 @@ private:
     std::array<std::atomic<int>, kNumChannels> rtaWrite {};
     std::array<std::atomic<float>, kNumChannels> rtaPeak {};
     std::array<std::atomic<float>, kNumChannels> rtaLevelDb {};
+
+    // Master do DAW (medidor/LUFS/mono): atomics lidos pela UI; estado fixo
+    // tocado só pela thread de áudio.
+    std::atomic<bool> masterMeterEnabled { false };
+    std::atomic<bool> masterMono { false };
+    std::array<std::atomic<float>, 2> masterPeakDb {};
+    std::array<std::atomic<float>, 2> masterLevelDb {};
+    std::atomic<float> masterLufs { -70.0f };
+    float masterLevelState[2] { -90.0f, -90.0f };
+    float masterPeakHold[2] { 0.0f, 0.0f };
+    Biquad kStage1, kStage2;
+    std::array<std::array<std::array<float, 2>, 2>, 2> kState {};
+    double lufsEnergy = 0.0, lufsSum = 0.0;
 
     // Timeline do projeto. Declarado nesta ordem para o buffered ser destruído
     // antes da fonte (que ele referencia).

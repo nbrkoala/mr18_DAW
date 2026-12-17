@@ -15,12 +15,15 @@ struct ChannelState
     bool muted = false;
     bool solo = false;
     float fader = 0.75f;              // 0..1, escala da X Air (0.75 = 0 dB)
+    float pan = 0.5f;                // 0..1 (0.5 = centro), só usado pela aba Mixer
     bool armed = true;                // armado para gravar
     bool usb = false;                 // fonte do canal na mesa: false = entrada física, true = retorno USB
     Array<PluginDescription> chain;   // plugins escolhidos para este canal
     File takeFile;                    // WAV da última gravação deste canal (vazio = sem áudio)
     std::array<double, kNumParams> p; // ganho, fase, phantom, gate, compressor, EQ (valores reais)
     int color = -1;                   // cor do canal na mesa (X Air 0..15; -1 = desconhecido)
+    float trimDb = 0.0f;              // /ch/NN/preamp/trim (fora da tabela de parâmetros)
+    float dynHoldMs = 0.0f;           // /ch/NN/dyn/hold (fora da tabela de parâmetros)
 
     ChannelState()
     {

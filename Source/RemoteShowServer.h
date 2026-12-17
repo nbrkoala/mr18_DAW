@@ -916,15 +916,15 @@ private:
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>Modo Show</title>
 <style>
-:root{color-scheme:dark;--bg:#141a1e;--panel:#1f262b;--fg:#fff;--muted:#9fb3bf;--accent:#4aa3d8;--rec:#c44;--ok:#2a8}
+:root{color-scheme:dark;--bg:#12151B;--panel:#181C24;--fg:#E6EDF3;--muted:#94A3B8;--accent:#38BDF8;--rec:#EF4444;--ok:#22C55E}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-header{position:sticky;top:0;background:var(--panel);padding:10px;z-index:2;border-bottom:1px solid #36434b}
+header{position:sticky;top:0;background:var(--panel);padding:10px;z-index:2;border-bottom:1px solid #2C3442}
 h1{font-size:18px;margin:0 0 8px}
 #project{font-size:14px;color:var(--muted)}
 #status{font-size:13px;color:var(--muted);margin-top:4px;min-height:18px}
 #list{padding:8px;margin:0;list-style:none}
-li{background:var(--panel);margin:6px 0;border-radius:8px;overflow:hidden;border:1px solid #36434b}
+li{background:var(--panel);margin:6px 0;border-radius:8px;overflow:hidden;border:1px solid #2C3442}
 .row{display:flex;gap:8px;align-items:center;min-height:48px;padding:6px 8px}
 .info{flex:1;min-width:0}
 .num{font-size:14px;font-weight:700;color:var(--muted);min-width:28px;text-align:right}
@@ -936,7 +936,7 @@ li{background:var(--panel);margin:6px 0;border-radius:8px;overflow:hidden;border
 button{appearance:none;border:0;border-radius:8px;background:#33424b;color:var(--fg);font-size:16px;padding:12px;min-height:44px}
 button:active{filter:brightness(1.2)}
 button.organizing{opacity:.55;filter:grayscale(.25);outline:2px solid var(--accent)}
-body.organizing li.organizing{cursor:move;outline:1px dashed #4a5b66;touch-action:none}
+body.organizing li.organizing{cursor:move;outline:1px dashed #2C3442;touch-action:none}
 body.organizing li.dropTarget{outline:2px solid var(--accent);background:#263742}
 button.primary{background:var(--accent);color:#061018;font-weight:700}
 button.rec{background:var(--rec);color:#fff;font-weight:700}
@@ -956,29 +956,29 @@ li.next{border:2px solid #d9a441;background:#332e1d}
 #nowNext{display:none;font-size:16px;font-weight:700;line-height:1.35;margin-top:8px;padding:10px;border-radius:8px;background:#1d3325;border:2px solid var(--ok);color:#b7f4cd}
 #nowNext.show{display:block}
 #nowNext .nxt{display:block;color:#ffd27a;font-size:14px;margin-top:2px}
-#onboarding{background:var(--panel);border:1px solid #36434b;border-radius:12px;margin:12px;padding:14px}
+#onboarding{background:var(--panel);border:1px solid #2C3442;border-radius:12px;margin:12px;padding:14px}
 #onboarding h2{font-size:18px;margin:0 0 10px}
 #onboarding label{display:block;margin:10px 0;font-size:14px;color:var(--muted)}
-#onboarding input,#onboarding select{display:block;width:100%;margin-top:4px;padding:10px;border-radius:8px;border:1px solid #4a5b66;background:#141a1e;color:var(--fg);font-size:16px}
+#onboarding input,#onboarding select{display:block;width:100%;margin-top:4px;padding:10px;border-radius:8px;border:1px solid #2C3442;background:#141a1e;color:var(--fg);font-size:16px}
 #consoleInfo{font-size:13px;color:var(--muted);margin-bottom:8px;line-height:1.35}
 #layout{min-height:30vh}
 #layout section{min-width:0}
 #showPane,#monitorPane{min-width:0}
-#monitorPane{background:var(--panel);border:1px solid #36434b;border-radius:8px;margin:8px;padding:12px;color:var(--muted);font-size:14px;line-height:1.4}
+#monitorPane{background:var(--panel);border:1px solid #2C3442;border-radius:8px;margin:8px;padding:12px;color:var(--muted);font-size:14px;line-height:1.4}
 #monitorPane h2{font-size:17px;color:var(--fg);margin:0 0 8px}
 #monitorPane .picked{color:var(--fg);font-weight:700;margin:8px 0}
 #modeBar{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
-#modeBar select{flex:1;min-width:180px;padding:10px;border-radius:8px;background:#141a1e;color:var(--fg);border:1px solid #4a5b66}
+#modeBar select{flex:1;min-width:180px;padding:10px;border-radius:8px;background:#141a1e;color:var(--fg);border:1px solid #2C3442}
 #monitorBusVolumeRow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 #monitorBusVolumeRow label{min-width:140px;color:var(--muted);font-size:13px}
 #monitorBusVolumeRow input{flex:1;min-width:160px}
 #monitorBusVolumeText{min-width:72px;color:var(--fg);font-variant-numeric:tabular-nums}
 #monitorChannels{display:flex;gap:10px;overflow-x:auto;padding:10px 2px;align-items:stretch;min-height:260px}
-.monitorChannelStrip{min-width:78px;max-width:92px;background:#141a1e;border:1px solid #36434b;border-radius:10px;padding:8px 6px;display:flex;flex-direction:column;align-items:center;gap:8px;flex:0 0 auto}
+.monitorChannelStrip{min-width:78px;max-width:92px;background:#141a1e;border:1px solid #2C3442;border-radius:10px;padding:8px 6px;display:flex;flex-direction:column;align-items:center;gap:8px;flex:0 0 auto}
 .monitorChannelName{font-size:12px;color:var(--fg);text-align:center;min-height:34px;display:flex;align-items:center;justify-content:center;line-height:1.2;word-break:break-word;width:100%}
 .monitorFaderWrap{display:flex;gap:8px;align-items:flex-end;height:220px}
 .monitorFader{writing-mode:vertical-lr;direction:rtl;-webkit-appearance:none;appearance:none;width:34px;height:220px;background:transparent;padding:0;margin:0;cursor:pointer}
-.monitorFader::-webkit-slider-runnable-track{width:8px;height:220px;background:#33424b;border-radius:6px;border:1px solid #4a5b66}
+.monitorFader::-webkit-slider-runnable-track{width:8px;height:220px;background:#33424b;border-radius:6px;border:1px solid #2C3442}
 .monitorFader::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:14px;border-radius:4px;background:#d7e3ea;border:1px solid #8ea2af;margin-left:-10px;box-shadow:0 1px 2px rgba(0,0,0,.4)}
 .monitorFader:disabled{opacity:.45;cursor:default}
 .monitorChannelValue{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;min-height:16px}
@@ -990,7 +990,16 @@ li.next{border:2px solid #d9a441;background:#332e1d}
 #layout.mode-show-only{display:block}
 #layout.mode-show-only #monitorPane{display:none}
 #onboarding[hidden]{display:none}
-@media(max-width:700px){#layout.mode-both{grid-template-columns:1fr}#layout.mode-both #monitorPane{border-left:1px solid #36434b;border-top:2px solid var(--accent)}.rowbtns button{min-width:48px;padding:8px 6px}.monitorFaderWrap,.monitorFader{height:190px}}
+@media(max-width:700px){#layout.mode-both{grid-template-columns:1fr}#layout.mode-both #monitorPane{border-left:1px solid #2C3442;border-top:2px solid var(--accent)}.rowbtns button{min-width:48px;padding:8px 6px}.monitorFaderWrap,.monitorFader{height:190px}}
+@media(min-width:1100px){#layout.mode-both{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:10px}#monitorPane{margin:10px 6px 10px 10px}#showPane{margin:10px 10px 10px 6px}}
+@media(min-width:768px) and (max-width:1099px){#layout.mode-both{grid-template-columns:1fr;gap:6px}#monitorPane{margin:6px 8px}#monitorChannels{min-height:220px}button{min-height:46px}}
+@media(max-width:767px){header{padding:8px}button{min-height:46px;font-size:15px}#monitorPane{margin:6px;padding:10px}#monitorChannels{min-height:180px;gap:6px}#modeBar{flex-wrap:wrap}}
+a{color:var(--accent)}
+button:hover{background:#272E3B}
+li:hover{background:#1F242E}
+li.active{background:#272E3B;border-left:3px solid var(--accent)}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.bpm,.time,.dur,.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 </style>
 </head>
 <body>

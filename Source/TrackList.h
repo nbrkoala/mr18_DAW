@@ -5,6 +5,7 @@
 #include "MR18Osc.h"
 #include "MidiRouter.h"
 #include "MidiSendEditor.h"
+#include "MixerTheme.h"
 
 // Uma linha da lista: número, nome, armar, mute, solo, entrada, saída e forma de onda.
 class TrackRow : public Component, private ChangeListener
@@ -66,8 +67,10 @@ public:
         {
             const int id = inBox.getSelectedId();
             session.trackDefs[(size_t) index].inputChannel = (id <= 1) ? Session::TrackDef::kInputOff : id - 2;
+            inBox.setTooltip (inBox.getText());
             session.sendChangeMessage();
         };
+        inBox.setTooltip (inBox.getText());
         addAndMakeVisible (inBox);
 
         // Saída: id 1 = OFF; id 2 = L/R master; ids 3..20 = USB 1..18
@@ -90,7 +93,7 @@ public:
                         : (id == 2 ? Session::TrackDef::kOutputMaster : id - 3);
             session.sendChangeMessage();
         };
-        addAndMakeVisible (outBox);
+        // A saída não cabe na linha compacta: fica no menu de contexto (botão direito).
 
         removeButton.setButtonText (TRANS ("×"));
         removeButton.setColour (TextButton::buttonColourId, Colour (0xff5a1f1f));
@@ -123,6 +126,7 @@ public:
         {
             auto& d = session.trackDefs[(size_t) index];
             inBox.setSelectedId (d.inputChannel < 0 ? 1 : d.inputChannel + 2, dontSendNotification);
+            inBox.setTooltip (inBox.getText());
 
             const int sel = d.outputChannel == Session::TrackDef::kOutputOff   ? 1
                           : d.outputChannel == Session::TrackDef::kOutputMaster ? 2
@@ -135,15 +139,52 @@ public:
 
     void resized() override
     {
-        int x = numW;
-        nameEditor.setBounds (x, 3, nameW - 6, getHeight() - 6);
-        x += nameW;
-        arm.setBounds (x, 4, 22, getHeight() - 8); x += 26;
-        inBox.setBounds (x, 3, 88, getHeight() - 6); x += 90;
-        mute.setBounds (x, 4, 22, getHeight() - 8); x += 26;
-        solo.setBounds (x, 4, 22, getHeight() - 8); x += 26;
-        outBox.setBounds (x, 3, 90, getHeight() - 6); x += 92;
-        removeButton.setBounds (getWidth() - 26, 3, 22, getHeight() - 6);
+        // Linha compacta: número | nome (flexível) | R M S | INPUT | ×
+        // (a saída fica no menu de contexto do botão direito e no cabeçalho do arranjo)
+        const int btnW = 20;
+        const int inW = juce::jlimit (66, 104, getWidth() / 3);
+        const int removeW = 16;
+
+        int x = 20;
+        int right = getWidth() - removeW - 2;
+
+        removeButton.setBounds (right, 2, removeW, getHeight() - 4);
+        right -= 4 + inW;
+        inBox.setBounds (right, 2, inW, getHeight() - 4);
+        right -= 4 + btnW;
+        solo.setBounds (right, 2, btnW, getHeight() - 4);
+        right -= 2 + btnW;
+        mute.setBounds (right, 2, btnW, getHeight() - 4);
+        right -= 2 + btnW;
+        arm.setBounds (right, 2, btnW, getHeight() - 4);
+        right -= 6;
+
+        nameEditor.setBounds (x, 2, juce::jmax (40, right - x), getHeight() - 4);
+    }
+
+    void showOutputMenu()
+    {
+        juce::PopupMenu menu;
+        auto& d = session.trackDefs[(size_t) index];
+        juce::PopupMenu outMenu;
+
+        outMenu.addItem (1, "OFF", true, d.outputChannel == Session::TrackDef::kOutputOff);
+        outMenu.addItem (2, "L/R master", true, d.outputChannel == Session::TrackDef::kOutputMaster);
+
+        for (int i = 1; i <= kNumChannels; ++i)
+            outMenu.addItem (i + 2, "USB " + String (i), true, d.outputChannel == i - 1);
+
+        menu.addSubMenu(TRANS ("Saída") + ": " + outBox.getText(), outMenu);
+
+        juce::Component::SafePointer<TrackRow> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this),
+                            [safe] (int result)
+                            {
+                                if (safe == nullptr || result <= 0)
+                                    return;
+
+                                safe->outBox.setSelectedId (result, juce::sendNotificationSync);
+                            });
     }
 
     void mouseDown (const MouseEvent& event) override
@@ -151,13 +192,16 @@ public:
         session.selected = index;
         session.sendChangeMessage();
 
-        // Menu de contexto: botão direito em trilha MIDI abre editor de mensagens de envio.
-        if (event.mods.isRightButtonDown()
-            && isPositiveAndBelow (index, (int) session.trackDefs.size())
-            && session.trackDefs[(size_t) index].isMidi
-            && midiRouter != nullptr)
+        // Menu de contexto: botão direito em trilha MIDI abre editor de mensagens de envio;
+        // nas demais, escolhe a saída da faixa.
+        if (event.mods.isRightButtonDown() && isPositiveAndBelow (index, (int) session.trackDefs.size()))
         {
-            openMidiSendEditor();
+            const auto& d = session.trackDefs[(size_t) index];
+
+            if (d.isMidi && midiRouter != nullptr)
+                openMidiSendEditor();
+            else
+                showOutputMenu();
         }
     }
 
@@ -190,71 +234,21 @@ public:
     void paint (Graphics& g) override
     {
         const bool selected = (session.selected == index);
+        const bool recArmed = session.recording && session.trackDefs[(size_t) index].armed;
         const int h = getHeight();
 
-        g.fillAll (selected ? Colour (0xff3d4f58) : Colour (0xff323e44));
-        g.setColour (Colour (0xff2b363b));
+        g.fillAll (recArmed ? juce::Colour (0xff3a2026)
+                            : (selected ? MixerTheme::interactive : MixerTheme::surface));
+        g.setColour (MixerTheme::borderSubtle);
         g.drawHorizontalLine (h - 1, 0.0f, (float) getWidth());
 
+        // cor/identificador da faixa
         g.setColour (colourFor (index));
         g.fillRect (0, 4, 4, h - 8);
 
-        g.setFont (13.0f);
-        g.setColour (Colours::grey);
-        g.drawText (String (index + 1), 0, 0, numW - 2, h, Justification::centredRight);
-
-        String status;
-        Colour statusColour = Colours::grey;
-
-        if (session.recording && session.trackDefs[(size_t) index].armed)
-        {
-            status = TRANS ("gravando");
-            statusColour = Colour (0xfff09595);
-        }
-        else if (thumb.getTotalLength() > 0.0)
-        {
-            const int secs = (int) thumb.getTotalLength();
-            status = String (secs / 60) + ":" + String (secs % 60).paddedLeft ('0', 2);
-            statusColour = Colours::white;
-        }
-        else
-        {
-            status = TRANS ("vazio");
-        }
-
-        g.setColour (statusColour);
-        g.drawText (status, statusX, 0, 60, h, Justification::centredLeft);
-
-        // Indicador de mensagens MIDI de envio configuradas.
-        auto& d = session.trackDefs[(size_t) index];
-        if (d.isMidi && ! d.midiSendMessages.empty())
-        {
-            g.setColour (Colour (0xffba7517));
-            g.setFont (Font (11.0f, Font::bold));
-            g.drawText ("MIDI ×" + String (d.midiSendMessages.size()),
-                        statusX + 62, 0, 60, h, Justification::centredLeft);
-        }
-
-        auto wave = Rectangle<int> (waveX, 3, getWidth() - waveX - 30, h - 6);
-        g.setColour (Colour (0xff2a343a));
-        g.fillRect (wave);
-
-        if (session.recording && session.trackDefs[(size_t) index].armed)
-        {
-            g.setColour (Colour (0xfff09595));
-            g.drawText (TRANS ("gravando..."), wave.reduced (8, 0), Justification::centredLeft);
-        }
-        else if (thumb.getTotalLength() > 0.0)
-        {
-            g.setColour (Colour (0xff6fb3d9));
-            thumb.drawChannel (g, wave, 0.0, thumb.getTotalLength(), 0, 1.0f);
-        }
-        else
-        {
-            g.setColour (Colour (0xff8a979d));
-            g.drawText (session.trackDefs[(size_t) index].armed ? TRANS ("pronto") : TRANS ("desarmado"),
-                        wave.reduced (8, 0), Justification::centredLeft);
-        }
+        g.setFont (MixerTheme::monoFont (11.0f));
+        g.setColour (selected ? MixerTheme::textPrimary : MixerTheme::textTertiary);
+        g.drawText (String (index + 1), 0, 0, 19, h, Justification::centredRight);
     }
 
 private:
@@ -279,13 +273,7 @@ private:
 public:
     std::function<void (TrackRow*)> onRemoveTrack;
 
-    static constexpr int numW = 28, nameW = 140;
-    static constexpr int armX = numW + 10 + nameW + 4;
-    static constexpr int muteX = armX + 26;
-    static constexpr int soloX = muteX + 26;
-    static constexpr int outX = soloX + 28;
-    static constexpr int statusX = outX + 94;
-    static constexpr int waveX = statusX + 64;
+    static constexpr int numW = 20;
 };
 
 //==============================================================================
