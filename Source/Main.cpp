@@ -5907,10 +5907,12 @@ private:
     bool saveProject (const File& file)
     {
         const File newDir = file.getParentDirectory();
+        const bool sameProjectFolder = (currentProjectDir == newDir);
         const double posBefore = arrange.getPlayhead();
         newDir.createDirectory();
 
         syncProjectFromTrackDefs();
+        syncArrangedTrackHeights();
 
         if (projectData.name.isEmpty() || projectData.name == "Projeto")
             projectData.name = file.getFileNameWithoutExtension();
@@ -5920,7 +5922,7 @@ private:
         projectData.projectDir = newDir.getFullPathName();
 
         // Salvar projeto também garante que toda mídia usada esteja dentro da pasta do projeto.
-        copyTimelineMediaTo (newDir);
+        const bool mediaChanged = copyTimelineMediaTo (newDir);
 
         // Backup `.mr18.bak`, preserva `.mr18.bak.prev`, gravação atômica + verify.
         const File backup = file.getSiblingFile (file.getFileName() + ".bak");
@@ -6038,11 +6040,17 @@ private:
         projectDirty = false;
         projectData.projectDir = currentProjectDir.getFullPathName();
 
-        // Sincroniza o arrange/player com caminhos possivelmente atualizados e `projectDir`.
-        arrange.setProject (projectData);
-        player.loadProject (projectData);
-        arrange.setPlayhead (posBefore);
-        player.seekSeconds (posBefore);
+        // Só recarrega arrange/player se a pasta do projeto mudou ou algum
+        // caminho de mídia foi reescrito: a recarga reabre toda a mídia e era o
+        // que fazia o salvar parecer travar e "recarregar o projeto".
+        if (! sameProjectFolder || mediaChanged)
+        {
+            arrange.setProject (projectData);
+            player.loadProject (projectData);
+            arrange.setPlayhead (posBefore);
+            player.seekSeconds (posBefore);
+        }
+
         lastTrackStateSignature = timelineTrackSignature();   // não re-marca dirty
 
         settings.lastProjectPath = file.getFullPathName();
@@ -6075,6 +6083,7 @@ private:
     bool saveProjectAs (File file)
     {
         syncProjectFromTrackDefs();
+        syncArrangedTrackHeights();
 
         if (! file.hasFileExtension ("mr18"))
             file = file.withFileExtension ("mr18");
@@ -6097,8 +6106,9 @@ private:
     // Copia cada arquivo referenciado pelos clipes para `newDir`, sem apagar os originais,
     // e atualiza `clip.file`/`clip.sourceFile` para o caminho copiado.
     // Preserva subpasta de região quando a mídia original está dentro da pasta antiga do projeto.
-    void copyTimelineMediaTo (const File& newDir)
+    bool copyTimelineMediaTo (const File& newDir)
     {
+        bool changed = false;
         newDir.createDirectory();
 
         const File oldDir = currentProjectDir.isDirectory()
@@ -6194,7 +6204,10 @@ private:
             c.file = dest.getFullPathName();
             c.sourceFile = dest.getFullPathName();   // não aponta para fonte externa/temp
             c.missing = false;
+            changed = true;
         }
+
+        return changed;
     }
 
     bool openProject (const File& file)
@@ -6272,6 +6285,7 @@ private:
             return;   // não escreve autosave no meio da gravação
 
         syncProjectFromTrackDefs();
+        syncArrangedTrackHeights();
         Project::save (projectData, autosaveFor (currentProjectFile));
     }
 
@@ -6454,6 +6468,16 @@ private:
 
         copyTrackDefsTo (projectData);
         player.updateTimelineTracks (projectData.tracks);
+    }
+
+    // Altura das faixas (minimizar/expandir) é estado do ArrangeView (Project::Data
+    // próprio), não do TrackDef: copia de volta antes de gravar, senão não persiste.
+    void syncArrangedTrackHeights()
+    {
+        const auto& arranged = arrange.project().tracks;
+
+        for (size_t i = 0; i < arranged.size() && i < projectData.tracks.size(); ++i)
+            projectData.tracks[i].height = arranged[i].height;
     }
 
     // Migração: remove a antiga track de metrônomo e seus clipes (o clique agora é interno).
