@@ -751,6 +751,63 @@ public:
         pauseAfterEditor.onFocusLost = [this] { applyPauseAfterEditor(); };
         addAndMakeVisible (showTotalLabel); showTotalLabel.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.9f));
 
+        // Próxima música e relógio do show (Restante / Show decorrido).
+        nextSongLabel.setFont (juce::Font (15.0f, juce::Font::bold));
+        nextSongLabel.setColour (juce::Label::textColourId, juce::Colour (0xff38BDF8));
+        nextSongLabel.setJustificationType (juce::Justification::centredLeft);
+        nextSongLabel.setMinimumHorizontalScale (0.7f);
+        addAndMakeVisible (nextSongLabel);
+
+        for (auto* l : { &clockRemainingLabel, &clockShowLabel })
+        {
+            l->setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain));
+            l->setColour (juce::Label::textColourId, juce::Colour (0xffFBBF24));
+            l->setJustificationType (juce::Justification::centredLeft);
+            addAndMakeVisible (l);
+        }
+
+        clockRemainingLabel.setText (juce::String::fromUTF8 ("Restante --:--"), juce::dontSendNotification);
+        clockShowLabel.setText (juce::String::fromUTF8 ("Show 00:00:00"), juce::dontSendNotification);
+
+        resetClockButton.setButtonText (juce::String::fromUTF8 ("Zerar"));
+        resetClockButton.setTooltip (juce::String::fromUTF8 ("Zera o cronômetro do show"));
+        resetClockButton.onClick = [this] { if (onResetShowClock) onResetShowClock(); };
+        addAndMakeVisible (resetClockButton);
+
+        // Volumes rápidos: as mesmas trilhas do motor de áudio (Track::volumeDb).
+        {
+            const char* roleNames[] = { "Click", "Guia", "VS" };
+
+            for (int i = 0; i < (int) quickControls.size(); ++i)
+            {
+                auto& q = quickControls[(size_t) i];
+
+                q.name.setText (roleNames[i], juce::dontSendNotification);
+                q.name.setFont (juce::Font (11.0f));
+                q.name.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.85f));
+                addAndMakeVisible (q.name);
+
+                q.slider.setSliderStyle (juce::Slider::LinearHorizontal);
+                q.slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+                q.slider.setRange (-100.0, 12.0, 0.1);
+                q.slider.setDoubleClickReturnValue (true, 0.0);
+                q.slider.setPopupDisplayEnabled (true, false, nullptr);
+                q.slider.setEnabled (false);
+                q.slider.onValueChange = [this, i]
+                {
+                    if (updatingQuickControls) return;
+                    if (onQuickVolume) onQuickVolume (i, quickControls[(size_t) i].slider.getValue());
+                };
+                addAndMakeVisible (q.slider);
+
+                q.value.setFont (juce::Font (juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::plain));
+                q.value.setJustificationType (juce::Justification::centredRight);
+                q.value.setColour (juce::Label::textColourId, juce::Colour (0xff94A3B8));
+                q.value.setText ("-", juce::dontSendNotification);
+                addAndMakeVisible (q.value);
+            }
+        }
+
         // Segurança: restringe Modo Show completo só para Buses marcados; In Ear permanece.
         addAndMakeVisible (remoteOnlyAllowedButton);
         remoteOnlyAllowedButton.setButtonText (juce::String::fromUTF8 ("Acesso ao Modo Show"));
@@ -986,6 +1043,88 @@ public:
         nextRegion = nextReg;
         remainingSec = remaining;
         list.repaint();
+
+        const auto& regs = arrange.project().regions;
+
+        auto nameOf = [&regs] (int idx)
+        {
+            if (idx < 0 || idx >= (int) regs.size()) return juce::String();
+
+            const auto& r = regs[(size_t) idx];
+            return r.name.isNotEmpty() ? r.name : (juce::String::fromUTF8 ("Região ") + juce::String (idx + 1));
+        };
+
+        // Próxima música do setlist (ou fim, quando a atual é a última).
+        juce::String nextText;
+
+        if (nowRegion >= 0 && nextReg < 0)
+            nextText = juce::String::fromUTF8 ("Fim do setlist");
+        else if (nextReg >= 0)
+            nextText = juce::String::fromUTF8 ("A seguir: ") + nameOf (nextReg);
+        else
+            nextText = juce::String::fromUTF8 ("A seguir: -");
+
+        if (nextSongLabel.getText() != nextText)
+            nextSongLabel.setText (nextText, juce::dontSendNotification);
+
+        // Tempo restante da música atual.
+        const juce::String rem = remaining >= 0.0
+                                     ? (juce::String::fromUTF8 ("Restante ") + formatShowTime (remaining))
+                                     : juce::String::fromUTF8 ("Restante --:--");
+
+        if (clockRemainingLabel.getText() != rem)
+            clockRemainingLabel.setText (rem, juce::dontSendNotification);
+    }
+
+    static juce::String formatDbShort (double db)
+    {
+        if (db <= -89.9)
+            return juce::String::fromUTF8 ("-\u221E");
+
+        return juce::String (db, 1) + " dB";
+    }
+
+    // Cronômetro do show (hh:mm:ss): só atualiza o texto quando muda o segundo.
+    void setShowClock (double elapsedSec)
+    {
+        const int s = juce::jmax (0, (int) elapsedSec);
+        const juce::String t = juce::String::fromUTF8 ("Show ")
+                             + juce::String (s / 3600).paddedLeft ('0', 2) + ":"
+                             + juce::String ((s / 60) % 60).paddedLeft ('0', 2) + ":"
+                             + juce::String (s % 60).paddedLeft ('0', 2);
+
+        if (clockShowLabel.getText() != t)
+            clockShowLabel.setText (t, juce::dontSendNotification);
+    }
+
+    // Valores atuais das três trilhas rápidas (nome vazio = não encontrada).
+    void setQuickMix (const juce::String& clickName, double clickDb,
+                      const juce::String& guiaName, double guiaDb,
+                      const juce::String& vsName, double vsDb)
+    {
+        const juce::String names[] = { clickName, guiaName, vsName };
+        const double dbs[] = { clickDb, guiaDb, vsDb };
+
+        const juce::ScopedValueSetter<bool> guard (updatingQuickControls, true);
+
+        for (int i = 0; i < (int) quickControls.size(); ++i)
+        {
+            auto& q = quickControls[(size_t) i];
+            const bool found = names[i].isNotEmpty();
+
+            q.slider.setEnabled (found);
+
+            if (found)
+                q.slider.setValue (dbs[i], juce::dontSendNotification);
+
+            const juce::String text = found ? formatDbShort (dbs[i]) : juce::String ("-");
+
+            if (q.value.getText() != text)
+                q.value.setText (text, juce::dontSendNotification);
+
+            q.slider.setTooltip (found ? (juce::String::fromUTF8 ("Faixa: ") + names[i])
+                                      : juce::String::fromUTF8 ("Faixa não encontrada no projeto"));
+        }
     }
 
     // ---- UI ----
@@ -1003,6 +1142,42 @@ public:
 
         auto buttons = r.removeFromBottom (30);
         r.removeFromBottom (6);
+
+        // Volumes rápidos: três colunas (rótulo | fader | dB).
+        auto quickRow = r.removeFromBottom (26);
+        r.removeFromBottom (4);
+
+        {
+            const int gap = 8;
+            const int cellW = (quickRow.getWidth() - 2 * gap) / 3;
+
+            for (int i = 0; i < (int) quickControls.size(); ++i)
+            {
+                auto cell = quickRow.removeFromLeft (cellW);
+
+                if (i < (int) quickControls.size() - 1)
+                    quickRow.removeFromLeft (gap);
+
+                auto& q = quickControls[(size_t) i];
+                q.name.setBounds (cell.removeFromLeft (juce::jmin (38, cell.getWidth() / 3)));
+                q.value.setBounds (cell.removeFromRight (juce::jmin (52, cell.getWidth() / 2)));
+                q.slider.setBounds (cell);
+            }
+        }
+
+        // Relógio do show: Restante | Show | Zerar.
+        auto clockRow = r.removeFromBottom (24);
+        r.removeFromBottom (4);
+        resetClockButton.setBounds (clockRow.removeFromRight (56));
+        clockRow.removeFromRight (6);
+        clockShowLabel.setBounds (clockRow.removeFromRight (110));
+        clockRemainingLabel.setBounds (clockRow);
+
+        // Próxima música.
+        auto nextRow = r.removeFromBottom (22);
+        r.removeFromBottom (4);
+        nextSongLabel.setBounds (nextRow);
+
         auto actionRow = r.removeFromBottom (28);
         r.removeFromBottom (6);
         regionEndActionLabel.setBounds (actionRow.removeFromLeft (130));
@@ -1223,7 +1398,7 @@ public:
     // (mantida em sincronia com resized(): 16 padding + 44 remoto + 34 botões
     // + 6 + 28 ação + 6). Usadas p/ a janela adaptativa ao nº de regiões.
     static constexpr int kRowHeight = 48;   // linha alta: leitura e toque em palco
-    static constexpr int kChromeHeight = 160;   // inclui abertura de permissões por Bus
+    static constexpr int kChromeHeight = 244;   // inclui abertura de permissões por Bus
 
     ArrangeView& arrange;
     std::function<void (double, double)> onPlay, onRecord;
@@ -1233,6 +1408,21 @@ public:
     juce::ListBox list;
     juce::TextButton organizeButton, playButton, recButton, refreshButton, remoteButton;
     juce::Label remoteLabel;
+    juce::Label nextSongLabel, clockRemainingLabel, clockShowLabel;
+    juce::TextButton resetClockButton;
+
+    // Volumes rápidos de palco: Click, Guia e VS (trilhas do projeto aberto).
+    struct QuickControl
+    {
+        juce::Label name, value;
+        juce::Slider slider;
+    };
+
+    std::array<QuickControl, 3> quickControls;
+    bool updatingQuickControls = false;
+    std::function<void (int role, double db)> onQuickVolume;
+    std::function<void()> onResetShowClock;
+
     juce::Label pauseAfterLabel, showTotalLabel;
     juce::TextEditor pauseAfterEditor;
     juce::TextButton remoteOnlyAllowedButton;
@@ -4619,11 +4809,106 @@ private:
         showNextRegion = next;
         showRemainingSec = remaining;
 
+        updateShowClock (active);
+
         if (remoteModoShow != nullptr)
         {
             remoteModoShow->refreshNowNext (now, next, remaining);
             remoteModoShow->setRemoteBusOptions (remoteShowBusOptions());
         }
+
+        pushShowQuickMixToUi();
+    }
+
+    // ---------------- Modo Show: volumes rápidos (Click, Guia, VS) ----------------
+    // As três trilhas são resolvidas por nome no projeto aberto; nada é
+    // duplicado: o volume é o mesmo Track::volumeDb usado pelo motor.
+    int showQuickTrackIndex (int role) const
+    {
+        auto matches = [role] (const Session::TrackDef& t)
+        {
+            const auto name = t.name.trim();
+
+            if (role == 0)   // Click: track do metrônomo ou nome CLICK/CLIQUE
+                return t.isMetronome || t.inputMetronome
+                       || name.containsIgnoreCase ("click") || name.containsIgnoreCase ("clique");
+
+            if (role == 1)   // Guia
+                return name.containsIgnoreCase ("guia");
+
+            return name.equalsIgnoreCase ("vs");   // VS exato (não confunde com "Guitarra vs")
+        };
+
+        for (size_t i = 0; i < session.trackDefs.size(); ++i)
+            if (matches (session.trackDefs[i]))
+                return (int) i;
+
+        return -1;
+    }
+
+    juce::String showQuickTrackName (int role) const
+    {
+        const int idx = showQuickTrackIndex (role);
+        return idx >= 0 ? session.trackDefs[(size_t) idx].name : juce::String();
+    }
+
+    double showQuickTrackVolumeDb (int role) const
+    {
+        const int idx = showQuickTrackIndex (role);
+        return idx >= 0 ? session.trackDefs[(size_t) idx].volumeDb : 0.0;
+    }
+
+    void setShowQuickTrackVolumeDb (int role, double db)
+    {
+        const int idx = showQuickTrackIndex (role);
+        if (idx < 0) return;
+
+        db = juce::jlimit (-100.0, 12.0, db);
+        auto& td = session.trackDefs[(size_t) idx];
+        if (std::abs (td.volumeDb - db) < 1.0e-6) return;
+
+        td.volumeDb = db;
+        session.sendChangeMessage();   // cabeçalhos + assinatura → syncProjectFromTrackDefs → timeline
+        pushShowQuickMixToUi();
+    }
+
+    void pushShowQuickMixToUi()
+    {
+        if (remoteModoShow == nullptr) return;
+
+        remoteModoShow->setQuickMix (showQuickTrackName (0), showQuickTrackVolumeDb (0),
+                                    showQuickTrackName (1), showQuickTrackVolumeDb (1),
+                                    showQuickTrackName (2), showQuickTrackVolumeDb (2));
+    }
+
+    void resetShowClock()
+    {
+        showElapsedSec = 0.0;
+        showClockStarted = false;
+        showClockLastMs = juce::Time::getMillisecondCounter();
+
+        if (remoteModoShow != nullptr)
+            remoteModoShow->setShowClock (0.0);
+    }
+
+    void updateShowClock (bool transportActive)
+    {
+        const auto nowMs = juce::Time::getMillisecondCounter();
+
+        if (! showClockStarted && transportActive)
+        {
+            showClockStarted = true;
+            showClockLastMs = nowMs;
+        }
+
+        if (showClockStarted)
+        {
+            showElapsedSec += (double) (nowMs - showClockLastMs) / 1000.0;
+            showClockLastMs = nowMs;
+        }
+
+        if (remoteModoShow != nullptr)
+            remoteModoShow->setShowClock (showElapsedSec);
     }
 
     // Título: região grande + projeto menor; região atual, se houver.
@@ -9248,6 +9533,24 @@ private:
         root->setProperty ("nowPlayingName", regionNameOr (showNowRegion));
         root->setProperty ("nextRegionName", regionNameOr (showNextRegion));
 
+        // Volumes rápidos de palco (Click, Guia, VS) e cronômetro do show.
+        auto* quickMix = new juce::DynamicObject();
+        const char* quickKeys[] = { "click", "guia", "vs" };
+
+        for (int role = 0; role < 3; ++role)
+        {
+            auto* q = new juce::DynamicObject();
+            const int trackIdx = showQuickTrackIndex (role);
+            q->setProperty ("found", trackIdx >= 0);
+            q->setProperty ("name", showQuickTrackName (role));
+            q->setProperty ("volumeDb", showQuickTrackVolumeDb (role));
+            quickMix->setProperty (quickKeys[role], juce::var (q));
+        }
+
+        root->setProperty ("quickMix", juce::var (quickMix));
+        root->setProperty ("showElapsedSec", showElapsedSec);
+        root->setProperty ("showClockStarted", showClockStarted);
+
         juce::Array<juce::var> checkedVar;
         for (int idx : remoteCheckedRegions)
             checkedVar.add (idx);
@@ -9943,6 +10246,8 @@ private:
         serverCallbacks.canAccessShow = [this] (const juce::String& instanceId) { return remoteInstanceCanAccessShow (instanceId); };
         serverCallbacks.setRegionPause = [this] (int regionIndex, int pauseAfterSec) { setRegionPauseAfter (regionIndex, pauseAfterSec); };
         serverCallbacks.setRegionEndAction = [this] (int regionEndAction) { setProjectRegionEndAction (regionEndAction); };
+        serverCallbacks.setQuickVolume = [this] (int role, double volumeDb) { setShowQuickTrackVolumeDb (role, volumeDb); };
+        serverCallbacks.resetShowClock = [this] { resetShowClock(); };
         serverCallbacks.setScreenMode = [this] (const juce::String& instanceId, const juce::String& mode) -> bool
         {
             auto* monitor = remoteMonitorInstance (instanceId);
@@ -10025,11 +10330,17 @@ private:
         remoteSequenceActive = false;
         remoteSequencePos = -1;
         remoteCurrentRegion = -1;
+        resetShowClock();               // cronômetro do show recomeça a cada abertura
 
         auto* content = new ModoShowComponent (arrange,
             [this] (double a, double b) { stopAtRegionEndOnce = false; playRegion (a, b); },
             [this] (double a, double b) { stopAtRegionEndOnce = false; recordRegion (a, b); });
         remoteModoShow = content;
+
+        content->onQuickVolume = [this] (int role, double db) { setShowQuickTrackVolumeDb (role, db); };
+        content->onResetShowClock = [this] { resetShowClock(); };
+        content->setShowClock (showElapsedSec);
+        pushShowQuickMixToUi();
 
         content->getRemoteShowOnlyAllowedBuses = [this] { return remoteShowOnlyAllowedBuses(); };
         content->setRemoteShowOnlyAllowedBuses = [this] (bool enabled) { setRemoteShowOnlyAllowedBuses (enabled); };
@@ -10886,6 +11197,12 @@ private:
     int showNowRegion = -1;    // região ativa agora (Modo Show/remoto)
     int showNextRegion = -1;   // próxima na fila (ordem da setlist)
     double showRemainingSec = -1.0;
+
+    // Cronômetro do show (message thread): começa no primeiro play com o Modo
+    // Show aberto e segue contando (inclusive pausas) até zerar/fechar.
+    double showElapsedSec = 0.0;
+    bool showClockStarted = false;
+    juce::uint32 showClockLastMs = 0;
     int lastRemoteActionRegion = -1;
     juce::uint32 lastRemoteActionTime = 0;
     bool modoShowRecording = false; String modoShowRegionName;

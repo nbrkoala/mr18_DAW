@@ -34,6 +34,9 @@ public:
         std::function<bool (const juce::String& instanceId)> canAccessShow;
         std::function<void (int regionIndex, int pauseAfterSec)> setRegionPause;
         std::function<void (int regionEndAction)> setRegionEndAction;
+        // Volumes rápidos de palco (0=Click 1=Guia 2=VS) e cronômetro do show.
+        std::function<void (int role, double volumeDb)> setQuickVolume;
+        std::function<void()> resetShowClock;
         // Layout por instância; BOTH/SHOW_ONLY só para Buses liberados.
         std::function<bool (const juce::String& instanceId, const juce::String& mode)> setScreenMode;
     };
@@ -860,6 +863,46 @@ private:
             return;
         }
 
+        // Volume rápido de Click/Guia/VS: {role:"click|guia|vs", valueDb:-6.0}
+        if (req.method == "POST" && req.path == "/api/show/quick-volume")
+        {
+            const juce::String role = queryStringParam (req, "role");
+            const int roleIndex = role.equalsIgnoreCase ("click") ? 0
+                                : role.equalsIgnoreCase ("guia")  ? 1
+                                : role.equalsIgnoreCase ("vs")    ? 2 : -1;
+            const juce::String valueText = queryParam (req, "valueDb").trim();
+            const double valueDb = juce::jlimit (-100.0, 12.0, valueText.getDoubleValue());
+
+            if (roleIndex < 0 || valueText.isEmpty())
+            {
+                writeResponse (client, 400, "application/json; charset=utf-8", "{\"error\":\"invalid role/value\"}");
+                return;
+            }
+
+            const juce::String instanceId = instanceParam (req);
+            const bool accepted = (bool) callOnMessageThread ([this, instanceId, roleIndex, valueDb]() -> bool
+                                 {
+                                     if (callbacks.canAccessShow && ! callbacks.canAccessShow (instanceId))
+                                         return false;
+                                     if (callbacks.setQuickVolume) callbacks.setQuickVolume (roleIndex, valueDb);
+                                     return true;
+                                 });
+            if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
+            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            return;
+        }
+
+        if (req.method == "POST" && req.path == "/api/show/clock-reset")
+        {
+            callOnMessageThread ([this]() -> juce::var
+                                 {
+                                     if (callbacks.resetShowClock) callbacks.resetShowClock();
+                                     return {};
+                                 });
+            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            return;
+        }
+
         writeResponse (client, 404, "application/json; charset=utf-8", "{\"error\":\"not found\"}");
     }
 
@@ -956,6 +999,15 @@ li.next{border:2px solid #d9a441;background:#332e1d}
 #nowNext{display:none;font-size:16px;font-weight:700;line-height:1.35;margin-top:8px;padding:10px;border-radius:8px;background:#1d3325;border:2px solid var(--ok);color:#b7f4cd}
 #nowNext.show{display:block}
 #nowNext .nxt{display:block;color:#ffd27a;font-size:14px;margin-top:2px}
+#showClockRow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px;padding:6px 8px;background:var(--panel);border:1px solid #2C3442;border-radius:8px;font-size:13px;color:#FBBF24}
+#showClockRow span{font-variant-numeric:tabular-nums}
+#showClockRow button{margin-left:auto;min-height:30px;padding:4px 12px;font-size:13px}
+#quickMix{margin:6px 8px;padding:8px;background:var(--panel);border:1px solid #2C3442;border-radius:8px;display:flex;flex-direction:column;gap:6px}
+.quickRow{display:flex;gap:8px;align-items:center;min-width:0}
+.quickRow label{min-width:44px;font-size:13px;color:var(--muted)}
+.quickRow input[type=range]{flex:1;min-width:60px}
+.quickRow .val{min-width:64px;text-align:right;font-variant-numeric:tabular-nums;font-size:13px;color:var(--fg)}
+.quickRow .val.missing{color:var(--muted)}
 #onboarding{background:var(--panel);border:1px solid #2C3442;border-radius:12px;margin:12px;padding:14px}
 #onboarding h2{font-size:18px;margin:0 0 10px}
 #onboarding label{display:block;margin:10px 0;font-size:14px;color:var(--muted)}
@@ -1039,6 +1091,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{ou
 <button onclick="load()">Atualizar</button>
 </div>
 <div id="nowNext"></div>
+<div id="showClockRow" class="mono"><span id="showRemaining">Restante --:--</span><span id="showElapsed">Show 00:00:00</span><button type="button" onclick="resetShowClock()">Zerar</button></div>
+<div id="quickMix"></div>
 <ul id="list"></ul>
 <div id="showTotal"></div>
 </section>
@@ -1063,6 +1117,7 @@ window.__REMOTE_SESSION__='__REMOTE_SESSION_VALUE__';
 let order=[], regs=[], selected=null, active=false, organizing=false, dragPos=null, dragActive=false, ptrDrag=null, checked=[], nowReg=-1, nextReg=-1, remainingSec=-1, nowName='', nextName='';
 let consoleState={}, channels=[], monitorState={}, screenMode='MONITOR_ONLY', monitorSelection={}, instanceId='default', regionEndAction=0;
 let monitorFaderActive=false, monitorSendTimers={}, busLocked=false, canAccessShow=false;
+let quickMix={}, showElapsedSec=0;
 try{
  const urlParams=new URLSearchParams(window.location.search);
  instanceId=urlParams.get('instance')||urlParams.get('instanceId')||'';
@@ -1070,11 +1125,17 @@ try{
  sessionStorage.setItem('mr18InstanceId',instanceId);
 }catch(e){instanceId='default';screenMode='MONITOR_ONLY';}
 const fmt=s=>{s=Math.max(0,s||0);const sec=Math.floor(s);const ms=Math.round((s-sec)*1000);return String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0')+'.'+String(ms).padStart(3,'0');};
+function dbText(db){db=Number(db);return db<=-89.9?'-\u221e dB':db.toFixed(1)+' dB';}
+function fmtHms(s){s=Math.max(0,Math.floor(s||0));return String(Math.floor(s/3600)).padStart(2,'0')+':'+String(Math.floor(s/60)%60).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+function renderShowClock(){const rem=document.getElementById('showRemaining');if(rem)rem.textContent='Restante '+(remainingSec>=0?fmt(remainingSec):'--:--');const el=document.getElementById('showElapsed');if(el)el.textContent='Show '+fmtHms(showElapsedSec);}
+function renderQuickMix(){const box=document.getElementById('quickMix');if(!box)return;[['click','Click'],['guia','Guia'],['vs','VS']].forEach(([key,label])=>{const q=quickMix[key]||{};const found=!!q.found;const db=Number(q.volumeDb||0);let row=box.querySelector('[data-role="'+key+'"]');if(!row){row=document.createElement('div');row.className='quickRow';row.dataset.role=key;row.innerHTML='<label></label><input type="range" min="-100" max="12" step="0.1"><span class="val"></span>';const rg=row.querySelector('input');rg.oninput=()=>{row.querySelector('.val').textContent=dbText(Number(rg.value));};rg.onchange=()=>{setQuickVolume(key,Number(rg.value));};box.appendChild(row);}const lb=row.querySelector('label');lb.textContent=label;lb.title=found?(q.name||''):'Faixa não encontrada no projeto';const rg=row.querySelector('input');rg.disabled=!found;if(document.activeElement!==rg)rg.value=db;const val=row.querySelector('.val');val.className='val'+(found?'':' missing');val.textContent=found?dbText(db):'-';});}
+function setQuickVolume(role,valueDb){api('/api/show/quick-volume',{role,valueDb}).then(()=>load()).catch(showRemoteError);}
+function resetShowClock(){api('/api/show/clock-reset',{}).then(()=>load()).catch(showRemoteError);}
 function remoteErrorMessage(e){if(e&&e.status===429)return (e.payload&&e.payload.message)||'Limite de 10 instâncias simultâneas.';if(e&&e.status===410)return (e.payload&&e.payload.message)||'Modo Show foi fechado; recarregue a página.';if(e&&e.status===403)return 'Sem permissão para este Layout.';return 'Erro ao conectar';}
 function showRemoteError(e){const msg=remoteErrorMessage(e);const status=document.getElementById('status');if(status)status.textContent=msg;const body=document.getElementById('monitorBody');if(body)body.textContent=msg;}
 async function api(path,data){let reqPath=path+(path.includes('?')?'&':'?')+'instance='+encodeURIComponent(instanceId);reqPath+='&remoteSession='+encodeURIComponent(window.__REMOTE_SESSION__||'');const body=data===undefined?undefined:JSON.stringify(Object.assign({},data,{instance:instanceId,instanceId:instanceId,remoteSession:window.__REMOTE_SESSION__||''}));const r=await fetch(reqPath,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body});if(!r.ok){let payload=null;try{payload=await r.json();}catch(_){}const err=new Error((payload&&(payload.message||payload.error))||('HTTP '+r.status));err.status=r.status;err.payload=payload;throw err;}return r.json();}
 let loading=false;
-async function load(){if(loading)return;loading=true;try{const st=await api('/api/show');regs=st.regions||[];order=st.order||regs.map((_,i)=>i);checked=st.checked||st.checkedRegions||[];nowReg=(st.nowPlayingRegion===undefined?-1:st.nowPlayingRegion);nextReg=(st.nextRegion===undefined?-1:st.nextRegion);remainingSec=(st.remainingSec===undefined?-1:st.remainingSec);nowName=st.nowPlayingName||'';nextName=st.nextRegionName||'';active=!!(st.playing||st.recording||st.remoteSequenceActive);consoleState=st.console||st.mixer||{};channels=st.channels||[];monitorState=st.monitor||{};busLocked=!!st.busSelected;canAccessShow=!!st.canAccessShow;screenMode=st.screenMode==='BOTH'||st.screenMode==='SHOW_ONLY'||st.screenMode==='MONITOR_ONLY'?st.screenMode:'MONITOR_ONLY';regionEndAction=Number.isInteger(st.regionEndAction)?Math.max(0,Math.min(3,st.regionEndAction)):0;document.getElementById('project').textContent=st.project||'';document.getElementById('status').textContent=(st.playing?'Tocando':'Parado')+(st.recording?' • Gravando':'')+(st.remoteSequenceActive?' • Sequência':'');const nn=document.getElementById('nowNext');if(nowReg>=0){nn.classList.add('show');nn.innerHTML='';nn.appendChild(document.createTextNode('▶ Tocando agora: '+(nowName||('Região '+(nowReg+1)))+(remainingSec>=0?' — restam '+fmt(remainingSec):'')));if(nextReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='A seguir: '+(nextName||('Região '+(nextReg+1)));nn.appendChild(s);}}else{nn.classList.remove('show');nn.innerHTML='';}if(!dragActive)render();}catch(e){showRemoteError(e);}finally{loading=false;}}
+async function load(){if(loading)return;loading=true;try{const st=await api('/api/show');regs=st.regions||[];order=st.order||regs.map((_,i)=>i);checked=st.checked||st.checkedRegions||[];nowReg=(st.nowPlayingRegion===undefined?-1:st.nowPlayingRegion);nextReg=(st.nextRegion===undefined?-1:st.nextRegion);remainingSec=(st.remainingSec===undefined?-1:st.remainingSec);nowName=st.nowPlayingName||'';nextName=st.nextRegionName||'';quickMix=st.quickMix||{};showElapsedSec=Number(st.showElapsedSec)||0;active=!!(st.playing||st.recording||st.remoteSequenceActive);consoleState=st.console||st.mixer||{};channels=st.channels||[];monitorState=st.monitor||{};busLocked=!!st.busSelected;canAccessShow=!!st.canAccessShow;screenMode=st.screenMode==='BOTH'||st.screenMode==='SHOW_ONLY'||st.screenMode==='MONITOR_ONLY'?st.screenMode:'MONITOR_ONLY';regionEndAction=Number.isInteger(st.regionEndAction)?Math.max(0,Math.min(3,st.regionEndAction)):0;document.getElementById('project').textContent=st.project||'';document.getElementById('status').textContent=(st.playing?'Tocando':'Parado')+(st.recording?' • Gravando':'')+(st.remoteSequenceActive?' • Sequência':'');const nn=document.getElementById('nowNext');if(nowReg>=0){nn.classList.add('show');nn.innerHTML='';nn.appendChild(document.createTextNode('▶ Tocando agora: '+(nowName||('Região '+(nowReg+1)))+(remainingSec>=0?' — restam '+fmt(remainingSec):'')));if(nextReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='A seguir: '+(nextName||('Região '+(nextReg+1)));nn.appendChild(s);}else if(nowReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='Fim do setlist';nn.appendChild(s);}}else{nn.classList.remove('show');nn.innerHTML='';}if(!dragActive)render();renderShowClock();renderQuickMix();}catch(e){showRemoteError(e);}finally{loading=false;}}
 function sanitizePauseSeconds(v){return String(v==null?'':v).replace(/\D/g,'').slice(0,3);}
 function pauseAfter(ri){const r=regs[ri];const n=Number(r&&r.pauseAfterSec!==undefined?r.pauseAfterSec:0);return isFinite(n)?Math.max(0,Math.min(999,Math.floor(n))):0;}
 function regionDuration(ri){const r=regs[ri];return r?Math.max(0,(+r.duration||((+r.endSec||0)-(+r.startSec||0))||0)):0;}
