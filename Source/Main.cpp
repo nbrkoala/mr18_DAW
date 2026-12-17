@@ -4950,7 +4950,7 @@ private:
     struct TakeReportComponent final : juce::Component
     {
         juce::Label header;
-        std::vector<juce::Label*> rowLabels;
+        juce::OwnedArray<juce::Label> rowLabels;   // só os labels do heap; `header` é membro e NÃO entra aqui
 
         TakeReportComponent (const String& headerText,
                              const std::vector<std::pair<String, bool>>& lines)
@@ -4969,11 +4969,13 @@ private:
                                   l.second ? juce::Colour (0xffff6b5e)
                                             : juce::Colours::white.withAlpha (0.88f));
                 addAndMakeVisible (label);
-                rowLabels.push_back (label);
+                rowLabels.add (label);
             }
         }
 
-        ~TakeReportComponent() override { deleteAllChildren(); }
+        // Sem destrutor customizado: o OwnedArray apaga os labels do heap e o
+        // `header` (membro) é destruído normalmente. Chamar deleteAllChildren()
+        // aqui deletava o membro `header` (não alocado no heap) e corrompia a memória.
 
         void resized() override
         {
