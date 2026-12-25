@@ -66,7 +66,7 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
-## [0.1.0] – [0.7.x] — 2025 / Início de 2026
+## [0.1.0] – [0.7.x] — 2025 – 2026-12-16
 - **Gênese e Consolidação da DAW:**
   - Estruturação do motor de áudio em tempo real com suporte a múltiplos canais e roteamento OSC via porta 10024 para mesas Midas M-Air / Behringer X-Air (`/xremote`).
   - Timeline multipista, gravação de áudio e MIDI, metrônomo integrado e controle de transporte.
