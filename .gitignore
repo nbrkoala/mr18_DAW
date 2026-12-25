@@ -44,3 +44,12 @@ MR18-DAW-*.sha256
 
 # Local models can be regenerated / downloaded; uncomment for source repo policy
 Source/Models/*.onnx
+
+# Anotações e arquivos pessoais da raiz (não essenciais ao projeto)
+LEIA-ME-*
+NOTAS*
+ROTEIRO*
+SBOM*
+OPENCODE-*
+START-*
+compilar.command
