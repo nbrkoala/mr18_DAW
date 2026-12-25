@@ -48,6 +48,8 @@
 #include "MixerWebPanel.h"
 #include "ChannelPanel.h"
 #include "PluginsPanel.h"
+#include "LatencyBar.h"
+#include "LoopbackDialog.h"
 #include "SettingsPanel.h"
 #include "UpdateChecker.h"
 #include "RemoteShowServer.h"
@@ -2423,6 +2425,9 @@ public:
         if (settings.arrangeZoomPps > 0.0)
             arrange.setZoom (settings.arrangeZoomPps);   // reabre no último zoom da timeline
 
+        loadSceneMidiBindings();       // vínculos MIDI dos botões de cena (Configurações)
+        loadScenesForCurrentProject(); // cenas globais; openProject troca pelas do projeto
+
         loadShortcuts();   // atalhos padrão + personalizados do usuário
         setWantsKeyboardFocus (true);
 
@@ -2771,6 +2776,19 @@ public:
             });
         };
 
+        arrange.getPluginSceneLabel = [this] (int s) -> juce::String
+        {
+            if (! isPositiveAndBelow (s, kNumPluginScenes))
+                return {};
+
+            return pluginScenes[(size_t) s].name.isNotEmpty()
+                       ? pluginScenes[(size_t) s].name
+                       : juce::String::fromUTF8 ("Cena ") + juce::String (s + 1);
+        };
+        arrange.isPluginSceneAvailable = [this] (int s)
+        {
+            return isPositiveAndBelow (s, kNumPluginScenes) && ! pluginScenes[(size_t) s].steps.empty();
+        };
         arrange.onMidiRouting = [this] (int trackIndex) { showMidiRouting (trackIndex); };
         arrange.onMidiSendRequest = [this] (int trackIndex, double atSec, int action)
         {
@@ -2961,9 +2979,16 @@ public:
             arrange.repaint();
         };
 
-        mixer.onExportStems = [this] { exportarStems (StemExport::Scope::FullProject); };
-        mixer.onExportCakewalk = [this] { exportarCakewalk(); };
-        mixer.onExportRpp = [this] { exportarRpp(); };
+        // Cenas de plugins: os 4 botões à direita do topo do Mixer (clique aplica,
+        // clique direito = capturar/renomear/MIDI Learn). Exportar segue no menu Arquivo.
+        mixer.onSceneClicked = [this] (int i) { triggerPluginScene (i); };
+        mixer.onSceneMenu = [this] (int i) { showPluginSceneMenu (i); };
+
+        // Modo Latência / IEM: rodapé (chip + xruns + buffer + medir loopback).
+        latencyBar.onBufferSelected = [this] (int samples) { requestBufferSizeChange (samples); };
+        latencyBar.onResetXruns = [this] { resetXRunCounter(); updateLatencyBar(); };
+        latencyBar.onMeasureRequested = [this] { showLatencyMeasureDialog(); };
+        addAndMakeVisible (latencyBar);
 
         // Drag-and-drop de slot: move a MESMA instância/estado/descrição e salva já.
         channel.onMovePluginSlot = [this] (int fromCh, int fromSlot, int toCh, int toSlot) -> bool
@@ -3964,6 +3989,9 @@ public:
 
         r.removeFromTop (6);
 
+        // Rodapé de latência/IEM (26 px) no canto inferior; o transporte fica logo acima.
+        latencyBar.setBounds (r.removeFromBottom (26).reduced (0, 1));
+
         // Barra de transporte INFERIOR: Início | Tocar | Parar | Gravar,
         // relógio grande, slider de posição e BPM/compasso à direita.
         {
@@ -4022,12 +4050,14 @@ public:
 
         if (currentTab == 1)
         {
-            // A aba MIXER ocupa a janela inteira (o chrome antigo fica oculto).
+            // A aba MIXER ocupa a janela inteira (o chrome antigo fica oculto);
+            // o rodapé de latência/IEM fica fixo na base.
             auto mb = getLocalBounds();
 
             if (alertText.isNotEmpty())
                 mb.removeFromTop (36);
 
+            latencyBar.setBounds (mb.removeFromBottom (26));
             mixer.setBounds (mb);
         }
     }
@@ -4098,6 +4128,451 @@ private:
         lastChainSignature = chainSignature();
         session.sendChangeMessage();
         aplicarRegraDaUsb();   // reaplica USB nos canais com plugins restaurados
+    }
+
+    //==========================================================================
+    // Cenas de plugins (4 botões no topo do Mixer).
+    // - A cena guarda o estado (parâmetros + bypass) de TODOS os plugins carregados
+    //   no momento da captura; aplicar reaplica tudo de uma vez (sem carregar plugin).
+    // - scenes.xml fica na pasta do projeto, junto do chains.xml (ou no appDataDir
+    //   quando não há projeto aberto).
+    // - O vínculo MIDI de cada botão fica nas Configurações (vale para todo projeto).
+    File scenesFile() const
+    {
+        if (currentProjectDir.isDirectory())
+            return currentProjectDir.getChildFile ("scenes.xml");
+
+        return appDataDir().getChildFile ("scenes.xml");
+    }
+
+    void saveScenesNow()
+    {
+        if (auto xml = createPluginScenesXml (pluginScenes))
+            xml->writeTo (scenesFile());
+
+        arrange.repaint();   // etiquetas das cenas agendadas na timeline acompanham o nome/estado
+    }
+
+    void loadScenesForCurrentProject()
+    {
+        for (auto& sc : pluginScenes)
+            sc = {};
+
+        const bool hasProject = currentProjectDir.isDirectory();
+        const File projectScenes = currentProjectDir.getChildFile ("scenes.xml");
+        const File globalScenes = appDataDir().getChildFile ("scenes.xml");
+        const File f = (hasProject && projectScenes.existsAsFile()) ? projectScenes
+                     : (globalScenes.existsAsFile() ? globalScenes : File());
+
+        if (f.existsAsFile())
+            if (auto xml = parseXML (f))
+                restorePluginScenesFromXml (*xml, pluginScenes);
+
+        sceneMidiLearn = -1;
+        sceneMidiHeld.fill (false);
+        refreshSceneButtons();
+        arrange.repaint();   // cenas agendadas na timeline (propaganda do projeto aberto)
+    }
+
+    void loadSceneMidiBindings()
+    {
+        for (int i = 0; i < kNumPluginScenes; ++i)
+            sceneMidiBindings[(size_t) i] = SceneMidiBinding::fromString (settings.sceneMidi[i]);
+
+        sceneMidiHeld.fill (false);
+    }
+
+    void refreshSceneButtons()
+    {
+        for (int i = 0; i < kNumPluginScenes; ++i)
+        {
+            const auto& sc = pluginScenes[(size_t) i];
+            const auto& bind = sceneMidiBindings[(size_t) i];
+            const bool filled = ! sc.steps.empty();
+            const bool learning = (sceneMidiLearn == i);
+
+            juce::String label, tip;
+
+            if (learning)
+            {
+                label = juce::String::fromUTF8 ("Ouvindo MIDI");
+                tip = juce::String::fromUTF8 ("MIDI Learn da cena ") + juce::String (i + 1)
+                    + juce::String::fromUTF8 (": envie um CC ou Note On do controlador.\n"
+                                              "Clique direito no botão para cancelar.");
+            }
+            else
+            {
+                const juce::String fullName = sc.name.isNotEmpty()
+                                                  ? sc.name
+                                                  : juce::String::fromUTF8 ("Cena ") + juce::String (i + 1);
+
+                label = fullName;
+
+                if (label.length() > 13)
+                    label = label.substring (0, 12) + juce::String::fromUTF8 ("…");
+
+                tip = fullName;
+
+                if (filled)
+                    tip << "\n" << juce::String ((int) sc.steps.size())
+                        << juce::String::fromUTF8 (" plugin(s) — clique: aplica a cena");
+                else
+                    tip << juce::String::fromUTF8 (" (vazia) — clique direito → Capturar estado atual");
+
+                if (bind.isValid())
+                    tip << "\nMIDI: " << bind.describe();
+
+                tip << juce::String::fromUTF8 ("\nClique direito: capturar, renomear, MIDI Learn");
+            }
+
+            mixer.setScene (i, label, tip, filled || learning);
+        }
+    }
+
+    // Aplica a cena: estado + bypass de cada plugin capturado, tudo de uma vez.
+    void triggerPluginScene (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        const auto& sc = pluginScenes[(size_t) i];
+
+        if (sc.steps.empty())
+        {
+            status.setText (juce::String::fromUTF8 ("Cena ") + juce::String (i + 1)
+                                + juce::String::fromUTF8 (" está vazia — clique direito no botão para capturar o estado atual dos plugins."),
+                            juce::dontSendNotification);
+            return;
+        }
+
+        const auto res = player.applyPluginScene (sc.steps);
+
+        mixer.flashScene (i);
+        session.sendChangeMessage();   // atualiza indicadores de bypass/estado nos painéis
+
+        if (res.applied > 0)
+            saveChains();   // persiste o estado atual (debounce, como o bypass manual)
+
+        juce::String msg = juce::String::fromUTF8 ("Cena '") + sc.name + juce::String::fromUTF8 ("' aplicada: ")
+                         + juce::String (res.applied) + juce::String::fromUTF8 (" plugin(s)");
+
+        if (res.skipped > 0)
+            msg << juce::String::fromUTF8 (" · ") << juce::String (res.skipped)
+                << juce::String::fromUTF8 (" ignorado(s) (slot vazio ou plugin diferente)");
+
+        status.setText (msg, juce::dontSendNotification);
+    }
+
+    //----------------------------------------------------------------------
+    // Cenas agendadas na timeline (pista MIDI): disparo durante reprodução/gravação.
+    // Chamadas na message thread. `armSceneSchedule` fixa o ponto de partida
+    // real (região/playhead); o timer de 30 Hz chama processScheduledPluginScenes.
+    void armSceneSchedule (double startSec)
+    {
+        sceneSchedule.wasActive = false;
+        sceneSchedule.lastPos = juce::jmax (0.0, startSec);
+    }
+
+    void processScheduledPluginScenes (double pos)
+    {
+        const bool active = player.isPlaying() || recorder.isRecording();
+
+        std::vector<PluginSceneTrigger> cues;
+
+        for (const auto& td : session.trackDefs)
+            for (const auto& trig : td.sceneTriggers)
+                cues.push_back (trig);
+
+        const auto due = advanceSceneSchedule (sceneSchedule, active, pos,
+                                               regionPlaying, regionStart, regionEnd, cues);
+
+        for (int scene : due)
+            triggerPluginScene (scene);
+    }
+
+    void showPluginSceneMenu (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        const auto& sc = pluginScenes[(size_t) i];
+        const auto& bind = sceneMidiBindings[(size_t) i];
+
+        juce::PopupMenu menu;
+
+        if (sceneMidiLearn == i)
+        {
+            menu.addItem (1, juce::String::fromUTF8 ("Cancelar MIDI Learn"));
+        }
+        else
+        {
+            menu.addItem (2, juce::String::fromUTF8 ("Capturar estado atual..."));
+            menu.addItem (3, juce::String::fromUTF8 ("Renomear cena..."), ! sc.steps.empty());
+            menu.addItem (4, bind.isValid() ? juce::String::fromUTF8 ("Aprender MIDI (trocar vínculo)...")
+                                            : juce::String::fromUTF8 ("Aprender MIDI..."));
+
+            if (bind.isValid())
+                menu.addItem (5, juce::String::fromUTF8 ("Remover vínculo MIDI (") + bind.describe() + ")");
+
+            menu.addSeparator();
+            menu.addItem (7, juce::String::fromUTF8 ("Aplicar cena agora"), ! sc.steps.empty());
+            menu.addItem (6, juce::String::fromUTF8 ("Limpar cena"), ! sc.steps.empty());
+        }
+
+        juce::Component::SafePointer<MainComponent> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withStandardItemHeight (27).withMousePosition(),
+                            [safe, i] (int result)
+                            {
+                                if (safe == nullptr || result <= 0)
+                                    return;
+
+                                switch (result)
+                                {
+                                    case 1: safe->cancelSceneMidiLearn(); break;
+                                    case 2: safe->promptCapturePluginScene (i); break;
+                                    case 3: safe->promptRenamePluginScene (i); break;
+                                    case 4: safe->startSceneMidiLearn (i); break;
+                                    case 5: safe->clearSceneMidiBinding (i); break;
+                                    case 6: safe->confirmClearPluginScene (i); break;
+                                    case 7: safe->triggerPluginScene (i); break;
+                                    default: break;
+                                }
+                            });
+    }
+
+    void promptCapturePluginScene (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        std::vector<PluginSceneStep> steps;
+
+        if (! player.capturePluginScene (steps))
+        {
+            juce::AlertWindow::showMessageBoxAsync (
+                juce::AlertWindow::InfoIcon,
+                juce::String::fromUTF8 ("Cenas de plugins"),
+                juce::String::fromUTF8 ("Nenhum plugin carregado para capturar.\n\n"
+                                        "Carregue os plugins nos canais, deixe o som do jeito que você quer "
+                                        "e capture a cena de novo."));
+            return;
+        }
+
+        auto* aw = new juce::AlertWindow (
+            juce::String::fromUTF8 ("Capturar cena ") + juce::String (i + 1),
+            juce::String::fromUTF8 ("A cena guarda o estado atual (parâmetros + bypass) de ")
+                + juce::String ((int) steps.size())
+                + juce::String::fromUTF8 (" plugin(s) carregado(s).\n"
+                                          "Depois, um clique no botão ou o gatilho MIDI reaplica tudo."),
+            juce::AlertWindow::QuestionIcon);
+
+        const juce::String suggested = pluginScenes[(size_t) i].name.isNotEmpty()
+                                           ? pluginScenes[(size_t) i].name
+                                           : juce::String::fromUTF8 ("Cena ") + juce::String (i + 1);
+
+        aw->addTextEditor ("name", suggested, juce::String::fromUTF8 ("Nome da cena (aparece no botão)"), false);
+        aw->addButton (juce::String::fromUTF8 ("Capturar"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (juce::String::fromUTF8 ("Cancelar"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+        juce::Component::SafePointer<MainComponent> safe (this);
+        aw->enterModalState (true,
+            juce::ModalCallbackFunction::create ([safe, aw, i, steps = std::move (steps)] (int result) mutable
+            {
+                if (result == 1 && safe != nullptr)
+                {
+                    auto& sc = safe->pluginScenes[(size_t) i];
+                    const auto typed = aw->getTextEditorContents ("name").trim();
+                    sc.name = typed.isNotEmpty() ? typed
+                                                 : (juce::String::fromUTF8 ("Cena ") + juce::String (i + 1));
+                    sc.steps = std::move (steps);
+                    safe->saveScenesNow();
+                    safe->refreshSceneButtons();
+                    safe->status.setText (juce::String::fromUTF8 ("Cena '") + sc.name
+                                              + juce::String::fromUTF8 ("' capturada: ")
+                                              + juce::String ((int) sc.steps.size())
+                                              + juce::String::fromUTF8 (" plugin(s)"),
+                                          juce::dontSendNotification);
+                }
+
+                delete aw;
+            }),
+            false);
+    }
+
+    void promptRenamePluginScene (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        auto* aw = new juce::AlertWindow (juce::String::fromUTF8 ("Renomear cena"),
+                                          juce::String::fromUTF8 ("Nome do botão da cena ") + juce::String (i + 1) + ":",
+                                          juce::AlertWindow::QuestionIcon);
+
+        aw->addTextEditor ("name", pluginScenes[(size_t) i].name, juce::String::fromUTF8 ("Nome da cena"), false);
+        aw->addButton (juce::String::fromUTF8 ("Salvar"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (juce::String::fromUTF8 ("Cancelar"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+        juce::Component::SafePointer<MainComponent> safe (this);
+        aw->enterModalState (true,
+            juce::ModalCallbackFunction::create ([safe, aw, i] (int result)
+            {
+                if (result == 1 && safe != nullptr && ! safe->pluginScenes[(size_t) i].steps.empty())
+                {
+                    auto& sc = safe->pluginScenes[(size_t) i];
+                    const auto typed = aw->getTextEditorContents ("name").trim();
+                    sc.name = typed.isNotEmpty() ? typed
+                                                 : (juce::String::fromUTF8 ("Cena ") + juce::String (i + 1));
+                    safe->saveScenesNow();
+                    safe->refreshSceneButtons();
+                }
+
+                delete aw;
+            }),
+            false);
+    }
+
+    void confirmClearPluginScene (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        const auto name = pluginScenes[(size_t) i].name.isNotEmpty()
+                              ? pluginScenes[(size_t) i].name
+                              : juce::String::fromUTF8 ("Cena ") + juce::String (i + 1);
+
+        juce::Component::SafePointer<MainComponent> safe (this);
+        juce::AlertWindow::showOkCancelBox (
+            juce::AlertWindow::QuestionIcon,
+            juce::String::fromUTF8 ("Limpar cena"),
+            juce::String::fromUTF8 ("Limpar a cena '") + name + juce::String::fromUTF8 ("'?\n"
+                                        "Só os estados guardados na cena são apagados; os plugins continuam como estão."),
+            juce::String::fromUTF8 ("Limpar"),
+            juce::String::fromUTF8 ("Cancelar"),
+            nullptr,
+            juce::ModalCallbackFunction::create ([safe, i] (int result)
+            {
+                if (safe == nullptr || result == 0)
+                    return;
+
+                safe->pluginScenes[(size_t) i] = {};
+                safe->saveScenesNow();
+                safe->refreshSceneButtons();
+            }));
+    }
+
+    void startSceneMidiLearn (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        sceneMidiLearn = i;
+        sceneMidiHeld.fill (false);
+        refreshSceneButtons();
+        status.setText (juce::String::fromUTF8 ("MIDI Learn — cena ") + juce::String (i + 1)
+                            + juce::String::fromUTF8 (": envie um CC ou Note On do controlador (clique direito no botão para cancelar)."),
+                        juce::dontSendNotification);
+    }
+
+    void cancelSceneMidiLearn()
+    {
+        if (sceneMidiLearn < 0)
+            return;
+
+        sceneMidiLearn = -1;
+        refreshSceneButtons();
+        status.setText (juce::String::fromUTF8 ("MIDI Learn cancelado."), juce::dontSendNotification);
+    }
+
+    void clearSceneMidiBinding (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        sceneMidiBindings[(size_t) i] = {};
+        settings.sceneMidi[i] = {};
+        settings.save();
+        sceneMidiHeld.fill (false);
+        refreshSceneButtons();
+        status.setText (juce::String::fromUTF8 ("Vínculo MIDI removido da cena ") + juce::String (i + 1),
+                        juce::dontSendNotification);
+    }
+
+    void bindSceneMidi (int i, const SceneMidiBinding& binding)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes) || ! binding.isValid())
+            return;
+
+        // Um mesmo CC/nota não dispara duas cenas: se já era de outro botão, passa para este.
+        for (int j = 0; j < kNumPluginScenes; ++j)
+        {
+            if (j == i)
+                continue;
+
+            if (sceneMidiBindings[(size_t) j].toString() == binding.toString())
+            {
+                sceneMidiBindings[(size_t) j] = {};
+                settings.sceneMidi[j] = {};
+            }
+        }
+
+        sceneMidiBindings[(size_t) i] = binding;
+        settings.sceneMidi[i] = binding.toString();
+        settings.save();
+        sceneMidiLearn = -1;
+        sceneMidiHeld.fill (false);
+        refreshSceneButtons();
+        mixer.flashScene (i);
+        status.setText (juce::String::fromUTF8 ("MIDI Learn — cena ") + juce::String (i + 1)
+                            + juce::String::fromUTF8 (" ligada a ") + binding.describe(),
+                        juce::dontSendNotification);
+    }
+
+    // Gatilhos MIDI das cenas. Retorna true se a mensagem era de alguma cena (consumida).
+    // CC: dispara ao passar de 64 e só rearma quando volta abaixo de 64.
+    // Note On (velocity > 0): dispara na nota.
+    bool handleSceneMidiTrigger (const juce::MidiMessage& msg)
+    {
+        bool matched = false;
+
+        if (msg.isController())
+        {
+            const int ch = msg.getChannel();
+            const int cc = msg.getControllerNumber();
+            const bool pressed = msg.getControllerValue() >= 64;
+
+            for (int i = 0; i < kNumPluginScenes; ++i)
+            {
+                const auto& b = sceneMidiBindings[(size_t) i];
+
+                if (b.type != SceneMidiBinding::Type::Cc || b.channel != ch || b.number != cc)
+                    continue;
+
+                matched = true;
+                const bool fire = pressed && ! sceneMidiHeld[(size_t) i];
+                sceneMidiHeld[(size_t) i] = pressed;
+
+                if (fire)
+                    triggerPluginScene (i);
+            }
+        }
+        else if (msg.isNoteOn())
+        {
+            const int ch = msg.getChannel();
+            const int note = msg.getNoteNumber();
+
+            for (int i = 0; i < kNumPluginScenes; ++i)
+            {
+                const auto& b = sceneMidiBindings[(size_t) i];
+
+                if (b.type != SceneMidiBinding::Type::Note || b.channel != ch || b.number != note)
+                    continue;
+
+                matched = true;
+                triggerPluginScene (i);
+            }
+        }
+
+        return matched;
     }
 
     String chainSignature()
@@ -4745,6 +5220,8 @@ private:
             }
         }
 
+        processScheduledPluginScenes (pos);   // cenas agendadas na timeline (pista MIDI)
+
         atualizarTimelineSeMudou();
         arrange.setPlayhead (pos);   // cabeça de reprodução
 
@@ -5025,29 +5502,140 @@ private:
         atualizarStatus();
     }
 
-    // Latência DECLARADA. NÃO compensa; NÃO mede volta USB real. (ms)
-    String latencyInfoString (AudioIODevice* dev) const
+    //==========================================================================
+    // Modo Latência / IEM (Fase 1 + loopback): tudo na message thread.
+    // A estimativa é declarada pelo driver + plugins; a real só com loopback.
+    //==========================================================================
+    void saveAudioDeviceState()
     {
-        if (dev == nullptr) return {};
-        const double sr = dev->getCurrentSampleRate();
-        if (sr <= 0.0) return {};
-        const int inLat  = dev->getInputLatencyInSamples();
-        const int outLat = dev->getOutputLatencyInSamples();
-        int pluginLatency = 0;
-        for (int i = 0; i < kNumChannels; ++i) pluginLatency += player.chainLatencySamples (i);
+        if (auto xml = deviceManager.createStateXml())
+            xml->writeTo (appDataDir().getChildFile ("audio.xml"));
+    }
 
-        // getInput/OutputLatency do JUCE (CoreAudio) já incluem o buffer → não somar de novo.
-        const int deviceTotal = inLat + outLat;
-        const int total = deviceTotal + pluginLatency;
-        const float ms = (float) total * 1000.0f / (float) sr;
+    // Xruns (falhas de buffer) do dispositivo atual; -1 = não suportado/não iniciado.
+    int readXRunCount() const
+    {
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+            return dev->getXRunCount();
 
-        String s = " | lat estimada ~" + String (ms, 1) + " ms (dispositivo " + String (deviceTotal)
-                 + " smp + plugins " + String (pluginLatency) + " smp)";
+        return -1;
+    }
 
-        if (player.getBypassAll())
-            s += " | " + TRANS ("BYPASS GERAL");
+    // O driver conta xruns de forma cumulativa desde a abertura do dispositivo;
+    // o rodapé mostra só os que ocorreram desde o último play (ou Zerar).
+    void resetXRunCounter()
+    {
+        const int n = readXRunCount();
+        xrunBaseline = n > 0 ? n : 0;
+    }
 
-        return s;
+    int currentXruns() const
+    {
+        const int n = readXRunCount();
+
+        if (n <= 0)
+            return 0;
+
+        return n >= xrunBaseline ? n - xrunBaseline : n;
+    }
+
+    void updateLatencyBar()
+    {
+        LatencyTools::LatencyInputs in;
+        auto* dev = deviceManager.getCurrentAudioDevice();
+
+        if (dev != nullptr)
+        {
+            in.sampleRate = dev->getCurrentSampleRate();
+            in.bufferSize = dev->getCurrentBufferSizeSamples();
+            in.inputLatencySamples = dev->getInputLatencyInSamples();
+            in.outputLatencySamples = dev->getOutputLatencyInSamples();
+            in.hasLiveInput = player.getSampleRate() > 0.0
+                               && dev->getActiveInputChannels().countNumberOfSetBits() > 0
+                               && dev->getActiveOutputChannels().countNumberOfSetBits() > 0;
+
+            // Calibração de loopback salva só vale para o dispositivo em que foi medida.
+            if (settings.loopbackDeviceName == dev->getName())
+                in.calibrationOffsetMs = settings.loopbackOffsetMs;
+        }
+
+        in.worstChainSamples = player.worstChainLatencySamples (&in.worstChainChannel);
+        in.processPluginsOnPlayback = player.getProcessPluginsOnPlayback();
+        in.bypassAll = player.getBypassAll();
+
+        latencyBar.update (LatencyTools::computeEstimate (in), currentXruns());
+    }
+
+    void applyBufferSizeChange (int newSamples)
+    {
+        auto setup = deviceManager.getAudioDeviceSetup();
+        setup.bufferSize = newSamples;
+        const String err = deviceManager.setAudioDeviceSetup (setup, true);
+
+        if (err.isNotEmpty())
+            setAlert (TRANS ("Não foi possível mudar o buffer:") + " " + err, Colour (0xff7a5a1f), 5000);
+        else
+            saveAudioDeviceState();
+
+        resetXRunCounter();   // o dispositivo reabriu: contador do driver recomeça
+        updateLatencyBar();
+    }
+
+    // Seletor rápido de buffer (32/64/128/256/512). Durante reprodução ou
+    // gravação pede confirmação: trocar no show pode causar falha de áudio.
+    void requestBufferSizeChange (int samples)
+    {
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+            if (dev->getCurrentBufferSizeSamples() == samples)
+                return;
+
+        if (player.isPlaying() || session.recording || recorder.isRecording())
+        {
+            auto opts = juce::MessageBoxOptions()
+                            .withIconType (juce::MessageBoxIconType::WarningIcon)
+                            .withTitle (TRANS ("Mudar buffer de áudio"))
+                            .withMessage (TRANS ("Trocar o buffer durante reprodução ou gravação pode causar falhas de áudio e não é recomendado durante o show. Continuar?"))
+                            .withButton (TRANS ("Mudar buffer"))
+                            .withButton (TRANS ("Cancelar"));
+
+            juce::Component::SafePointer<MainComponent> safeThis (this);
+
+            juce::AlertWindow::showAsync (opts, [safeThis, samples] (int result)
+            {
+                if (result == 1 && safeThis != nullptr)
+                    safeThis->applyBufferSizeChange (samples);
+            });
+
+            updateLatencyBar();   // combo volta a mostrar o buffer atual enquanto decide
+            return;
+        }
+
+        applyBufferSizeChange (samples);
+    }
+
+    // Teste de loopback (Fase 2): diálogo próprio; calibração salva em settings.xml.
+    void showLatencyMeasureDialog()
+    {
+        if (deviceManager.getCurrentAudioDevice() == nullptr)
+        {
+            setAlert (TRANS ("Abra um dispositivo de áudio antes de medir a latência."), Colour (0xff7a5a1f), 4000);
+            return;
+        }
+
+        auto* content = new LoopbackDialogComponent (player, deviceManager, settings);
+        content->onCalibrationChanged = [this] { settings.save(); updateLatencyBar(); };
+        content->isBusy = [this] { return player.isPlaying() || session.recording || recorder.isRecording(); };
+        content->setSize (580, 430);
+
+        juce::DialogWindow::LaunchOptions opts;
+        opts.dialogTitle = juce::String::fromUTF8 ("Medir latência (loopback)");
+        opts.content.setOwned (content);
+        opts.componentToCentreAround = this;
+        opts.dialogBackgroundColour = MixerTheme::panel;
+        opts.escapeKeyTriggersCloseButton = true;
+        opts.useNativeTitleBar = false;
+        opts.resizable = false;
+        extraDialogs.push_back (opts.launchAsync());
     }
 
     // CPU (% do processo) + memória (app e Mac), amostrados no timer (~1 s)
@@ -5190,6 +5778,9 @@ private:
             lastCpuMemText = rightText;
             cpuMemLabel.setText (rightText, dontSendNotification);
         }
+
+        // Rodapé de latência/IEM: estimativa por caminho + xruns desde o último play.
+        updateLatencyBar();
     }
 
     void escolherPastaDeGravacao()
@@ -5240,6 +5831,8 @@ private:
             const double startSec = arrange.getPlayhead();
             player.seekSeconds (startSec);
             playheadBeforeStart = startSec;   // PARAR volta exatamente aqui
+            armSceneSchedule (startSec);      // cenas agendadas: primeira cena no ponto de partida dispara
+            resetXRunCounter();               // xruns exibidos = só os deste play
 
             auto erro = player.play();
 
@@ -5713,6 +6306,14 @@ private:
     int midiLearnChannel = 0;     // 0=all 1..16
     std::map<int,int> midiCcToParam;   // (canal*128+controller) -> paramId
 
+    // Cenas de plugins (4 botões no topo do Mixer): estados no scenes.xml do
+    // projeto; vínculo MIDI de cada botão nas Configurações (global).
+    std::array<PluginScene, kNumPluginScenes> pluginScenes;
+    std::array<SceneMidiBinding, kNumPluginScenes> sceneMidiBindings;
+    std::array<bool, kNumPluginScenes> sceneMidiHeld {};   // estado "pressionado" do CC (borda)
+    int sceneMidiLearn = -1;   // botão aguardando CC/Note On (-1 = nenhum)
+    SceneScheduleState sceneSchedule;   // agendador das cenas na timeline (transporte)
+
     static int midiCcKey (int channel, int cc)
     {
         const int ch = juce::jlimit (1, 16, channel);
@@ -5826,6 +6427,35 @@ private:
 
     void handleMidiMessageOnMessageThread (const juce::MidiMessage& msg, const juce::String& sourceId = {})
     {
+        // MIDI Learn das cenas: a próxima mensagem CC ou Note On vira o gatilho do botão.
+        if (sceneMidiLearn >= 0 && sceneMidiLearn < kNumPluginScenes)
+        {
+            SceneMidiBinding b;
+
+            if (msg.isController())
+            {
+                b.type = SceneMidiBinding::Type::Cc;
+                b.channel = msg.getChannel();
+                b.number = msg.getControllerNumber();
+            }
+            else if (msg.isNoteOn())
+            {
+                b.type = SceneMidiBinding::Type::Note;
+                b.channel = msg.getChannel();
+                b.number = msg.getNoteNumber();
+            }
+
+            if (b.isValid())
+                bindSceneMidi (sceneMidiLearn, b);
+
+            return;   // em Learn, a mensagem não dispara mais nada
+        }
+
+        // Gatilhos das cenas (CC / Note On aprendidos). Com um editor de mensagens
+        // "Ouvindo", deixa a mensagem ir para ele.
+        if (! midiLearnHub.isListening() && handleSceneMidiTrigger (msg))
+            return;
+
         midiLearnHub.deliver (msg);   // janelas "Aprender" (mensagens de envio)
         recordIncomingMidiMessage (msg, sourceId);
         routeIncomingMidiThru (sourceId, msg);
@@ -5898,6 +6528,7 @@ private:
 
         configurarMetronomo();   // clique interno (sem track/clipe)
         loadChainsForCurrentProject();   // chains.xml da pasta do .rpp (ou global)
+        loadScenesForCurrentProject();   // scenes.xml (cenas de plugins) da pasta do .rpp (ou global)
         lastTrackStateSignature = timelineTrackSignature();   // evita marcar alteração logo após importar
         projectDirty = true;   // importado do Reaper: ainda não salvo como `.mr18`
 
@@ -6062,6 +6693,7 @@ private:
         settings.save();
         discardAutosave();   // salvou: não há mais o que recuperar
         saveChainsNow();     // chains.xml dentro da pasta do projeto
+        saveScenesNow();     // scenes.xml (cenas de plugins) junto do chains.xml
         return true;
     }
 
@@ -6265,6 +6897,7 @@ private:
 
         configurarMetronomo();   // clique interno (sem track/clipe)
         loadChainsForCurrentProject();   // chains.xml da pasta do projeto aberto (ou global)
+        loadScenesForCurrentProject();   // scenes.xml (cenas de plugins) do projeto aberto
         lastTrackStateSignature = timelineTrackSignature();   // não re-marca dirty pelo change pendente
 
         projectDirty = recoveredFromBackup;   // recuperado do backup = precisa salvar de novo
@@ -6386,6 +7019,7 @@ private:
             d.midiThru = t.midiThru;
             d.midiInputAllSources = t.midiInputAllSources;
             d.midiSendMessages = t.midiSendMessages;
+            d.sceneTriggers = t.sceneTriggers;
             session.trackDefs.push_back (d);
         }
 
@@ -6448,6 +7082,7 @@ private:
             t.midiThru = s.midiThru;
             t.midiInputAllSources = s.midiInputAllSources;
             t.midiSendMessages = s.midiSendMessages;
+            t.sceneTriggers = s.sceneTriggers;
         }
 
         // Profundidade p/ export .rpp quando há pastas nativas (importado preserva a sua).
@@ -7602,6 +8237,8 @@ private:
 
         player.seekSeconds (start);
         arrange.setPlayhead (start);
+        armSceneSchedule (start);   // cena agendada exatamente no início da região dispara
+        resetXRunCounter();
 
         auto err = player.play();
 
@@ -7787,6 +8424,7 @@ private:
         addUsed (projectData, settings.metronomeSoundPath);
         addUsedMediaPath (used, currentProjectFile);
         addUsedMediaPath (used, folder.getChildFile ("chains.xml"));
+        addUsedMediaPath (used, folder.getChildFile ("scenes.xml"));   // cenas de plugins do projeto
 
         // Mídia referenciada por estados de desfazer/refazer: apagar quebraria o undo.
         for (const auto& st : undoStack)
@@ -7875,6 +8513,8 @@ private:
             if (f.hasFileExtension ("mr18"))
                 continue;
             if (f == folder.getChildFile ("chains.xml"))
+                continue;
+            if (f == folder.getChildFile ("scenes.xml"))
                 continue;
             if (f == folder.getChildFile ("settings.xml"))
                 continue;
@@ -9741,6 +10381,19 @@ private:
             session.playing = false;
     }
 
+    // PÂNICO (kit de palco, botão /show): para reprodução/gravação e liga o
+    // bypass geral. O bypass geral pausa o processamento de plugins (sinal
+    // seco) — interrompe na hora feedback, gates e amps pesados. A mesa MR18
+    // não é alterada; o botão Pânico do painel de plugins fica sincronizado.
+    void remotePanic()
+    {
+        remoteStop();
+        player.setBypassAll (true);
+        session.sendChangeMessage();   // redesenha painéis (botão Pânico) + latência
+        setAlert (juce::String::fromUTF8 ("PÂNICO: show parado e bypass geral ligado (sinal seco)."),
+                  Colour (0xffEF4444), 6000);
+    }
+
     // Copiar/colar cadeia de plugins entre canais (snapshot com estados das instâncias).
     Player::ChainSnapshot copiedChain;
     bool hasCopiedChain = false;
@@ -10256,6 +10909,7 @@ private:
         serverCallbacks.recordRegion = [this] (int index) { remoteRecordRegion (index); };
         serverCallbacks.startSequence = [this] (bool record) { remoteStartSequence (record); };
         serverCallbacks.stop = [this] { remoteStop(); };
+        serverCallbacks.panic = [this] { remotePanic(); };
         serverCallbacks.moveRegion = [this] (int from, int to) { moveModoShowItem (from, to); };
         serverCallbacks.setOrder = [this] (const std::vector<int>& order) { setModoShowOrder (order); };
         serverCallbacks.setMonitorBus = [this] (const juce::String& instanceId, int bus) -> bool
@@ -10759,6 +11413,8 @@ private:
 
         player.seekSeconds (recStartSec);
         player.pause();
+        armSceneSchedule (recStartSec);   // cenas agendadas também disparam durante a gravação MIDI
+        resetXRunCounter();
         const juce::String err = player.play();
         (void) err;
 
@@ -10989,6 +11645,7 @@ private:
         // OVERDUB: iniciar timeline na posição do playhead enquanto grava; session.playing p/ playhead andar
         session.playing = true;
         player.pause();                 // reset `playing=false` p/ garantir play depois
+        resetXRunCounter();             // gravação começa um novo relógio de xruns
         const String err = player.play();   // `Player::playing=true`; `timelineMode`
         (void) err;
 
@@ -10997,6 +11654,7 @@ private:
 
         // GARANTE playing após recorder.start + NÃO voltar ao início: re-seek EXATO + playing sem re-seek
         player.seekSeconds (recStartSec);
+        armSceneSchedule (recStartSec);   // cenas agendadas disparam durante a gravação
         const String resumeErr = player.resumeNoSeek();   // SEM re-seek: mantém a posição exata; `nOut`,`nCh`,`nOut`,`kOutput*`,`nOut`,`kNumChannels`,`kNumInputChannels`,`kInputOff`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`,`nOut`.
 
         if (result.failed() || resumeErr.isNotEmpty())
@@ -12816,6 +13474,7 @@ private:
         syncProjectFromTrackDefs();
         arrange.setProject (projectData);
         player.loadProject (projectData);
+        loadScenesForCurrentProject();   // sem pasta de projeto: cenas globais (ou vazias)
         session.sendChangeMessage();
     }
 
@@ -12937,6 +13596,8 @@ private:
     std::array<bool, kNumMuteGroups> muteGroupActive {};
     std::unique_ptr<MuteGroupEditor> muteGroupEditor;
     Label status, cpuMemLabel, timeLabel, alertBanner, transportInfoLabel;
+    LatencyBar latencyBar;   // Modo Latência / IEM (rodapé, visível em Gravação e Mixer)
+    int xrunBaseline = 0;    // contagem do driver no último play/Zerar
     StatusChipComponent usbChip, netChip;
     MarqueeRegionNameComponent regionNameLabel;   // região rolante, nome grande
     juce::Label projectNameLabel;                   // projeto, linha 4, fonte 24

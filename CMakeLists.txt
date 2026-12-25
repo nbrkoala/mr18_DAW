@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MR18Daw VERSION 0.8.6)
+project(MR18Daw VERSION 0.8.8)
 
 if (APPLE)
     enable_language(OBJCXX)
@@ -58,6 +58,10 @@ target_sources(MR18Daw PRIVATE
     Source/MixerTheme.h
     Source/MixerWidgets.h
     Source/MixerInspector.h
+    Source/PluginScenes.h
+    Source/LatencyTools.h
+    Source/LatencyBar.h
+    Source/LoopbackDialog.h
     Source/MixerWebPanel.h
     Source/ChannelPanel.h
     Source/PluginsPanel.h
@@ -252,4 +256,14 @@ if (MR18_BUILD_TESTS)
     target_include_directories(MixerMathTests PRIVATE Source)
     target_link_libraries(MixerMathTests PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_gui_basics)
     add_test(NAME MixerMathTests COMMAND MixerMathTests)
+
+    add_executable(PluginSceneTests tests/PluginSceneTests.cpp)
+    target_include_directories(PluginSceneTests PRIVATE Source)
+    target_link_libraries(PluginSceneTests PRIVATE juce::juce_core)
+    add_test(NAME PluginSceneTests COMMAND PluginSceneTests)
+
+    add_executable(LatencyToolsTests tests/LatencyToolsTests.cpp)
+    target_include_directories(LatencyToolsTests PRIVATE Source)
+    target_link_libraries(LatencyToolsTests PRIVATE juce::juce_core)
+    add_test(NAME LatencyToolsTests COMMAND LatencyToolsTests)
 endif()

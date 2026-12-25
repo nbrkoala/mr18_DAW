@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Session.h"
+#include "PluginScenes.h"
 
 inline File appDataDir()
 {
@@ -37,6 +38,13 @@ struct AppSettings
     double arrangeZoomPps = 0.0;       // zoom horizontal da timeline (0 = padrão)
     bool remoteShowFirewallConfigured = false; // macOS Application Firewall: autorização única p/ Modo Show remoto
     String shortcuts;                  // atalhos personalizados: "id=descrição;id=descrição"
+    String sceneMidi[kNumPluginScenes]; // vínculo MIDI dos botões de cena: "cc:canal:cc" / "note:canal:nota"
+
+    // Modo Latência / IEM: calibração do teste de loopback, por dispositivo.
+    // offset = medido (ida e volta) - estimado pelo driver; aplicado ao caminho ao vivo.
+    String loopbackDeviceName;
+    double loopbackOffsetMs = 0.0;
+    double loopbackMeasuredMs = 0.0;
 
     static File file() { return appDataDir().getChildFile ("settings.xml"); }
 
@@ -76,6 +84,13 @@ struct AppSettings
             arrangeZoomPps = xml->getDoubleAttribute ("arrangeZoomPps", 0.0);
             remoteShowFirewallConfigured = xml->getBoolAttribute ("remoteShowFirewallConfigured", false);
             shortcuts = xml->getStringAttribute ("shortcuts");
+
+            for (int i = 0; i < kNumPluginScenes; ++i)
+                sceneMidi[i] = xml->getStringAttribute ("sceneMidi" + String (i));
+
+            loopbackDeviceName = xml->getStringAttribute ("loopbackDeviceName");
+            loopbackOffsetMs = xml->getDoubleAttribute ("loopbackOffsetMs", 0.0);
+            loopbackMeasuredMs = xml->getDoubleAttribute ("loopbackMeasuredMs", 0.0);
         }
 
         if (recordingsFolder == File())
@@ -110,6 +125,13 @@ struct AppSettings
         x.setAttribute ("arrangeZoomPps", arrangeZoomPps);
         x.setAttribute ("remoteShowFirewallConfigured", remoteShowFirewallConfigured ? 1 : 0);
         x.setAttribute ("shortcuts", shortcuts);
+
+        for (int i = 0; i < kNumPluginScenes; ++i)
+            x.setAttribute ("sceneMidi" + String (i), sceneMidi[i]);
+
+        x.setAttribute ("loopbackDeviceName", loopbackDeviceName);
+        x.setAttribute ("loopbackOffsetMs", loopbackOffsetMs);
+        x.setAttribute ("loopbackMeasuredMs", loopbackMeasuredMs);
 
         // Escrita atômica (temp + rename na mesma pasta): crash no meio não
         // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).

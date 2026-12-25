@@ -8,7 +8,7 @@
 #include "Player.h"
 
 // ============================================================================
-// Aba MIXER: top bar (abas, transporte, globais, exportação) + strips
+// Aba MIXER: top bar (abas, transporte, globais, cenas de plugins) + strips
 // (16 mono, AUX estéreo e MASTER fixo).
 //
 // Thread-safety:
@@ -62,9 +62,8 @@ public:
 
         topBar.onMonoChanged = [this] (bool on) { player.setMasterMono (on); };
 
-        topBar.onExportStems = [this] { if (onExportStems) onExportStems(); };
-        topBar.onExportCakewalk = [this] { if (onExportCakewalk) onExportCakewalk(); };
-        topBar.onExportRpp = [this] { if (onExportRpp) onExportRpp(); };
+        topBar.onSceneClicked = [this] (int i) { if (onSceneClicked) onSceneClicked (i); };
+        topBar.onSceneMenu = [this] (int i) { if (onSceneMenu) onSceneMenu (i); };
 
         addAndMakeVisible (topBar);
 
@@ -119,8 +118,15 @@ public:
     std::function<void (int tab)> onTabSelected;
     std::function<void()> onPlay, onStop;
     std::function<void (int ch, bool armed)> onArmChanged;
-    std::function<void()> onExportStems, onExportCakewalk, onExportRpp;
+    std::function<void (int)> onSceneClicked, onSceneMenu;   // cenas de plugins (topo do Mixer)
     std::function<double()> getBpm;
+
+    void setScene (int i, const juce::String& label, const juce::String& tooltip, bool filled)
+    {
+        topBar.setScene (i, label, tooltip, filled);
+    }
+
+    void flashScene (int i) { topBar.flashScene (i); }
 
     void setIp (const juce::String& ip) { pendingIp = ip; }
 
@@ -265,6 +271,12 @@ public:
         if (! showing)
             return;
 
+        // Badges de latência dos plugins (~3 Hz): o slot pode ficar pronto
+        // depois do refresh do Session; ler getLatencySamples é barato.
+        if (++uiTick % 10 == 0)
+            for (auto* st : channelStrips)
+                st->refreshSlotLatencies();
+
         const double pos = player.getPositionSeconds();
         const double bpm = getBpm ? getBpm() : 120.0;
         topBar.setClock (pos, bpm);
@@ -307,6 +319,7 @@ private:
     Player& player;
 
     int activeTab = 0;
+    int uiTick = 0;
     int lastInspectorSelected = -1;
     juce::String pendingIp;
 

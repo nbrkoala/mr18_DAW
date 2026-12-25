@@ -18,6 +18,7 @@ public:
         std::function<void (int)> recordRegion;
         std::function<void (bool)> startSequence;   // false=tocar todas, true=gravar todas
         std::function<void()> stop;
+        std::function<void()> panic;                // PÂNICO: para tudo + bypass geral (som seguro)
         std::function<void (int, int)> moveRegion;                 // from,to
         std::function<void (const std::vector<int>&)> setOrder;    // order
 
@@ -594,6 +595,23 @@ private:
             return;
         }
 
+        if (req.method == "POST" && req.path == "/api/show/panic")
+        {
+            callOnMessageThread ([this]() -> juce::var
+                                 {
+                                     if (callbacks.panic) callbacks.panic();
+                                     return {};
+                                 });
+            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            return;
+        }
+
+        if (req.method == "GET" && req.path == "/manifest.json")
+        {
+            writeResponse (client, 200, "application/manifest+json; charset=utf-8", manifestJson(), {}, true);
+            return;
+        }
+
         if (req.method == "POST" && req.path == "/api/show/move")
         {
             const int from = queryIndexParam (req, "from");
@@ -948,6 +966,39 @@ private:
         }
     }
 
+    // Manifest PWA: permite "Adicionar à Tela de Início" no iOS/Android para o
+    // Modo Show ficar em tela cheia (kit de palco). Ícone inline (SVG data URI)
+    // para não depender de arquivos externos.
+    static juce::String manifestJson()
+    {
+        static const char* kIconSvg =
+            "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E"
+            "%3Crect width='192' height='192' rx='32' fill='%2312151B'/%3E"
+            "%3Crect x='24' y='128' width='28' height='40' rx='4' fill='%2338BDF8'/%3E"
+            "%3Crect x='64' y='96' width='28' height='72' rx='4' fill='%2338BDF8'/%3E"
+            "%3Crect x='104' y='64' width='28' height='104' rx='4' fill='%2322C55E'/%3E"
+            "%3Crect x='144' y='40' width='28' height='128' rx='4' fill='%2338BDF8'/%3E"
+            "%3C/svg%3E";
+
+        juce::String s;
+        s << "{\n"
+          << "  \"name\": \"MR18 DAW - Modo Show\",\n"
+          << "  \"short_name\": \"MR18 Show\",\n"
+          << "  \"description\": \"Controle remoto do Modo Show e monitoracao in-ear da MR18.\",\n"
+          << "  \"start_url\": \"/show\",\n"
+          << "  \"scope\": \"/\",\n"
+          << "  \"display\": \"standalone\",\n"
+          << "  \"orientation\": \"any\",\n"
+          << "  \"background_color\": \"#12151B\",\n"
+          << "  \"theme_color\": \"#12151B\",\n"
+          << "  \"lang\": \"pt-BR\",\n"
+          << "  \"icons\": [\n"
+          << "    { \"src\": \"" << kIconSvg << "\", \"sizes\": \"192x192\", \"type\": \"image/svg+xml\", \"purpose\": \"any maskable\" }\n"
+          << "  ]\n"
+          << "}\n";
+        return s;
+    }
+
     static juce::String mobilePage()
     {
         // fromUTF8: o literal tem acentos em UTF-8; o construtor juce::String(const char*)
@@ -957,6 +1008,11 @@ private:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#12151B">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
 <title>Modo Show</title>
 <style>
 :root{color-scheme:dark;--bg:#12151B;--panel:#181C24;--fg:#E6EDF3;--muted:#94A3B8;--accent:#38BDF8;--rec:#EF4444;--ok:#22C55E}
@@ -999,6 +1055,13 @@ li.next{border:2px solid #d9a441;background:#332e1d}
 #nowNext{display:none;font-size:16px;font-weight:700;line-height:1.35;margin-top:8px;padding:10px;border-radius:8px;background:#1d3325;border:2px solid var(--ok);color:#b7f4cd}
 #nowNext.show{display:block}
 #nowNext .nxt{display:block;color:#ffd27a;font-size:14px;margin-top:2px}
+#panicRow{display:flex;gap:8px;align-items:center;margin-top:8px}
+#panic{flex:1;background:var(--rec);color:#fff;font-weight:700;letter-spacing:.5px;border:2px solid #7f1d1d}
+#panic.armed{background:#fff;color:var(--rec);animation:panicPulse .5s ease-in-out infinite alternate}
+@keyframes panicPulse{from{box-shadow:0 0 0 0 rgba(239,68,68,.9)}to{box-shadow:0 0 0 8px rgba(239,68,68,0)}}
+#panicHint{font-size:11px;color:var(--muted);flex:none;max-width:38%;line-height:1.25}
+#wakeDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#33424b;margin-left:6px;vertical-align:middle}
+#wakeDot.on{background:var(--ok)}
 #showClockRow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px;padding:6px 8px;background:var(--panel);border:1px solid #2C3442;border-radius:8px;font-size:13px;color:#FBBF24}
 #showClockRow span{font-variant-numeric:tabular-nums}
 #showClockRow button{margin-left:auto;min-height:30px;padding:4px 12px;font-size:13px}
@@ -1080,6 +1143,10 @@ button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{ou
 </div>
 <div id="project" hidden></div>
 <div id="status" hidden>Carregando...</div>
+<div id="panicRow">
+<button id="panic" type="button" onclick="panicTap()">PÂNICO — Parar tudo</button>
+<span id="panicHint">Toque 2x: para o show + bypass geral (sinal seco)<span id="wakeDot" title="Wake Lock ativo: a tela não apaga durante o show"></span></span>
+</div>
 </header>
 <div id="layout" class="mode-monitor-only">
 <section id="showPane">
@@ -1375,10 +1442,41 @@ async function playPos(pos){if(active){await stopAll();return;}selected=pos;cons
 async function recPos(pos){if(active){await stopAll();return;}selected=pos;const ri=order[pos];if(ri===undefined)return;active=true;await api('/api/show/record',{index:ri});}
 async function act(kind){if(active||kind==='stop'){await stopAll();return;}if(kind==='play'){active=true;await api('/api/show/play-all',{});}else if(kind==='record'){active=true;await api('/api/show/record-all',{});}}
 // Um clique em Tocar/Gravar inicia; o próximo clique em QUALQUER parte para.
-document.body.addEventListener('click',async e=>{if(!active||organizing)return;if(e.target&&e.target.closest&&(e.target.closest('#onboarding')||e.target.closest('#modeBar')))return;e.preventDefault();e.stopPropagation();await stopAll();},true);
+// (#panicRow é excluído: o pânico tem fluxo próprio de confirmação.)
+document.body.addEventListener('click',async e=>{if(!active||organizing)return;if(e.target&&e.target.closest&&(e.target.closest('#onboarding')||e.target.closest('#modeBar')||e.target.closest('#panicRow')))return;e.preventDefault();e.stopPropagation();await stopAll();},true);
 function leaveRemoteInstance(){try{const url='/api/leave?instance='+encodeURIComponent(instanceId)+'&remoteSession='+encodeURIComponent(window.__REMOTE_SESSION__||'');if(navigator.sendBeacon){navigator.sendBeacon(url);}else{fetch(url,{method:'POST',keepalive:true}).catch(()=>{});}}catch(e){}}
 window.addEventListener('pagehide',leaveRemoteInstance);
-renderMode();load();setInterval(load,1000);
+// --- Kit de palco: PÂNICO (2 toques) + Wake Lock ---
+let panicArmedUntil=0,panicTimer=null;
+function setPanicLabel(text,armed){const btn=document.getElementById('panic');if(!btn)return;btn.textContent=text;btn.classList.toggle('armed',!!armed);}
+async function panicTap(){
+ const now=Date.now();
+ if(now>panicArmedUntil){
+  panicArmedUntil=now+3000;
+  setPanicLabel('CONFIRMAR PÂNICO?',true);
+  clearTimeout(panicTimer);
+  panicTimer=setTimeout(()=>{panicArmedUntil=0;setPanicLabel('PÂNICO — Parar tudo',false);},3000);
+  return;
+ }
+ panicArmedUntil=0;clearTimeout(panicTimer);
+ setPanicLabel('PÂNICO acionado…',false);
+ active=false;
+ try{await api('/api/show/panic',{});}catch(e){setPanicLabel('PÂNICO — Parar tudo',false);showRemoteError(e);return;}
+ const st=document.getElementById('status');if(st)st.textContent='PÂNICO: show parado e bypass geral ligado (sinal seco).';
+ await load();
+}
+let wakeLockSentinel=null;
+function setWakeDot(on){const d=document.getElementById('wakeDot');if(d)d.className=on?'on':'';}
+async function acquireWakeLock(){
+ if(!('wakeLock' in navigator)){setWakeDot(false);return;}
+ try{
+  wakeLockSentinel=await navigator.wakeLock.request('screen');
+  wakeLockSentinel.addEventListener('release',()=>{wakeLockSentinel=null;setWakeDot(false);});
+  setWakeDot(true);
+ }catch(e){setWakeDot(false);}
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')acquireWakeLock();});
+renderMode();load();setInterval(load,1000);acquireWakeLock();
 </script>
 </body>
 </html>")HTML");

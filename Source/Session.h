@@ -70,6 +70,9 @@ public:
         // Cada mensagem tem type, channel, data1, data2, etc. (como Project::MidiEvent).
         std::vector<Project::MidiEvent> midiSendMessages;
 
+        // Cenas de plugins agendadas na timeline (pista MIDI): disparam quando o playhead passa.
+        std::vector<PluginSceneTrigger> sceneTriggers;
+
         File takeFile;          // WAV da última gravação desta faixa
 
         // Nome do arquivo gravado (vazio se a entrada estiver OFF).

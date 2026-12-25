@@ -432,6 +432,10 @@ public:
     // Clique direito na timeline sobre faixa MIDI: action 1=adicionar no playhead,
     // 2=editar no playhead, 3=apagar no playhead, 4=abrir editor completo.
     std::function<void (int trackIndex, double atSec, int action)> onMidiSendRequest;
+    // Cenas de plugins agendadas na pista MIDI (clique direito na timeline).
+    // Devolvem o nome curto da cena e se ela está capturada (não vazia).
+    std::function<juce::String (int scene)> getPluginSceneLabel;
+    std::function<bool (int scene)> isPluginSceneAvailable;
     std::function<void (int)> onHeaderWidthChanged;  // largura do cabeçalho -> salvar nas Configurações
     std::function<void (int)> onRegionPlayRequested;   // duplo clique na sidebar: tocar só a região
     // Drop sobre a timeline: Main abre o diálogo de importação (escolha do
@@ -634,6 +638,12 @@ public:
     void showClipContextMenu (int clipIdx, const juce::MouseEvent& e);
     void normalizeClipPeak (int clipIdx, double targetDb = -0.1);
     void showMidiSendMenu (int trackIndex, const juce::MouseEvent& e);   // right-click em faixa MIDI na timeline
+    // Cenas de plugins agendadas na timeline (pista MIDI): marcar, remover e sincronizar p/ o projeto.
+    void addSceneTriggerAt (int trackIndex, double timeSec, int scene);
+    void removeSceneTriggerAt (int trackIndex, int index);
+    int  sceneTriggerNear (int trackIndex, double canvasX, int tolerancePx = 8) const;
+    void syncSceneTriggersToData (int trackIndex);
+    juce::String sceneTriggerText (int scene) const;
     void relinkClipFromDialog (int clipIdx);   // escolhe arquivo p/ clipe ausente
     void notifyProjectChanged();
     void beginEditGesture();   // snapshot de undo uma vez por gesto da timeline
@@ -3692,6 +3702,95 @@ inline void ArrangeView::deleteSelectedTracks()
     rebuildHeaders(); rebuildBars(); updateCanvasSizes(); session.sendChangeMessage();
 }
 
+inline juce::String ArrangeView::sceneTriggerText (int scene) const
+{
+    juce::String label = juce::String ("C") + juce::String (scene + 1);
+
+    if (getPluginSceneLabel)
+    {
+        const auto name = getPluginSceneLabel (scene);
+
+        if (name.isNotEmpty())
+            label << " " << name;
+    }
+
+    return label;
+}
+
+inline int ArrangeView::sceneTriggerNear (int trackIndex, double canvasX, int tolerancePx) const
+{
+    if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
+        return -1;
+
+    const auto& list = session.trackDefs[(size_t) trackIndex].sceneTriggers;
+
+    int best = -1;
+    double bestDist = (double) tolerancePx + 1.0;
+
+    for (int i = 0; i < (int) list.size(); ++i)
+    {
+        const double d = std::abs (xForSec (list[(size_t) i].timeSec) - canvasX);
+
+        if (d <= (double) tolerancePx && d < bestDist)
+        {
+            bestDist = d;
+            best = i;
+        }
+    }
+
+    return best;
+}
+
+inline void ArrangeView::syncSceneTriggersToData (int trackIndex)
+{
+    if (isPositiveAndBelow (trackIndex, (int) data.tracks.size())
+        && isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
+        data.tracks[(size_t) trackIndex].sceneTriggers = session.trackDefs[(size_t) trackIndex].sceneTriggers;
+}
+
+inline void ArrangeView::addSceneTriggerAt (int trackIndex, double timeSec, int scene)
+{
+    if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size())
+        || ! isPositiveAndBelow (scene, kNumPluginScenes))
+        return;
+
+    const double t = juce::jmax (0.0, std::round (timeSec * 1000.0) / 1000.0);
+    auto& list = session.trackDefs[(size_t) trackIndex].sceneTriggers;
+
+    for (const auto& existing : list)
+        if (existing.scene == scene && std::abs (existing.timeSec - t) < 0.001)
+            return;   // já existe neste ponto
+
+    if (onBeforeEdit) onBeforeEdit();   // undo
+
+    list.push_back ({ t, scene });
+    std::stable_sort (list.begin(), list.end(),
+                      [] (const PluginSceneTrigger& a, const PluginSceneTrigger& b)
+                      { return a.timeSec < b.timeSec; });
+
+    syncSceneTriggersToData (trackIndex);
+    session.sendChangeMessage();
+    timelineCanvas.repaint();
+}
+
+inline void ArrangeView::removeSceneTriggerAt (int trackIndex, int index)
+{
+    if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
+        return;
+
+    auto& list = session.trackDefs[(size_t) trackIndex].sceneTriggers;
+
+    if (! isPositiveAndBelow (index, (int) list.size()))
+        return;
+
+    if (onBeforeEdit) onBeforeEdit();   // undo
+
+    list.erase (list.begin() + index);
+    syncSceneTriggersToData (trackIndex);
+    session.sendChangeMessage();
+    timelineCanvas.repaint();
+}
+
 inline void ArrangeView::showMidiSendMenu (int trackIndex, const juce::MouseEvent& e)
 {
     if (! isPositiveAndBelow (trackIndex, (int) session.trackDefs.size()))
@@ -3702,6 +3801,8 @@ inline void ArrangeView::showMidiSendMenu (int trackIndex, const juce::MouseEven
         return;
 
     const double atSec = getPlayhead();
+    const double clickSec = secForX (e.position.x);   // ponto clicado na timeline (p/ agendar cenas)
+    const int nearTrigger = sceneTriggerNear (trackIndex, e.position.x);
 
     int countAtPlayhead = 0;
     for (const auto& m : td.midiSendMessages)
@@ -3727,8 +3828,41 @@ inline void ArrangeView::showMidiSendMenu (int trackIndex, const juce::MouseEven
     m.addSeparator();
     m.addItem (4, juce::String::fromUTF8 ("Abrir editor de mensagens..."));
 
-    m.showMenuAsync (opts, [this, trackIndex, atSec] (int result)
+    // Cenas de plugins: agendar neste ponto da timeline; o playhead dispara ao passar.
+    m.addSeparator();
+    m.addSectionHeader (juce::String::fromUTF8 ("Cenas de plugins  @ ") + formatTimeSec (clickSec));
+
+    for (int s = 0; s < kNumPluginScenes; ++s)
     {
+        const bool available = isPluginSceneAvailable && isPluginSceneAvailable (s);
+        juce::String label = sceneTriggerText (s);
+
+        if (! available)
+            label << juce::String::fromUTF8 (" (vazia)");
+
+        m.addItem (200 + s, juce::String::fromUTF8 ("Agendar ") + label, available);
+    }
+
+    if (nearTrigger >= 0)
+    {
+        const auto& trig = td.sceneTriggers[(size_t) nearTrigger];
+        m.addItem (220, juce::String::fromUTF8 ("Remover cena agendada aqui: ") + sceneTriggerText (trig.scene));
+    }
+
+    m.showMenuAsync (opts, [this, trackIndex, atSec, clickSec, nearTrigger] (int result)
+    {
+        if (result >= 200 && result < 200 + kNumPluginScenes)
+        {
+            addSceneTriggerAt (trackIndex, clickSec, result - 200);
+            return;
+        }
+
+        if (result == 220)
+        {
+            removeSceneTriggerAt (trackIndex, nearTrigger);
+            return;
+        }
+
         if (result > 0 && onMidiSendRequest)
             onMidiSendRequest (trackIndex, atSec, result);
     });
@@ -5184,6 +5318,54 @@ inline void ArrangeView::paintTimeline (juce::Graphics& g)
             g.setFont (juce::Font (10.0f, juce::Font::bold));
             g.drawText (c.name, r.withHeight (titleH).reduced (4, 0),
                         juce::Justification::centredLeft, true);
+        }
+    }
+
+    // Cenas de plugins agendadas nas pistas MIDI: linha vertical + etiqueta no
+    // ponto onde o playhead dispara a cena (clique direito no ponto remove).
+    for (size_t ti = 0; ti < session.trackDefs.size(); ++ti)
+    {
+        const auto& td = session.trackDefs[ti];
+
+        if (! td.isMidi || td.sceneTriggers.empty())
+            continue;
+
+        const int cy = trackY ((int) ti);
+        const int th = trackHeight (ti);
+
+        if (th <= 0)
+            continue;
+
+        for (const auto& trig : td.sceneTriggers)
+        {
+            if (trig.timeSec < t0 - 0.5 || trig.timeSec > t1 + 0.5)
+                continue;
+
+            const double xd = xForSec (trig.timeSec);
+
+            if (xd < (double) vx - 2.0 || xd > (double) (vx + vw) + 2.0)
+                continue;
+
+            const int x = (int) xd;
+
+            g.setColour (juce::Colour (0xff38BDF8));
+            g.drawVerticalLine (x, (float) (cy + 2), (float) (cy + th - 2));
+
+            juce::String label = sceneTriggerText (trig.scene);
+
+            if (label.length() > 16)
+                label = label.substring (0, 15) + juce::String::fromUTF8 ("\xE2\x80\xA6");
+
+            const juce::Font f (9.5f, juce::Font::bold);
+            const int pillW = juce::jlimit (30, 120, (int) std::ceil (f.getStringWidth (label)) + 10);
+            const int pillH = juce::jmax (12, juce::jmin (16, th - 4));
+            const juce::Rectangle<int> pill (x + 2, cy + 3, pillW, pillH);
+
+            g.setColour (juce::Colour (0xff38BDF8));
+            g.fillRoundedRectangle (pill.toFloat(), 3.0f);
+            g.setColour (juce::Colour (0xff0E1116));
+            g.setFont (f);
+            g.drawText (label, pill.reduced (4, 0), juce::Justification::centredLeft, true);
         }
     }
 

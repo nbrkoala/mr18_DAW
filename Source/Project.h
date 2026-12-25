@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Utf8Trans.h"
+#include "PluginScenes.h"
 #include <juce_core/juce_core.h>
 #include <vector>
 #include <cmath>
@@ -64,6 +65,7 @@ namespace Project
         bool midiThru = false;      // encaminha entrada desta faixa para `midiOutputId/midiChannel`
         bool midiInputAllSources = true;   // aceita qualquer entrada quando `midiInputId` vazio
         std::vector<MidiEvent> midiSendMessages;   // mensagens de envio rápido (clique direito na timeline)
+        std::vector<PluginSceneTrigger> sceneTriggers;   // cenas de plugins agendadas na timeline (pista MIDI)
         String note;
     };
 
@@ -444,6 +446,14 @@ namespace Project
             sx->setAttribute ("length", m.lengthSec);
             if (! m.sysEx.empty())
                 sx->setAttribute ("sysEx", midiBytesToHex (m.sysEx));
+            x->addChildElement (sx);
+        }
+
+        for (const auto& trig : t.sceneTriggers)
+        {
+            auto* sx = new XmlElement ("sceneTrigger");
+            sx->setAttribute ("time", trig.timeSec);
+            sx->setAttribute ("scene", trig.scene);
             x->addChildElement (sx);
         }
 
@@ -833,6 +843,16 @@ namespace Project
                 if (sysEx.isNotEmpty())
                     m.sysEx = midiHexToBytes (sysEx);
                 t.midiSendMessages.push_back (m);
+            }
+
+            for (auto* sx : x->getChildWithTagNameIterator ("sceneTrigger"))
+            {
+                PluginSceneTrigger trig;
+                trig.timeSec = sx->getDoubleAttribute ("time", 0.0);
+                trig.scene = sx->getIntAttribute ("scene", -1);
+
+                if (trig.timeSec >= 0.0 && isPositiveAndBelow (trig.scene, kNumPluginScenes))
+                    t.sceneTriggers.push_back (trig);
             }
 
             t.note = x->getStringAttribute ("note");

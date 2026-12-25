@@ -4,6 +4,7 @@
 #include "Session.h"
 #include "MR18Osc.h"
 #include "Player.h"
+#include "MixerTheme.h"
 
 // Guia de plugins. Só fica disponível quando a MR18 é reconhecida via USB.
 // Ao adicionar o primeiro plugin a um canal, a fonte dele troca sozinha para USB;
@@ -167,8 +168,17 @@ private:
                 else if (st == Player::PluginSlotState::Failed)   suffix = "  — " + TRANS ("Erro");
                 else if (owner.player.getPluginBypass (ch, row))  suffix = "  (bypass)";
 
+                const double slotMs = st == Player::PluginSlotState::Ready
+                                        ? owner.player.pluginLatencyMs (ch, row) : 0.0;
+                const bool overTarget = slotMs > LatencyTools::kPluginWarnMs;
+
+                if (slotMs >= 0.005)
+                    suffix << "  +" << LatencyTools::formatMs (slotMs)
+                           << " ms" << (overTarget ? " (!)" : "");
+
                 g.setFont (14.0f);
                 g.setColour (st == Player::PluginSlotState::Failed ? Colour (0xffff9a8a)
+                             : overTarget ? MixerTheme::amber
                              : owner.player.getPluginBypass (ch, row) ? Colours::white.withAlpha (0.55f)
                                                                       : Colours::white);
                 // nome limitado a 9 caracteres (como canais); formato oculto pra economizar
@@ -419,8 +429,16 @@ private:
 
         channelBox.setSelectedId (session.selected + 1, dontSendNotification);
 
-        const String latencyText = "   [Latência: " + String (player.chainLatencyMs (session.selected), 2)
-                                 + " ms | buffer: " + String (player.bufferMs(), 2) + " ms]";
+        const double chainMs = player.chainLatencyMs (session.selected);
+
+        String latencyText = "   [Latência: " + String (chainMs, 2)
+                           + " ms | buffer: " + String (player.bufferMs(), 2) + " ms";
+
+        if (chainMs > LatencyTools::kPluginWarnMs)
+            latencyText << juce::String::fromUTF8 (" | ATENÇÃO: alvo ")
+                        << LatencyTools::formatMs (LatencyTools::kPluginWarnMs) << " ms";
+
+        latencyText << "]";
 
         chainTitle.setText (TRANS ("Plugins do canal") + " " + String (session.selected + 1) + juce::String::fromUTF8 (" · ")
                               + session[session.selected].name

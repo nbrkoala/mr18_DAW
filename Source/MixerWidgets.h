@@ -4,6 +4,7 @@
 #include "Session.h"
 #include "MR18Osc.h"
 #include "Player.h"
+#include "PluginScenes.h"
 
 // ============================================================================
 // Componentes reutilizáveis da aba MIXER.
@@ -16,6 +17,21 @@ class MixerButton : public juce::Button
 {
 public:
     explicit MixerButton (const juce::String& text = {}) : Button (text) {}
+
+    std::function<void()> onRightClick;   // botão direito / ctrl+clique (sem disparar onClick)
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+        {
+            if (onRightClick)
+                onRightClick();
+
+            return;
+        }
+
+        juce::Button::mouseDown (e);
+    }
 
     void setStyle (juce::Colour offBgIn, juce::Colour onBgIn,
                    juce::Colour offTextIn, juce::Colour onTextIn,
@@ -578,12 +594,44 @@ public:
         state = loadState;
         active = enabled;
 
-        setTooltip (has ? name : juce::String());
-
-        if (has && state == 1 && bypass)
-            setTooltip (name + juce::String::fromUTF8 (" (bypass)"));
-
+        updateTooltip();
         repaint();
+    }
+
+    // Latência declarada do plugin neste slot (ms). 0 = sem badge.
+    void setSlotLatency (double latencyMsIn)
+    {
+        if (std::abs (latencyMsIn - latencyMs) < 0.005)
+            return;
+
+        latencyMs = juce::jmax (0.0, latencyMsIn);
+        updateTooltip();
+        repaint();
+    }
+
+    void updateTooltip()
+    {
+        if (! has)
+        {
+            setTooltip ({});
+            return;
+        }
+
+        juce::String tip = name;
+
+        if (state == 1 && bypass)
+            tip << juce::String::fromUTF8 (" (bypass)");
+
+        if (latencyMs >= 0.005)
+        {
+            tip << " | +" << LatencyTools::formatMs (latencyMs) << " ms";
+
+            if (latencyMs > LatencyTools::kPluginWarnMs)
+                tip << juce::String::fromUTF8 (" — acima do alvo (")
+                    << LatencyTools::formatMs (LatencyTools::kPluginWarnMs) << " ms)";
+        }
+
+        setTooltip (tip);
     }
 
     void paint (juce::Graphics& g) override
@@ -606,6 +654,22 @@ public:
         g.fillEllipse (dot);
 
         auto textArea = r.withTrimmedLeft (16.0f).withTrimmedRight (18.0f);
+
+        // Badge de latência do plugin (só quando o slot está pronto e declara latência).
+        if (has && state == 1 && latencyMs >= 0.005 && textArea.getWidth() > 34.0f)
+        {
+            const bool over = latencyMs > LatencyTools::kPluginWarnMs;
+            const juce::Font bf = MixerTheme::monoFont (8.0f, true);
+            const juce::String badge = "+" + LatencyTools::formatMs (latencyMs) + "ms";
+            const float bw = juce::jmin (textArea.getWidth() * 0.62f,
+                                         juce::roundToInt (bf.getStringWidthFloat (badge)) + 3.0f);
+            auto badgeArea = textArea.removeFromRight (bw);
+            textArea.removeFromRight (2.0f);
+            g.setColour (over ? MixerTheme::amber : MixerTheme::textTertiary);
+            g.setFont (bf);
+            g.drawFittedText (badge, badgeArea.toNearestInt(), juce::Justification::centredRight, 1, 0.7f);
+        }
+
         g.setFont (MixerTheme::uiFont (10.0f));
         g.setColour (! active ? MixerTheme::textTertiary
                               : (has ? MixerTheme::textSecondary : MixerTheme::textTertiary));
@@ -645,6 +709,7 @@ private:
     juce::String name;
     bool has = false, bypass = false, active = true;
     int state = 1;
+    double latencyMs = 0.0;
     juce::Rectangle<float> bArea;
 };
 
@@ -671,6 +736,12 @@ public:
     {
         if (juce::isPositiveAndBelow (i, 4))
             rows[(size_t) i].setSlotInfo (name, occupied, bypass, state, enabled);
+    }
+
+    void setSlotLatency (int i, double latencyMs)
+    {
+        if (juce::isPositiveAndBelow (i, 4))
+            rows[(size_t) i].setSlotLatency (latencyMs);
     }
 
     void resized() override
@@ -867,6 +938,24 @@ public:
         else refreshChannel (channelIndex);
     }
 
+    // Badge de latência por plugin (chamado no timer do Mixer; leitura de
+    // getLatencySamples na message thread, sem tocar em fader/nome).
+    void refreshSlotLatencies()
+    {
+        if (kind == Kind::Master)
+            return;
+
+        const int ch = kind == Kind::Aux ? 16 : channelIndex;
+
+        if (! juce::isPositiveAndBelow (ch, kNumChannels))
+            return;
+
+        auto& c = session[ch];
+
+        for (int i = 0; i < 4; ++i)
+            slots.setSlotLatency (i, i < c.chain.size() ? player.pluginLatencyMs (ch, i) : 0.0);
+    }
+
     // Valores em dB (nível e pico).
     void setMeterValues (float levelL, float peakL, float levelR, float peakR)
     {
@@ -1058,6 +1147,7 @@ private:
             slots.setSlot (i, has ? c.chain[i].name : juce::String(), has,
                            has ? player.getPluginBypass (ch, i) : false,
                            has ? (int) player.pluginSlotState (ch, i) : 1);
+            slots.setSlotLatency (i, has ? player.pluginLatencyMs (ch, i) : 0.0);
         }
 
         for (int i = 0; i < MixerTheme::sendRowCount; ++i)
@@ -1134,7 +1224,8 @@ private:
 };
 
 // ============================================================================
-// Barra superior (48 px): abas, transporte, controles globais e exportação.
+// Barra superior (48 px): abas, transporte, controles globais e cenas de plugins.
+// (Exportar stems/Cakewalk/RPP segue no menu Arquivo → Exportação.)
 // ============================================================================
 class MixerTopBar : public juce::Component
 {
@@ -1142,7 +1233,7 @@ public:
     std::function<void (int tab)> onTabSelected;
     std::function<void()> onPlay, onStop, onClearSolo, onMuteAll;
     std::function<void (bool)> onMonoChanged;
-    std::function<void()> onExportStems, onExportCakewalk, onExportRpp;
+    std::function<void (int)> onSceneClicked, onSceneMenu;
 
     MixerTopBar()
     {
@@ -1154,10 +1245,19 @@ public:
         recTab.onClick = [this] { if (onTabSelected) onTabSelected (0); };
         mixerTab.onClick = [this] { if (onTabSelected) onTabSelected (1); };
 
-        for (auto* b : { &playButton, &stopButton, &clearSolo, &muteAll, &monoButton,
-                         &exportStems, &exportCakewalk, &exportRpp })
+        for (auto* b : { &playButton, &stopButton, &clearSolo, &muteAll, &monoButton })
             setupButton (*b, MixerTheme::interactive, MixerTheme::focus, MixerTheme::textPrimary,
                          MixerTheme::bg, MixerTheme::border, MixerTheme::focus);
+
+        for (int i = 0; i < kNumPluginScenes; ++i)
+        {
+            auto& b = sceneButtons[i];
+            b.setFontHeight (11.0f, true);
+            b.setClickingTogglesState (false);
+            b.onClick = [this, i] { if (onSceneClicked) onSceneClicked (i); };
+            b.onRightClick = [this, i] { if (onSceneMenu) onSceneMenu (i); };
+            b.setTooltip (TRANS ("Cenas de plugins: clique direito para capturar, renomear ou aprender MIDI"));
+        }
 
         playButton.setClickingTogglesState (false);
         stopButton.setClickingTogglesState (false);
@@ -1169,16 +1269,44 @@ public:
         monoButton.setClickingTogglesState (true);
         monoButton.onClick = [this] { if (onMonoChanged) onMonoChanged (monoButton.getToggleState()); };
 
-        exportStems.onClick = [this] { if (onExportStems) onExportStems(); };
-        exportCakewalk.onClick = [this] { if (onExportCakewalk) onExportCakewalk(); };
-        exportRpp.onClick = [this] { if (onExportRpp) onExportRpp(); };
-
         playButton.setStyle (MixerTheme::interactive, MixerTheme::ledOn, MixerTheme::textPrimary,
                              MixerTheme::bg, MixerTheme::border, MixerTheme::ledOn);
 
-        for (auto* b : { &recTab, &mixerTab, &playButton, &stopButton,
-                         &clearSolo, &muteAll, &monoButton, &exportStems, &exportCakewalk, &exportRpp })
+        for (auto* b : { &recTab, &mixerTab, &playButton, &stopButton, &clearSolo, &muteAll, &monoButton })
             addAndMakeVisible (*b);
+
+        for (auto& b : sceneButtons)
+            addAndMakeVisible (b);
+    }
+
+    // Rótulo/tooltip/estado por botão (o MainComponent decide o texto conforme a cena).
+    void setScene (int i, const juce::String& label, const juce::String& tooltip, bool filled)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        auto& b = sceneButtons[i];
+        b.setButtonText (label);
+        b.setTooltip (tooltip);
+        b.setStyle (MixerTheme::interactive, MixerTheme::focus,
+                    filled ? MixerTheme::textPrimary : MixerTheme::textSecondary,
+                    MixerTheme::bg, MixerTheme::border, MixerTheme::focus);
+    }
+
+    // Piscada curta ao aplicar (clique ou gatilho MIDI): o estado "ligado" usa o acento.
+    void flashScene (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, kNumPluginScenes))
+            return;
+
+        sceneButtons[i].setToggleState (true, juce::dontSendNotification);
+
+        juce::Component::SafePointer<MixerTopBar> safe (this);
+        juce::Timer::callAfterDelay (180, [safe, i]
+        {
+            if (safe != nullptr)
+                safe->sceneButtons[i].setToggleState (false, juce::dontSendNotification);
+        });
     }
 
     void setActiveTab (int t)
@@ -1283,13 +1411,14 @@ public:
         row.removeFromLeft (6);
         ledArea = row.removeFromLeft (90);
 
-        // exportação à direita
+        // cenas de plugins à direita (antes: botões de exportação)
         auto right = getLocalBounds().reduced (12, 0).withSizeKeepingCentre (getWidth() - 24, MixerTheme::controlHeight);
-        exportRpp.setBounds (right.removeFromRight (92));
-        right.removeFromRight (6);
-        exportCakewalk.setBounds (right.removeFromRight (108));
-        right.removeFromRight (6);
-        exportStems.setBounds (right.removeFromRight (96));
+
+        for (int i = kNumPluginScenes - 1; i >= 0; --i)
+        {
+            sceneButtons[i].setBounds (right.removeFromRight (96));
+            right.removeFromRight (6);
+        }
     }
 
 private:
@@ -1304,7 +1433,7 @@ private:
     MixerButton recTab { TRANS ("Gravação") }, mixerTab { TRANS ("Mixer") };
     MixerButton playButton { "PLAY" }, stopButton { "STOP" };
     MixerButton clearSolo { "Clear Solo" }, muteAll { "Mute All" }, monoButton { "MONO" };
-    MixerButton exportStems { "Export Stems" }, exportCakewalk { "Cakewalk Bundle" }, exportRpp { "REAPER RPP" };
+    MixerButton sceneButtons[kNumPluginScenes];
 
     juce::String bpmText { "120.0 BPM" }, clockText { "00:00.00" }, connectionName;
     bool connectionOnline = false;

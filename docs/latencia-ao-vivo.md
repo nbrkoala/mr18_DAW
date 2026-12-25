@@ -1,0 +1,97 @@
+# Guia de latência ao vivo / in-ear (IEM)
+
+**MR18 DAW** — modo "Latência / IEM" (Fase 1 + teste de loopback).  
+Público-alvo: vocalistas, instrumentistas e técnicos de som que usam fones de ouvido (in-ear) com a MR18/XR18/X18.
+
+> A latência é cumulativa: cada etapa da cadeia soma. Em in-ear, o ouvido está colado ao transdutor, então qualquer atraso entre o que você canta/toca e o que ouve é sentido imediatamente — diferente de um wedge, onde o som viaja pelo ar.
+
+## 1. Por que a latência importa no IEM
+
+| Latência (ida e volta) | Percepção | Impacto no IEM |
+|------------------------|-----------|----------------|
+| ≤ 5 ms | impercetível | confortável para cantar/tocar |
+| 5 – 10 ms | começa a ser notada | aceitável para wedge; já incomoda alguns cantores em IEM |
+| > 10 ms | perceptível | dificuldade de afinação e timing; evite em IEM |
+
+Fonte de referência: [Shure — Digital Wireless Latency Explained](https://www.shure.com/en-US/insights/shure-whiteboard-digital-wireless-latency-explained) e estudo resumido no [Visono — In-ear latency research](https://visono.se/en/news-and-guides/guides/what-does-research-say-about-in-ear-latency.html).
+
+**Regra prática:** tente manter o total do caminho ao vivo (entrada → plugins → saída) em **≤ 5 ms** para IEM, e abaixo de 10 ms para wedge.
+
+## 2. O que o MR18 DAW exibe (rodapé / chip)
+
+Na aba Gravação e na aba Mixer, o rodapé inferior mostra:
+
+```
+IEM 3,8 ms | buffer 128 (2,7 ms) | saída +0,9 ms | entrada +1,0 ms | cadeia +0,2 ms (Canal 3) | ao vivo 4,1 ms | reprodução 0,9 ms
+```
+
+- **Chip colorido** (à esquerda): verde ≤ 5 ms | âmbar 5–10 ms | vermelho > 10 ms.
+- **Caminho ao vivo**: entrada + pior cadeia de plugins + saída (+ calibração de loopback, se houver). É o que o músico ouve no in-ear ao cantar/tocar ao vivo.
+- **Caminho de reprodução**: saída (+ cadeia se "Processar plugins ao tocar" estiver ligado). É o que sai nas backing tracks/guia.
+- **Pior cadeia**: os canais correm em paralelo, então vale o **máximo** de latência entre todos os canais (nunca a soma). O canal detentor aparece entre parênteses (ex.: Canal 3).
+- O buffer do driver **já entra** nas leituras de entrada/saída do JUCE/CoreAudio — não é somado de novo.
+
+### Aviso de xruns
+
+Um contador de xruns (falhas de buffer do dispositivo) é exibido em âmbar quando > 0, com a sugestão "considere buffer 256" (ou o próximo tamanho disponível). O contador é zerado a cada play e com o botão **Zerar xruns**.
+
+## 3. Buffer recomendado para IEM
+
+Abra o seletor rápido de buffer no rodapé (32 / 64 / 128 / 256 / 512 amostras):
+
+| Buffer @ 48 kHz | Estimativa do buffer sozinho | Uso recomendado |
+|-----------------|------------------------------|-----------------|
+| 32  | 0,67 ms | somente se o dispositivo suportar sem xruns |
+| 64  | 1,33 ms | **recomendado para IEM** |
+| 128 | 2,67 ms | **recomendado para IEM** (seguro na maioria das USB) |
+| 256 | 5,33 ms | só se houver xruns em 64/128 |
+| 512 | 10,67 ms | evite para IEM |
+
+**Aviso:** não troque o buffer durante um show — a mudança reinicia o dispositivo de áudio e pode causar falhas de áudio. O app pede confirmação se você estiver reproduzindo ou gravando.
+
+## 4. Latência por plugin
+
+Cada slot de plugin mostra um badge `+X ms` quando declara latência (ler `AudioProcessor::getLatencySamples()`):
+
+- Plugins com latência acima de **2 ms** são sinalizados em **âmbar** (acima do alvo).
+- Na lista de plugins (aba Plugins), slots acima do alvo mostram `(!)` ao lado do valor.
+- O badge aparece no mixer nos 4 slots de cada canal e na lista de plugins.
+
+## 5. Medir a latência real (loopback) — Fase 2
+
+O número acima é uma **estimativa do driver + plugins**. A latência real dos conversores + USB da MR18 só é conhecida com um teste físico:
+
+1. Pare reprodução e gravação.
+2. Ligue um cabo de uma **saída** da MR18 para uma **entrada** (use um par livre, ex.: saída 18 → entrada 18). Não use microfone.
+3. Abre o diálogo **Medir latência (loopback)** (botão "Medir..." no rodapé).
+4. Escolha a saída e a entrada e clique em **Iniciar medição**.
+5. O app envia um sinal de teste curto (~32 ms) na saída e mede o tempo de volta na entrada.
+
+O diálogo mostra:
+- **Medido (ida e volta)**: atraso real detectado (correlação cruzada do sinal enviado com o capturado).
+- **Estimado pelo driver** (entrada + saída): o que o JUCE/CoreAudio declara.
+- **Delta**: a diferença (conversor/USB/mesa não declarada pelo driver).
+
+A calibração (delta) é salva por dispositivo em `settings.xml` e aplicada ao caminho ao vivo do rodapé. Repita a medição se mudar de Mac, de porta USB ou de interface.
+
+> Sem o cabo de loopback físico não há como medir a latência real; os números do rodapé seguem sendo estimativas do driver.
+
+## 6. Checklist rápido antes do show
+
+- [ ] Buffer em 64 ou 128 amostras @ 48 kHz.
+- [ ] Chip do rodapé verde (≤ 5 ms) no caminho ao vivo.
+- [ ] Nenhum xrun desde o último play (ou contador zerado).
+- [ ] Plugins com badge acima de 2 ms revisados (substitua por versões de menor latência se necessário).
+- [ ] Se precisar de precisão absoluta, rode o teste de loopback e confirme a calibração.
+- [ ] Não altere o buffer durante a apresentação.
+
+## 7. Fontes
+
+- [Shure — Digital Wireless Latency Explained](https://www.shure.com/en-US/insights/shure-whiteboard-digital-wireless-latency-explained)
+- [Visono — What does research say about in-ear latency?](https://visono.se/en/news-and-guides/guides/what-does-research-say-about-in-ear-latency.html)
+- [soundlatencytest.com — USB audio latency](https://soundlatencytest.com/usb-audio-latency/)
+- JUCE 7.0.12 — `AudioIODevice::getInputLatencyInSamples()`, `getOutputLatencyInSamples()`, `getXRunCount()`
+
+---
+
+*Este guia acompanha a versão 0.8.8 (build local atualizada, não publicada no GitHub).*

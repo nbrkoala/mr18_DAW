@@ -28,6 +28,9 @@ Before **MR18 DAW**, playing live with a Mac and a Midas M-Air meant juggling mu
   - Send **MIDI** commands synced to each song to automatically switch presets on multi-effects units/pedalboards and control external gear.
 - **Live Plugins**
   - **4 plugin slots** per channel (VST / VST3 / AU) built directly into the **Mixer** tab for real-time processing.
+- **Live Latency / IEM mode**
+  - Latency chip per path (green ≤ 5 ms, amber 5–10 ms, red > 10 ms — in-ear reference), xrun counter since last play, quick buffer selector (32/64/128/256/512), per-plugin latency badges, and real round-trip measurement via loopback (calibration saved per device).
+  - See **[docs/latencia-ao-vivo.md](docs/latencia-ao-vivo.md)** (in Portuguese) for the full guide, tolerance tables, and pre-show checklist.
 - **Show Mode + Remote Control (`/show`)**
   - Control the show directly from a phone or tablet browser (no extra app needed).
   - Pick songs, hit **play/stop**, keep an eye on the **next song**, show timer, and adjust **Click, Cue, and VS** without staying next to the Mac.

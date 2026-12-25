@@ -7,6 +7,8 @@
 #include "Project.h"
 #include "MidiRender.h"
 #include "MidiRouter.h"
+#include "PluginScenes.h"
+#include "LatencyTools.h"
 #include <map>
 
 // Janela que mostra a interface original de um plugin.
@@ -472,6 +474,104 @@ public:
         return sr > 0.0 ? 1000.0 * (double) blockSize.load() / sr : 0.0;
     }
 
+    // Pior latência de cadeia entre TODOS os canais: os canais correm em
+    // paralelo, então o caminho crítico é o máximo (nunca a soma).
+    // channelOut (opcional) recebe o canal 0-based detentor do máximo (-1 = nenhum).
+    int worstChainLatencySamples (int* channelOut = nullptr) const
+    {
+        int worst = 0, worstCh = -1;
+        const juce::SpinLock::ScopedLockType sl (lock);
+
+        if (! bypassAll.load())
+        {
+            for (int ch = 0; ch < kNumChannels; ++ch)
+            {
+                int total = 0;
+
+                for (auto& sp : chains[(size_t) ch])
+                    if (sp->instance != nullptr && ! sp->bypass)
+                        total += juce::jmax (0, sp->instance->getLatencySamples());
+
+                if (total > worst)
+                {
+                    worst = total;
+                    worstCh = ch;
+                }
+            }
+        }
+
+        if (channelOut != nullptr)
+            *channelOut = worstCh;
+
+        return worst;
+    }
+
+    // Latência declarada de UM slot (0 se vazio/carregando/bypass/bypass geral). (ms)
+    double pluginLatencyMs (int ch, int slot) const
+    {
+        const double sr = sampleRate.load();
+        if (sr <= 0.0 || ch < 0 || ch >= kNumChannels)
+            return 0.0;
+
+        const juce::SpinLock::ScopedLockType sl (lock);
+
+        if (slot < 0 || slot >= (int) chains[(size_t) ch].size() || bypassAll.load())
+            return 0.0;
+
+        const auto& sp = chains[(size_t) ch][(size_t) slot];
+
+        if (sp == nullptr || sp->instance == nullptr || sp->bypass)
+            return 0.0;
+
+        return 1000.0 * (double) juce::jmax (0, sp->instance->getLatencySamples()) / sr;
+    }
+
+    // --- Teste de latência por loopback (Fase 2) -----------------------------
+    // A thread de mensagens prepara o pedido (startLoopbackProbe); a thread de
+    // áudio captura a entrada escolhida e injeta o sinal na saída escolhida,
+    // sem alocar nem bloquear. A UI faz polling em pollLoopbackCapture().
+    //   0 = Idle, 1 = Requested, 2 = Running, 3 = Done
+    bool startLoopbackProbe (int outputChannel, int inputChannel)
+    {
+        if (loopbackState.load (std::memory_order_acquire) != 0)
+            return false;
+
+        if (! juce::isPositiveAndBelow (outputChannel, kNumChannels)
+             || ! juce::isPositiveAndBelow (inputChannel, kNumChannels))
+            return false;
+
+        if (loopbackSignal.empty() || loopbackCapture.empty())
+            return false;
+
+        loopbackOutCh.store (outputChannel, std::memory_order_relaxed);
+        loopbackInCh.store (inputChannel, std::memory_order_relaxed);
+        loopbackPos = 0;
+        loopbackState.store (1, std::memory_order_release);
+        return true;
+    }
+
+    bool pollLoopbackCapture (std::vector<float>& dest)
+    {
+        if (loopbackState.load (std::memory_order_acquire) != 3)
+            return false;
+
+        dest.assign (loopbackCapture.begin(), loopbackCapture.end());
+        loopbackState.store (0, std::memory_order_release);
+        return true;
+    }
+
+    void cancelLoopbackProbe()
+    {
+        const int st = loopbackState.load (std::memory_order_acquire);
+
+        if (st == 1 || st == 2)
+            loopbackState.store (0, std::memory_order_release);
+    }
+
+    int getLoopbackMaxLagSamples() const { return loopbackMaxLagSamples.load (std::memory_order_relaxed); }
+
+    std::vector<float> getLoopbackProbeSignal() const { return LatencyTools::Loopback::makeProbeSignal(); }
+
     // Processa um buffer offline pela cadeia do canal (stems com plugins).
     // Cada canal do buffer passa pela cadeia como mono (mesma soma do
     // processChain). Seguro de chamar quando bypassAll está ligado: a thread
@@ -610,6 +710,114 @@ public:
 
         slot->lastState = currentState.isEmpty() ? state : currentState;
         return true;
+    }
+
+    //==========================================================================
+    // Cenas de plugins: snapshot dos estados (parâmetros + bypass) dos plugins
+    // já carregados. Aplicar uma cena NUNCA carrega/descarrega plugin — só reaplica
+    // o estado nos slots que continuam com o mesmo plugin, então é instantâneo.
+    //
+    // Captura o estado ATUAL de todos os plugins prontos. Retorna false se não
+    // há nenhum plugin carregado para capturar.
+    bool capturePluginScene (std::vector<PluginSceneStep>& out) const
+    {
+        out.clear();
+
+        struct Item { int channel; int slot; Slot* slotPtr; };
+        std::vector<Item> items;
+
+        {
+            const SpinLock::ScopedLockType sl (lock);
+
+            for (int ch = 0; ch < kNumChannels; ++ch)
+            {
+                auto& chain = chains[(size_t) ch];
+
+                for (int i = 0; i < (int) chain.size(); ++i)
+                {
+                    auto* s = chain[(size_t) i].get();
+
+                    if (s != nullptr && s->instance != nullptr && s->state == PluginSlotState::Ready)
+                        items.push_back ({ ch, i, s });
+                }
+            }
+        }
+
+        for (auto& it : items)
+        {
+            PluginSceneStep step;
+            step.channel = it.channel;
+            step.slot = it.slot;
+
+            {
+                const SpinLock::ScopedLockType sl (lock);
+
+                if (it.slotPtr->instance == nullptr || it.slotPtr->state != PluginSlotState::Ready)
+                    continue;   // mudou entre a coleta e a leitura: ignora
+
+                step.pluginName = it.slotPtr->desc.name;
+                step.bypass = it.slotPtr->bypass;
+                it.slotPtr->instance->getStateInformation (step.state);
+
+                if (! step.state.isEmpty())
+                    it.slotPtr->lastState = step.state;
+            }
+
+            out.push_back (std::move (step));
+        }
+
+        return ! out.empty();
+    }
+
+    struct PluginSceneApplyResult
+    {
+        int applied = 0;
+        int skipped = 0;   // slot vazio, plugin diferente ou ainda carregando
+    };
+
+    // Reaplica uma cena capturada: estado + bypass por slot. Slot vazio, plugin
+    // trocado (desc.name diferente) ou carregando é ignorado e contado em skipped.
+    PluginSceneApplyResult applyPluginScene (const std::vector<PluginSceneStep>& steps)
+    {
+        PluginSceneApplyResult result;
+
+        for (const auto& step : steps)
+        {
+            if (! isPositiveAndBelow (step.channel, kNumChannels))
+            {
+                ++result.skipped;
+                continue;
+            }
+
+            bool ok = false;
+
+            {
+                const SpinLock::ScopedLockType sl (lock);
+                auto& chain = chains[(size_t) step.channel];
+
+                if (isPositiveAndBelow (step.slot, (int) chain.size()))
+                {
+                    auto* s = chain[(size_t) step.slot].get();
+
+                    if (s != nullptr && s->instance != nullptr && s->state == PluginSlotState::Ready
+                        && s->desc.name.equalsIgnoreCase (step.pluginName))
+                    {
+                        s->instance->setStateInformation (step.state.getData(), (int) step.state.getSize());
+                        s->bypass = step.bypass;
+
+                        MemoryBlock currentState;
+                        s->instance->getStateInformation (currentState);
+                        s->lastState = currentState.isEmpty() ? step.state : currentState;
+                        ok = true;
+                    }
+                }
+            }
+
+            if (ok) ++result.applied;
+            else    ++result.skipped;
+        }
+
+        return result;
     }
 
     // Bypass geral de plugins (Pânico).
@@ -1432,6 +1640,14 @@ public:
         timelineBuffer.setSize (kNumChannels, capacity);
         maxBlock = capacity;
 
+        // Teste de loopback: buffers pré-alocados (a thread de áudio nunca aloca).
+        loopbackSignal = LatencyTools::Loopback::makeProbeSignal();
+        const int probeMaxLag = LatencyTools::Loopback::maxLagSamples (sampleRate.load());
+        loopbackMaxLagSamples.store (probeMaxLag, std::memory_order_relaxed);
+        loopbackCapture.assign (loopbackSignal.size() + (size_t) probeMaxLag, 0.0f);
+        loopbackPos = 0;
+        loopbackState.store (0, std::memory_order_release);
+
         for (auto& src : sources)
             if (src.buffered != nullptr)
                 src.buffered->prepareToPlay (blockSize.load(), fileRate);
@@ -1451,6 +1667,7 @@ public:
     void audioDeviceStopped() override
     {
         sampleRate = 0.0;
+        loopbackState.store (0, std::memory_order_release);
 
         for (auto& l : rtaLevelDb)
             l.store (-90.0f, std::memory_order_relaxed);
@@ -1481,6 +1698,70 @@ public:
 
         if (! sl.isLocked() || numSamples > maxBlock)
             return;
+
+        // ---- TESTE DE LOOPBACK: captura a entrada crua e injeta o sinal na saída ----
+        int loopbackBlockPos = -1;
+        {
+            int st = loopbackState.load (std::memory_order_acquire);
+
+            if (st == 1)
+            {
+                loopbackPos = 0;
+                loopbackState.store (2, std::memory_order_release);
+                st = 2;
+            }
+
+            if (st == 2)
+            {
+                loopbackBlockPos = loopbackPos;
+                const int inCh = loopbackInCh.load (std::memory_order_relaxed);
+                const int capLen = (int) loopbackCapture.size();
+                const float* in = (inputChannelData != nullptr && inCh >= 0 && inCh < numInputChannels)
+                                    ? inputChannelData[inCh] : nullptr;
+
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const int pos = loopbackBlockPos + i;
+
+                    if (pos < capLen)
+                        loopbackCapture[(size_t) pos] = in != nullptr ? in[i] : 0.0f;
+                }
+            }
+        }
+
+        // Injeta o probe (se medindo) e avança a captura. Chamado antes de TODO return.
+        auto finishLoopbackBlock = [&] (float* const* outputs, int nOut, int n)
+        {
+            if (loopbackBlockPos < 0)
+                return;
+
+            const int outCh = loopbackOutCh.load (std::memory_order_relaxed);
+            float* out = (outputs != nullptr && outCh >= 0 && outCh < nOut) ? outputs[outCh] : nullptr;
+            const int probeLen = (int) loopbackSignal.size();
+
+            if (out != nullptr)
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    const int pos = loopbackBlockPos + i;
+
+                    if (pos < probeLen)
+                        out[i] += loopbackSignal[(size_t) pos];
+                }
+            }
+
+            const int newPos = loopbackBlockPos + n;
+
+            if (newPos >= (int) loopbackCapture.size())
+            {
+                loopbackPos = 0;
+                loopbackState.store (3, std::memory_order_release);
+            }
+            else
+            {
+                loopbackPos = newPos;
+            }
+        };
 
         // ---- ENTRADA AO VIVO -> PLUGINS -> SAÍDA USB ----
         // MONITORAR ao vivo SEMPRE (mesmo gravando + reproduzindo!); `recorder` grava crua separado; NÃO muta saída.
@@ -1553,6 +1834,7 @@ public:
         if (! playing.load())
         {
             applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
+            finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
             return;
         }
 
@@ -1609,6 +1891,7 @@ public:
             }
 
             applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
+            finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
             return;
         }
 
@@ -1649,6 +1932,7 @@ public:
         }
 
         applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
+        finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
     }
 
 private:
@@ -2040,6 +2324,15 @@ private:
     std::shared_ptr<std::atomic<bool>> pluginCreationAlive { std::make_shared<std::atomic<bool>> (true) };
     std::atomic<double> sampleRate { 0.0 };
     std::atomic<int> blockSize { 512 };
+
+    // Teste de loopback: buffers só realocados em audioDeviceAboutToStart (com
+    // a thread de áudio parada); estado compartilhado por atomics. 0=Idle,
+    // 1=Requested, 2=Running, 3=Done.
+    std::vector<float> loopbackSignal, loopbackCapture;
+    int loopbackPos = 0;   // só a thread de áudio (enquanto Running)
+    std::atomic<int> loopbackState { 0 };
+    std::atomic<int> loopbackOutCh { -1 }, loopbackInCh { -1 };
+    std::atomic<int> loopbackMaxLagSamples { 0 };
 
     std::atomic<bool> midiClockEnabled { false };
     std::atomic<bool> timelineMode { false };
