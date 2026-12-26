@@ -32,6 +32,7 @@ public:
     struct Release
     {
         juce::String version, notes, zipUrl, sha256, error;
+        juce::String changelog;   // seções do CHANGELOG.md entre a versão instalada e esta
         juce::int64 size = 0;
 
         bool isValid() const
@@ -43,6 +44,11 @@ public:
 
     static constexpr const char* defaultManifestUrl =
         "https://github.com/nbrkoala/mr18_DAW/releases/latest/download/update.json";
+
+    // CHANGELOG.md no tag da versão nova (raw.githubusercontent). Usado para
+    // mostrar o que muda entre a versão instalada e a que será instalada.
+    static constexpr const char* changelogUrlTemplate =
+        "https://raw.githubusercontent.com/nbrkoala/mr18_DAW/v%V/CHANGELOG.md";
 
     UpdateChecker() : juce::Thread ("UpdateChecker") {}
     ~UpdateChecker() override { stopThread (3000); }
@@ -118,6 +124,64 @@ public:
             r.error = "manifesto incompleto";
 
         return r;
+    }
+
+    // Extrai do CHANGELOG.md as seções "## [X.Y.Z]" cujas versões estão no
+    // intervalo (fromVersion, toVersion] — ou seja, o que muda do que está
+    // instalado para a versão que será instalada. Seções fora do intervalo
+    // (e o cabeçalho/intro do arquivo) são descartadas.
+    static juce::String extractChangelog (const juce::String& markdown,
+                                          const juce::String& fromVersion,
+                                          const juce::String& toVersion)
+    {
+        juce::StringArray lines;
+        lines.addLines (markdown);
+
+        juce::StringArray sections;   // uma entrada por seção dentro do intervalo
+        juce::String current;
+        bool collecting = false;
+
+        for (const auto& raw : lines)
+        {
+            const auto line = raw.trim();
+
+            if (line.startsWith ("## ["))
+            {
+                if (collecting && ! current.trim().isEmpty())
+                    sections.add (current.trim());
+
+                // "## [0.9.4] — data" → versão entre colchetes.
+                const int open = line.indexOfChar ('[');
+                const int close = line.indexOfChar (']');
+                const auto ver = (open >= 0 && close > open) ? line.substring (open + 1, close)
+                                                             : juce::String();
+
+                collecting = ! ver.isEmpty()
+                          && compareVersions (ver, fromVersion) > 0
+                          && compareVersions (ver, toVersion) >= 0;
+
+                current = collecting ? line : juce::String();
+                continue;
+            }
+
+            if (collecting && ! line.isEmpty() && ! line.startsWith ("---"))
+                current << line << "\n";
+        }
+
+        if (collecting && ! current.trim().isEmpty())
+            sections.add (current.trim());
+
+        juce::String out;
+
+        for (int i = 0; i < sections.size(); ++i)
+        {
+            if (i > 0)
+                out << "\n\n---\n\n";
+
+            out << sections[i];
+        }
+
+        return out;
     }
 
     // Caminho do bundle .app em execução.
@@ -282,6 +346,21 @@ private:
             r.error = "sem resposta do servidor";
         else
             r = parseManifest (json);
+
+        // Há versão nova? Busca o CHANGELOG.md do tag para mostrar o que muda
+        // entre a versão instalada (MR18_VERSION) e a que será instalada.
+        if (r.isValid() && compareVersions (r.version, MR18_VERSION) > 0)
+        {
+            auto clUrl = juce::String (changelogUrlTemplate);
+            clUrl = clUrl.replace ("%V", r.version);
+            const auto md = juce::URL (clUrl).readEntireTextStream (false);
+
+            if (threadShouldExit())
+                return;
+
+            if (! md.isEmpty())
+                r.changelog = extractChangelog (md, MR18_VERSION, r.version);
+        }
 
         postCheck (r);
     }

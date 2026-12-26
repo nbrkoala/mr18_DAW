@@ -4905,8 +4905,12 @@ private:
         if (r.size > 0)
             sizeText = TRANS ("Tamanho do download: ") + File::descriptionOfSizeInBytes (r.size);
 
-        auto* content = new UpdateDialogComponent (r.version, r.notes, sizeText);
-        content->setSize (480, 340);
+        // Corpo da janela: o changelog (instalada → nova) quando disponível;
+        // senão, as notas curtas do manifesto.
+        const auto body = r.changelog.isNotEmpty() ? r.changelog : r.notes;
+
+        auto* content = new UpdateDialogComponent (r.version, body, sizeText);
+        content->setSize (520, 480);
 
         juce::Component::SafePointer<MainComponent> safeThis (this);
         juce::Component::SafePointer<UpdateDialogComponent> safeContent (content);

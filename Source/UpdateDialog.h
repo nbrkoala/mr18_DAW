@@ -3,8 +3,9 @@
 #include "Utf8Trans.h"
 #include "MixerTheme.h"
 
-// Janela "Atualização disponível": oferece a atualização e, ao clicar em
-// Instalar, mostra a barra de progresso do download — tudo na MESMA janela.
+// Janela "Atualização disponível": oferece a atualização, mostra o changelog
+// (o que muda da versão instalada para a nova) numa área rolável e, ao clicar
+// em Instalar, a barra de progresso — tudo na MESMA janela.
 class UpdateDialogComponent : public juce::Component
 {
 public:
@@ -12,26 +13,39 @@ public:
     std::function<void()> onSkip;      // clique em "Depois"/fechar
 
     UpdateDialogComponent (const juce::String& version,
-                           const juce::String& notes,
+                           const juce::String& body,
                            const juce::String& sizeText)
     {
-        auto setupLabel = [this] (juce::Label& l, const juce::String& text,
-                                  float size, juce::Colour colour, bool bold)
-        {
-            l.setText (text, juce::dontSendNotification);
-            l.setFont (juce::Font (size, bold ? juce::Font::bold : juce::Font::plain));
-            l.setColour (juce::Label::textColourId, colour);
-            l.setJustificationType (juce::Justification::topLeft);
-            l.setMinimumHorizontalScale (0.8f);
-            addAndMakeVisible (l);
-        };
+        titleLabel.setText (juce::String::fromUTF8 ("Atualização disponível"), juce::dontSendNotification);
+        titleLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        titleLabel.setColour (juce::Label::textColourId, MixerTheme::textPrimary);
+        addAndMakeVisible (titleLabel);
 
-        setupLabel (titleLabel, juce::String::fromUTF8 ("Atualização disponível"), 16.0f,
-                    MixerTheme::textPrimary, true);
-        setupLabel (versionLabel, juce::String::fromUTF8 ("Nova versão: ") + version, 13.0f,
-                    MixerTheme::focus, true);
-        setupLabel (notesLabel, notes, 12.0f, MixerTheme::textSecondary, false);
-        setupLabel (sizeLabel, sizeText, 11.5f, MixerTheme::textTertiary, false);
+        versionLabel.setText (juce::String::fromUTF8 ("Nova versão: ") + version, juce::dontSendNotification);
+        versionLabel.setFont (juce::Font (13.0f, juce::Font::bold));
+        versionLabel.setColour (juce::Label::textColourId, MixerTheme::focus);
+        versionLabel.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (versionLabel);
+
+        // Corpo (changelog ou notas): TextEditor read-only e rolável. O usuário
+        // pode até selecionar/copiar o texto, mas não editar.
+        changelogEditor.setReadOnly (true);
+        changelogEditor.setMultiLine (true, false);
+        changelogEditor.setScrollbarsShown (true);   // rolagem quando o texto passa
+        changelogEditor.setCaretVisible (false);
+        changelogEditor.setFont (juce::Font (12.0f));
+        changelogEditor.setColour (juce::TextEditor::textColourId, MixerTheme::textSecondary);
+        changelogEditor.setColour (juce::TextEditor::backgroundColourId, MixerTheme::well);
+        changelogEditor.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+        changelogEditor.setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+        changelogEditor.setText (body);
+        addAndMakeVisible (changelogEditor);
+
+        sizeLabel.setText (sizeText, juce::dontSendNotification);
+        sizeLabel.setFont (juce::Font (11.5f));
+        sizeLabel.setColour (juce::Label::textColourId, MixerTheme::textTertiary);
+        sizeLabel.setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (sizeLabel);
 
         statusLabel.setFont (juce::Font (11.5f));
         statusLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
@@ -46,24 +60,24 @@ public:
         progressBar.setColour (juce::ProgressBar::foregroundColourId, MixerTheme::focus);
         addAndMakeVisible (progressBar);
 
-        auto setupButton = [this] (juce::TextButton& b, const juce::String& text,
-                                   juce::Colour bg, juce::Colour fg)
-        {
-            b.setButtonText (text);
-            b.setColour (juce::TextButton::buttonColourId, bg);
-            b.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
-            b.setColour (juce::TextButton::textColourOffId, fg);
-            b.setColour (juce::TextButton::textColourOnId, MixerTheme::bg);
-            addAndMakeVisible (b);
-        };
+        installButton.setButtonText (juce::String::fromUTF8 ("Instalar"));
+        installButton.setColour (juce::TextButton::buttonColourId, MixerTheme::interactive);
+        installButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
+        installButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textPrimary);
+        installButton.setColour (juce::TextButton::textColourOnId, MixerTheme::bg);
+        addAndMakeVisible (installButton);
 
-        setupButton (installButton, juce::String::fromUTF8 ("Instalar"), MixerTheme::interactive, MixerTheme::textPrimary);
-        setupButton (skipButton, juce::String::fromUTF8 ("Depois"), MixerTheme::surface, MixerTheme::textSecondary);
+        skipButton.setButtonText (juce::String::fromUTF8 ("Depois"));
+        skipButton.setColour (juce::TextButton::buttonColourId, MixerTheme::surface);
+        skipButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
+        skipButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textSecondary);
+        skipButton.setColour (juce::TextButton::textColourOnId, MixerTheme::bg);
+        addAndMakeVisible (skipButton);
 
         installButton.onClick = [this] { if (onInstall) onInstall(); };
         skipButton.onClick   = [this] { if (onSkip) onSkip(); };
 
-        setSize (480, 340);
+        setSize (520, 480);
     }
 
     void paint (juce::Graphics& g) override { g.fillAll (MixerTheme::panel); }
@@ -88,9 +102,9 @@ public:
         statusLabel.setBounds (r.removeFromBottom (20));
         r.removeFromBottom (6);
         sizeLabel.setBounds (r.removeFromBottom (18));
-        r.removeFromBottom (8);
+        r.removeFromTop (8);
 
-        notesLabel.setBounds (r);
+        changelogEditor.setBounds (r);   // área central rolável
     }
 
     // O download começou: desabilita os botões e mostra a barra.
@@ -124,7 +138,8 @@ public:
     }
 
 private:
-    juce::Label titleLabel, versionLabel, notesLabel, sizeLabel, statusLabel;
+    juce::Label titleLabel, versionLabel, sizeLabel, statusLabel;
+    juce::TextEditor changelogEditor;
     juce::TextButton installButton, skipButton;
     double progressValue = 0.0;
     juce::ProgressBar progressBar { progressValue };
