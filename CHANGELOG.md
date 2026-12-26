@@ -4,43 +4,7 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
-## [0.9.6] — 2026-12-26
-### Teste
-- Versão de teste para validar o changelog exibido na janela de atualização (0.9.5 → 0.9.6).
-
----
-
-## [0.9.5] — 2026-12-26
-### Novidades e Recursos
-- **Changelog na janela de atualização:** a janela "Atualização disponível" mostra o que muda entre a versão instalada e a nova (as seções do CHANGELOG.md correspondentes), em área rolável.
-
----
-
-## [0.9.4] — 2026-12-26
-- Versão de teste para validar a atualização automática com a nova janela de atualização (barra de progresso).
-
----
-
-## [0.9.3] — 2026-12-26
-### Ajustes
-- **Barra de progresso na janela de atualização:** a janela "Atualização disponível" (que abre ao detectar uma versão nova) agora mostra a barra de progresso do download ali mesmo, ao clicar em Instalar — em vez de no painel de Configurações.
-
----
-
-## [0.9.2] — 2026-12-26
-### Ajustes
-- **Versão no título da janela:** o número da versão (`v0.9.x`) agora aparece ao lado do nome do programa na barra de título nativa (junto de fechar/minimizar/maximizar), em vez de na barra superior.
-
----
-
-## [0.9.1] — 2026-12-26
-### Novidades e Recursos
-- **Versão do app visível na barra superior:** o número da versão (`v0.9.x`) aparece no canto superior direito, junto aos chips de USB/rede.
-- **Barra de progresso no download da atualização:** ao baixar uma atualização, o painel de Configurações mostra uma barra de progresso com porcentagem.
-
----
-
-## [0.9.0] — 2026-12-26
+## [0.9.8] — 2026-12-26
 ### Novidades e Recursos
 - **Multi-console (Fase 1 — fundação):**
   - Nova camada de descoberta de consoles (`ConsoleProfile` + `ConsoleDiscovery`, substituindo o `MR18Finder`): varredura `/xinfo` nas portas X-Air (10024) **e** X32/M32 (10023).
@@ -55,6 +19,10 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
   - **Persistência** da entrada/saída escolhida entre aberturas do diálogo.
   - Diagnóstico claro quando o sinal não é confirmado (melhor pico + atraso).
 - **Buffer de áudio:** nova opção **96** no seletor rápido ($32/64/96/128/256/512$).
+- **Versão no título da janela:** o número da versão (`v0.9.x`) aparece ao lado do nome do programa na barra de título nativa, em vez de na barra superior.
+- **Janela "Atualização disponível" renovada:**
+  - **Barra de progresso no download** exibida na própria janela de atualização, ao clicar em Instalar.
+  - **Changelog da atualização:** a janela mostra o que muda entre a versão instalada e a nova (seções do `CHANGELOG.md` correspondentes), em área rolável.
 
 ### Notas
 - Roteamento de bus→saída física via OSC foi investigado e **não é acessível** no protocolo OSC da linha X-Air/MR18 (esse roteamento é só do app de edição). O OSC expõe roteamento de entrada (`insrc`/`rtnsrc`/`rtnsw`), já usado pelo app.
