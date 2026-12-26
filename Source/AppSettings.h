@@ -45,8 +45,13 @@ struct AppSettings
     String loopbackDeviceName;
     double loopbackOffsetMs = 0.0;
     double loopbackMeasuredMs = 0.0;
-    int loopbackOutCh = -1;             // última saída/canal da cadeia escolhido (id do combo)
+    int loopbackOutCh = -1;             // IO de Saída/canal da cadeia escolhido (id do combo)
     int loopbackInCh = -1;              // última entrada escolhida (id do combo)
+    int loopbackDestination = 0;        // referência física XLR (0=Main LR, 1-6 Bus, 7-12 Aux, 13 Ch Direct)
+
+    // Presets de roteamento In/Out (estilo X AIR Edit): objeto JSON {nome: estado}.
+    // Escrito/salvo apenas na thread de mensagens (nunca na thread de áudio).
+    String inOutPresets;
 
     static File file() { return appDataDir().getChildFile ("settings.xml"); }
 
@@ -95,6 +100,8 @@ struct AppSettings
             loopbackMeasuredMs = xml->getDoubleAttribute ("loopbackMeasuredMs", 0.0);
             loopbackOutCh = xml->getIntAttribute ("loopbackOutCh", -1);
             loopbackInCh = xml->getIntAttribute ("loopbackInCh", -1);
+            loopbackDestination = xml->getIntAttribute ("loopbackDestination", 0);
+            inOutPresets = xml->getStringAttribute ("inOutPresets");
         }
 
         if (recordingsFolder == File())
@@ -138,6 +145,8 @@ struct AppSettings
         x.setAttribute ("loopbackMeasuredMs", loopbackMeasuredMs);
         x.setAttribute ("loopbackOutCh", loopbackOutCh);
         x.setAttribute ("loopbackInCh", loopbackInCh);
+        x.setAttribute ("loopbackDestination", loopbackDestination);
+        x.setAttribute ("inOutPresets", inOutPresets);
 
         // Escrita atômica (temp + rename na mesma pasta): crash no meio não
         // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).

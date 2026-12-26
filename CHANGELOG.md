@@ -4,6 +4,33 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [Não lançado] — acumulado após a 0.9.8
+*(a numeração será subida quando o release for solicitado)*
+### Novidades e Recursos
+- **Painel de roteamento In/Out (inspirado na tela In/Out do X AIR Edit):** nova janela para Midas MR18 / Behringer XR18 / X18, com a mesma estrutura da referência:
+  - **Barra de abas:** `Input` · `USB Returns` · `USB Sends` · `Ultranet` · `Aux Out` · `Main Out`, com botões **I/O patching Presets** (**Salvar** / **Carregar**) à direita.
+  - **Matriz de patch:** uma coluna (destino) ativa por linha — clique troca o roteamento daquela saída; botão direito troca o **Signal Tap** da célula. A aba **Aux Out** (referência) tem linhas `Aux 1–6` e colunas agrupadas `Channel 01–16`, `Aux In L/R`, `FX 1L–4R`, `Bus 1–6`, `Effect 1–4`, `Main L/R` e `USB U01–18`.
+  - **Legenda de Signal Tap** (contorno = tap ativo, cheio = variante `+ Mute`): `Analog` (vermelho), `Input` (verde), `Pre EQ` (amarelo), `Post EQ` (azul), `Pre Fader` (magenta) e `Post Fader` (ciano `#38BDF8`, sem `+ Mute`), sobre a paleta escura unificada do MR18 DAW.
+  - **Default Signal Tap:** seletor `keep active tap` / `Analog` / `Input` / `Pre EQ` / `Post EQ` / `Pre Fader` / `Post Fader` aplicado às novas atribuições.
+- **OSC — somente endereços reais/documentados (nada inventado):**
+  - **Ligado via OSC (escrita confirmada):** origem em todas as abas — `/ch/NN/config/insrc` (Input), `/ch/NN/config/rtnsrc` (USB Returns), `/routing/usb/NN/src` (USB Sends), `/routing/p16/NN/src` (Ultranet), `/routing/aux/NN/src` (Aux Out) e `/routing/main/NN/src` (Main Out); **Tap** via `/routing/{usb,p16,aux}/NN/pos` (USB Sends, Ultranet e Aux Out).
+  - **Modo local/referência (aviso discreto, nada enviado):** Tap nas abas `Input`, `USB Returns` e `Main Out` (não existe endereço `pos`); com a mesa desconectada, toda alteração fica apenas no preset.
+  - **Leitura da mesa:** botão **Ler da mesa** requisita o estado atual (`/routing/...` + `/ch/NN/config/...`) e preenche a matriz; a leitura usa fila dedicada no `MR18Osc` (sem conflito com a de parâmetros de canal).
+- **Presets de I/O patching:** **Salvar**/**Carregar** persistem o estado da matriz (todas as abas + Default Signal Tap) como XML no `AppSettings` (`settings.xml`), somente na *message thread* (nunca na *audio thread*).
+- **Ponte com o Loopback / Mixer:** botão **"Abrir In/Out Routing"** dentro do diálogo de medição de latência e botão **"In/Out"** no rodapé (visível no Mixer), para configurar visualmente roteamentos como `Aux 6 ← Ch 11 (Post Fader)` ou `Aux 1–5 ← Bus 1–5`.
+- **Thread-safety:** nenhum I/O de disco, rede ou alocação na *callback* de áudio; UI, OSC e presets rodam na *message thread*. Motor de áudio, gravação, timeline, `Mixer`, 4 slots de plugin, `ModoShowComponent` e `RemoteShowServer` inalterados.
+- **Testes:** novo `XAirRoutingTests` (camada pura `XAirRoutingModel.h`) cobre abas/colunas/rótulos, mapeamento nome↔índice↔valor OSC, endereços OSC reais, um destino por linha, troca de Tap, Default Signal Tap, serialização de estado e do book de presets, e saneamento de valores fora da faixa.
+- **Medição de latência por loopback físico (cabo XLR) ajustada:**
+  - **IO de Saída (Output USB)** e **Input (Return)** selecionados entre todos os canais ativos do `AudioDeviceManager` (ex.: `Out 1`..`Out 18`, com o nome real do driver), com persistência da escolha entre aberturas do diálogo — o IO de saída não se limita a canais de gravação/faixa.
+  - **Destino / Referência Física (XLR / Aux / Bus):** novo seletor no diálogo com **Main LR**, **Bus 1–6**, **Aux 1–6** e **Ch Direct**, persistido junto ao preset de loopback em `settings.xml` para documentar qual saída XLR da mesa alimenta o cabo de retorno (sem depender de OSC de roteamento).
+  - **Incluir plugins na cadeia:** o diálogo mostra explicitamente o modo e o canal da cadeia; o **TOTAL** medido inclui os slots de plugin carregados (com validação para bypass geral ligado, canal sem plugins carregados ou plugins ainda carregando). Com plugins, o canal da cadeia é o próprio canal do IO de Saída.
+  - **Orientação de roteamento na mesa** exibida no diálogo e adaptada ao Destino físico escolhido (fonte USB/RTN do canal, destino → saída XLR → cabo → entrada física → Input USB), pois o roteamento físico Aux/Bus/Main LR/Ch Direct não tem escrita garantida via OSC. O botão **USB/RTN canal N (OSC)** reutiliza apenas o comando já existente `/ch/NN/preamp/rtnsw`.
+  - Resultado separa o **TOTAL** (com ou sem plugins) da composição do delta de calibração (driver, cadeia declarada e delta), evitando contar os plugins duas vezes no rodapé.
+  - Robustez do probe: timeout/cancelamento não deixa mais o estado do loopback preso; transições de estado na thread de áudio seguem sem bloqueio, sem alocação e sem I/O/OSC.
+- **Testes:** `LatencyToolsTests` cobre seleção de IO de saída/entrada (todos os canais ativos, mapeamento de id → índice), destinos físicos e persistência, calibração com/sem cadeia, texto do TOTAL, resumo do modo, quebra do delta e orientação de roteamento por destino.
+
+---
+
 ## [0.9.8] — 2026-12-26
 ### Novidades e Recursos
 - **Multi-console (Fase 1 — fundação):**

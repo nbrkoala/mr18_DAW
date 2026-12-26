@@ -50,6 +50,7 @@
 #include "PluginsPanel.h"
 #include "LatencyBar.h"
 #include "LoopbackDialog.h"
+#include "XAirRoutingPanel.h"
 #include "UpdateDialog.h"
 #include "SettingsPanel.h"
 #include "UpdateChecker.h"
@@ -3009,6 +3010,7 @@ public:
         latencyBar.onBufferSelected = [this] (int samples) { requestBufferSizeChange (samples); };
         latencyBar.onResetXruns = [this] { resetXRunCounter(); updateLatencyBar(); };
         latencyBar.onMeasureRequested = [this] { showLatencyMeasureDialog(); };
+        latencyBar.onInRoutingRequested = [this] { showInRoutingPanel(); };
         addAndMakeVisible (latencyBar);
 
         // Drag-and-drop de slot: move a MESMA instância/estado/descrição e salva já.
@@ -5776,7 +5778,25 @@ private:
         auto* content = new LoopbackDialogComponent (player, deviceManager, settings);
         content->onCalibrationChanged = [this] { settings.save(); updateLatencyBar(); };
         content->isBusy = [this] { return player.isPlaying() || session.recording || recorder.isRecording(); };
-        content->setSize (580, 480);
+
+        // Botão "USB/RTN canal N (OSC)": reutiliza somente o comando já existente
+        // de fonte USB/RTN do canal. O roteamento Aux/Bus/Main LR não tem escrita
+        // OSC garantida — o diálogo orienta a configurar na mesa.
+        content->prepareUsbSource = [this] (int ch) -> bool
+        {
+            if (! osc.isActive() || ch < 0 || ch >= kNumChannels)
+                return false;
+
+            session[ch].usb = true;
+            osc.sendUsbSource (ch, true);   // /ch/NN/preamp/rtnsw
+            session.sendChangeMessage();
+            return true;
+        };
+
+        // Ponte: abre o painel de roteamento In/Out (estilo X AIR Edit).
+        content->openInRouting = [this] { showInRoutingPanel(); };
+
+        content->setSize (820, 680);
 
         juce::DialogWindow::LaunchOptions opts;
         opts.dialogTitle = juce::String::fromUTF8 ("Medir latência (loopback)");
@@ -5786,6 +5806,25 @@ private:
         opts.escapeKeyTriggersCloseButton = true;
         opts.useNativeTitleBar = false;
         opts.resizable = false;
+        extraDialogs.push_back (opts.launchAsync());
+    }
+
+    // Painel de roteamento In/Out (estilo X AIR Edit): janela própria, não
+    // modal, redimensionável. Usa MR18Osc (somente endereços /routing/... e
+    // /ch/NN/config/... documentados) e salva presets em settings.xml.
+    void showInRoutingPanel()
+    {
+        auto* content = new XAirRoutingPanel (osc, settings);
+        content->setSize (960, 640);
+
+        juce::DialogWindow::LaunchOptions opts;
+        opts.dialogTitle = juce::String::fromUTF8 ("In/Out Routing");
+        opts.content.setOwned (content);
+        opts.componentToCentreAround = this;
+        opts.dialogBackgroundColour = MixerTheme::bg;
+        opts.escapeKeyTriggersCloseButton = true;
+        opts.useNativeTitleBar = false;
+        opts.resizable = true;
         extraDialogs.push_back (opts.launchAsync());
     }
 

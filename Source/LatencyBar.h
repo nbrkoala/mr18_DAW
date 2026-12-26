@@ -26,6 +26,7 @@ public:
     std::function<void (int)> onBufferSelected;   // amostras escolhidas no combo
     std::function<void()> onResetXruns;
     std::function<void()> onMeasureRequested;
+    std::function<void()> onInRoutingRequested;   // abre o painel In/Out (estilo X AIR Edit)
 
     LatencyBar()
     {
@@ -63,13 +64,26 @@ public:
 
         measureButton.setButtonText (juce::String::fromUTF8 ("Medir..."));
         measureButton.setTooltip (juce::String::fromUTF8 (
-            "Mede a latência real por loopback (cabo de uma saída para uma entrada da MR18)"));
+            "Mede a latência real por loopback (cabo XLR de uma saída para uma entrada da MR18).\n"
+            "No diálogo escolha o IO de Saída (Output USB), o Destino físico (Main LR, Bus, Aux ou Ch Direct) "
+            "e o Input (Return); se quiser, inclua a cadeia de plugins no total."));
         measureButton.setColour (juce::TextButton::buttonColourId, MixerTheme::interactive);
         measureButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
         measureButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textPrimary);
         measureButton.setColour (juce::TextButton::textColourOnId, MixerTheme::bg);
         measureButton.onClick = [this] { if (onMeasureRequested) onMeasureRequested(); };
         addAndMakeVisible (measureButton);
+
+        // Atalho para o roteamento In/Out (estilo X AIR Edit), visível no Mixer.
+        routingButton.setButtonText (juce::String::fromUTF8 ("In/Out"));
+        routingButton.setTooltip (juce::String::fromUTF8 (
+            "Abre o painel de roteamento In/Out (Input, USB Returns, USB Sends, Ultranet, Aux Out, Main Out)."));
+        routingButton.setColour (juce::TextButton::buttonColourId, MixerTheme::interactive);
+        routingButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
+        routingButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textPrimary);
+        routingButton.setColour (juce::TextButton::textColourOnId, MixerTheme::bg);
+        routingButton.onClick = [this] { if (onInRoutingRequested) onInRoutingRequested(); };
+        addAndMakeVisible (routingButton);
     }
 
     // Valores já calculados pelo Main (ver LatencyTools::computeEstimate).
@@ -123,6 +137,8 @@ public:
         auto r = getLocalBounds().reduced (12, 3);
 
         measureButton.setBounds (r.removeFromRight (76));
+        r.removeFromRight (4);
+        routingButton.setBounds (r.removeFromRight (64));
         r.removeFromRight (4);
         resetButton.setBounds (r.removeFromRight (76));
         r.removeFromRight (10);
@@ -205,7 +221,7 @@ private:
     bool updating = false;
 
     juce::ComboBox bufferBox;
-    juce::TextButton resetButton, measureButton;
+    juce::TextButton resetButton, measureButton, routingButton;
     juce::Rectangle<int> chipArea, detailArea, bufLabelArea;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LatencyBar)

@@ -526,14 +526,26 @@ public:
         return 1000.0 * (double) juce::jmax (0, sp->instance->getLatencySamples()) / sr;
     }
 
-    // O canal tem ao menos um slot de plugin carregado? (loopback "com plugins")
-    bool hasChainPlugins (int ch) const
+    // Quantos slots de plugin estão carregados (instância pronta) no canal.
+    int chainPluginCount (int ch) const
     {
         if (ch < 0 || ch >= kNumChannels)
-            return false;
+            return 0;
 
         const juce::SpinLock::ScopedLockType sl (lock);
-        return ! chains[(size_t) ch].empty();
+        int count = 0;
+
+        for (auto& sp : chains[(size_t) ch])
+            if (sp != nullptr && sp->instance != nullptr)
+                ++count;
+
+        return count;
+    }
+
+    // O canal tem ao menos um plugin carregado? (loopback "com plugins")
+    bool hasChainPlugins (int ch) const
+    {
+        return chainPluginCount (ch) > 0;
     }
 
     // --- Teste de latência por loopback (Fase 2) -----------------------------
@@ -584,10 +596,10 @@ public:
 
     void cancelLoopbackProbe()
     {
-        const int st = loopbackState.load (std::memory_order_acquire);
-
-        if (st == 1 || st == 2)
-            loopbackState.store (0, std::memory_order_release);
+        // Descarta também um resultado já pronto (estado 3): sem isso, um
+        // timeout/cancelamento que corre com o fim da captura deixava o estado
+        // preso e o próximo teste falhava em startLoopbackProbe().
+        loopbackState.store (0, std::memory_order_release);
     }
 
     int getLoopbackMaxLagSamples() const { return loopbackMaxLagSamples.load (std::memory_order_relaxed); }
@@ -1734,8 +1746,14 @@ public:
             if (st == 1)
             {
                 loopbackPos = 0;
-                loopbackState.store (2, std::memory_order_release);
-                st = 2;
+                int expected = 1;
+
+                // CAS (sem bloqueio): não sobrescreve um cancelamento feito na
+                // thread de mensagens (estado 0) com o início da captura.
+                if (loopbackState.compare_exchange_strong (expected, 2, std::memory_order_acq_rel))
+                    st = 2;
+                else
+                    st = expected;
             }
 
             if (st == 2)
@@ -1801,7 +1819,11 @@ public:
             if (newPos >= (int) loopbackCapture.size())
             {
                 loopbackPos = 0;
-                loopbackState.store (3, std::memory_order_release);
+                int expected = 2;
+
+                // Só publica "Done" se ainda estiver rodando (não sobrescreve
+                // um cancelamento concorrente da thread de mensagens).
+                loopbackState.compare_exchange_strong (expected, 3, std::memory_order_acq_rel);
             }
             else
             {

@@ -270,6 +270,11 @@ if (MR18_BUILD_TESTS)
     target_link_libraries(LatencyToolsTests PRIVATE juce::juce_core)
     add_test(NAME LatencyToolsTests COMMAND LatencyToolsTests)
 
+    add_executable(XAirRoutingTests tests/XAirRoutingTests.cpp)
+    target_include_directories(XAirRoutingTests PRIVATE Source)
+    target_link_libraries(XAirRoutingTests PRIVATE juce::juce_core)
+    add_test(NAME XAirRoutingTests COMMAND XAirRoutingTests)
+
     add_executable(ConsoleDiscoveryTests tests/ConsoleDiscoveryTests.cpp)
     target_include_directories(ConsoleDiscoveryTests PRIVATE Source)
     target_link_libraries(ConsoleDiscoveryTests PRIVATE juce::juce_core juce::juce_osc)

@@ -1,6 +1,8 @@
 // Testes do Modo Latência / IEM: estimativa por caminho (reprodução x ao vivo),
-// classificação por cor, textos do rodapé, aviso de xruns, seletor de buffer e
-// a correlação cruzada do teste de loopback (sinal sintético com atraso/ruído).
+// classificação por cor, textos do rodapé, aviso de xruns, seletor de buffer,
+// a correlação cruzada do teste de loopback (sinal sintético com atraso/ruído)
+// e a configuração/calibração do loopback físico (seleção de IO de saída,
+// destino físico da mesa, cadeia de plugins e roteamento).
 #include "LatencyTools.h"
 
 #include <cmath>
@@ -323,6 +325,226 @@ static void testLoopbackProbeAndCorrelation()
     }
 }
 
+static void testLoopbackRoutingAndCalibration()
+{
+    using namespace LatencyTools;
+    using namespace LatencyTools::Loopback;
+
+    const double sr = 48000.0;
+
+    // --- calibrationDeltaMs: medido - driver(in+out) - cadeia declarada ---
+    // driver 48 + 168 = 216 smp @ 48k = 4.5 ms; medido 7.0; cadeia 2.0 -> delta 0.5
+    check (near (calibrationDeltaMs (7.0, 48, 168, 2.0, sr), 0.5, 1.0e-9),
+           "delta = medido - driver - cadeia");
+    check (near (calibrationDeltaMs (5.0, 48, 168, 0.0, sr), 0.5, 1.0e-9),
+           "delta sem plugins");
+    // Amostras/cadeia negativas contam como zero: driver = 168 smp = 3.5 ms.
+    check (near (calibrationDeltaMs (7.0, -50, 168, -3.0, sr), 3.5, 1.0e-9),
+           "amostras/cadeia negativas sao zero");
+    // Taxa zero: driver = 0 (nao divide por zero); delta = medido - cadeia.
+    check (near (calibrationDeltaMs (7.0, 48, 168, 2.0, 0.0), 5.0, 1.0e-9),
+           "taxa zero nao divide por zero");
+
+    // --- totalLabel: explicita se o TOTAL inclui plugins ---
+    check (contains (totalLabel (7.0, true), "TOTAL AO VIVO (com plugins): 7.0 ms"), "total com plugins");
+    check (contains (totalLabel (5.0, false), "TOTAL (interface): 5.0 ms"), "total interface");
+    check (contains (totalLabel (-1.0, false), "0.0 ms"), "total negativo vira zero");
+
+    // --- measurementBreakdown: composicao do delta ---
+    {
+        const auto b = measurementBreakdown (7.0, 48, 168, 2.0, sr);
+        check (contains (b, "Driver (in+out) 4.5 ms"), "breakdown driver");
+        check (contains (b, "cadeia declarada 2.0 ms"), "breakdown cadeia declarada");
+        check (contains (b, "delta +0.5 ms"), "breakdown delta positivo");
+
+        const auto neg = measurementBreakdown (3.0, 48, 168, 0.0, sr);
+        check (contains (neg, "delta -1.5 ms"), "breakdown delta negativo");
+        check (contains (measurementBreakdown (3.0, 48, 168, -5.0, sr), "cadeia declarada 0.0 ms"),
+               "breakdown cadeia negativa vira zero");
+    }
+
+    // --- chainSummary: modo de medicao (com/sem plugins, bypass, sem plugins) ---
+    {
+        RoutingConfig c;
+        c.outputChannel = 15;
+        c.inputChannel = 15;
+
+        check (contains (chainSummary (c), "desligada"), "resumo sem cadeia");
+        check (contains (chainSummary (c), "plugins fora"), "resumo sem cadeia exclui plugins");
+
+        c.chainChannel = 2;
+        c.chainPluginCount = 2;
+        c.chainDeclaredMs = 3.0;
+        auto s = chainSummary (c);
+        check (contains (s, "canal 3"), "resumo mostra canal da cadeia");
+        check (contains (s, "2 plugins"), "resumo plural plugins");
+        check (contains (s, "+3.0 ms declarados"), "resumo mostra ms declarados");
+        check (contains (s, "inclui a cadeia"), "resumo diz que TOTAL inclui cadeia");
+
+        c.chainPluginCount = 1;
+        c.chainDeclaredMs = 0.0;
+        s = chainSummary (c);
+        check (contains (s, "1 plugin") && ! contains (s, "1 plugins"), "resumo singular plugin");
+        check (! contains (s, "declarados"), "sem ms declarados nao aparece");
+
+        c.chainPluginCount = 0;
+        check (contains (chainSummary (c), "sem plugins carregados"), "resumo canal sem plugins");
+
+        c.chainPluginCount = 2;
+        c.bypassAll = true;
+        check (contains (chainSummary (c), "Bypass geral ligado"), "resumo bypass geral");
+    }
+
+    // --- routingGuide: orientacao da mesa (sem inventar OSC) ---
+    {
+        RoutingConfig c;
+        check (contains (routingGuide (c), "Escolha IO de Saída (Output USB), Destino físico e Input (Return)"),
+               "guia sem canais");
+
+        c.outputChannel = 15;   // Output USB 16
+        check (contains (routingGuide (c), "Escolha IO de Saída (Output USB)"), "guia sem entrada");
+
+        c.inputChannel = 3;     // Input USB 4
+        const auto g = routingGuide (c);   // destino padrao = Main LR
+        check (contains (g, "Canal 16: fonte = retorno USB (RTN) da Output USB 16"), "guia canal/fonte RTN");
+        check (contains (g, "Destino físico: Main LR"), "guia destino padrao Main LR");
+        check (contains (g, "saída XLR"), "guia saida XLR");
+        check (contains (g, "cabo XLR"), "guia cabo XLR");
+        check (contains (g, "não use microfone"), "guia avisa para nao usar microfone");
+        check (contains (g, "Input USB 4"), "guia Input USB");
+        check (contains (g, "NÃO escreve Aux/Bus/Main LR/Ch Direct via OSC"),
+               "guia avisa que OSC nao roteia Aux/Bus/Main/Ch Direct");
+        check (contains (g, "Ligação: Output USB 16"), "guia ligacao saida");
+        check (! contains (g, "Input USB 16"), "guia nao confunde canal de entrada com saida");
+        check (juce::StringArray::fromLines (g).size() >= 8, "guia tem passos em linhas separadas");
+    }
+
+    // --- Integracao: plugins incluidos no TOTAL nao sao contados duas vezes ---
+    {
+        // driver: 48 + 168 = 216 smp = 4.5 ms; cadeia declarada 960 smp = 20 ms.
+        // Medido com plugins = 27.0 ms -> delta = 27.0 - 4.5 - 20.0 = 2.5 ms.
+        LatencyInputs in;
+        in.sampleRate = sr;
+        in.bufferSize = 128;
+        in.inputLatencySamples = 48;
+        in.outputLatencySamples = 168;
+        in.worstChainSamples = 960;
+        in.worstChainChannel = 2;
+        in.hasLiveInput = true;
+
+        const double measuredMs = 27.0;
+        const double chainMs = samplesToMs (960, sr);
+        const double delta = calibrationDeltaMs (measuredMs, 48, 168, chainMs, sr);
+        check (near (delta, 2.5, 1.0e-9), "delta com cadeia = 2.5 ms");
+        check (near (chainMs, 20.0, 1.0e-9), "cadeia declarada 20 ms");
+
+        in.calibrationOffsetMs = delta;
+        const auto e = computeEstimate (in);
+        check (near (e.liveMs, measuredMs, 1.0e-9),
+               "ao vivo reconstroi o TOTAL medido sem contar plugins duas vezes");
+        check (e.liveGrade == Grade::Danger, "27 ms = vermelho");
+    }
+}
+
+static void testLoopbackOutputSelection()
+{
+    using namespace LatencyTools::Loopback;
+
+    // --- IO de saida/entrada: TODOS os canais ativos do AudioDeviceManager ---
+    juce::StringArray outs;
+    juce::StringArray ins;
+
+    for (int i = 1; i <= 18; ++i)
+    {
+        outs.add (juce::String::fromUTF8 ("MR18 USB Output ") + juce::String (i));
+        ins.add (juce::String::fromUTF8 ("MR18 USB Input ") + juce::String (i));
+    }
+
+    check (outs.size() == 18 && ins.size() == 18, "18 canais ativos de saida e entrada");
+
+    // Rotulo com numero e nome real do driver; todas as 18 saidas sao listadas.
+    check (contains (outputIoLabel (0, outs[0]), "Out 1  -  MR18 USB Output 1"), "rotulo Out 1 com nome do driver");
+    check (contains (outputIoLabel (17, outs[17]), "Out 18  -  MR18 USB Output 18"), "rotulo Out 18 com nome do driver");
+    check (contains (outputIoLabel (4, {}), "Out 5") && ! contains (outputIoLabel (4, {}), " - "),
+           "rotulo de saida sem nome do driver");
+    check (contains (inputIoLabel (3, ins[3]), "In 4  -  MR18 USB Input 4"), "rotulo In 4 com nome do driver");
+
+    // Id do ComboBox (1..N) -> indice 0-based passado ao motor de medicao.
+    check (channelIndexForSavedId (1, outs.size()) == 0, "id 1 = canal 0");
+    check (channelIndexForSavedId (16, outs.size()) == 15, "id 16 = canal 15 (Out 16)");
+    check (channelIndexForSavedId (18, outs.size()) == 17, "id 18 = canal 17 (Out 18)");
+    check (channelIndexForSavedId (-1, outs.size()) == 17, "sem selecao salva = ultimo canal");
+    check (channelIndexForSavedId (0, outs.size()) == 17, "id zero cai no ultimo canal");
+    check (channelIndexForSavedId (19, outs.size()) == 17, "id fora de faixa cai no ultimo canal");
+    check (channelIndexForSavedId (1, 0) == -1, "sem canais = -1");
+
+    // Qualquer saida ativa e valida (nao so canais de gravacao/faixa).
+    check (! isValidChannelIndex (-1, outs.size()), "canal -1 invalido");
+    check (isValidChannelIndex (0, outs.size()), "Out 1 valido");
+    check (isValidChannelIndex (16, outs.size()), "canal 16 (Out 17) valido");
+    check (isValidChannelIndex (17, outs.size()), "Out 18 valido");
+    check (! isValidChannelIndex (18, outs.size()), "Out 19 invalido");
+
+    // --- Destino fisico: Main LR, Bus 1-6, Aux 1-6, Ch Direct ---
+    check (kNumPhysicalDestinations == 14, "14 destinos fisicos");
+    check (physicalDestinationLabel (0) == juce::String ("Main LR"), "destino 0 = Main LR");
+    check (physicalDestinationLabel (1) == juce::String ("Bus 1"), "destino 1 = Bus 1");
+    check (physicalDestinationLabel (6) == juce::String ("Bus 6"), "destino 6 = Bus 6");
+    check (physicalDestinationLabel (7) == juce::String ("Aux 1"), "destino 7 = Aux 1");
+    check (physicalDestinationLabel (12) == juce::String ("Aux 6"), "destino 12 = Aux 6");
+    check (physicalDestinationLabel (13) == juce::String ("Ch Direct"), "destino 13 = Ch Direct");
+    check (physicalDestinationLabel (-1) == juce::String ("Main LR")
+               && physicalDestinationLabel (99) == juce::String ("Main LR"),
+           "destino fora de faixa vira Main LR");
+    check (clampPhysicalDestination (-7) == 0 && clampPhysicalDestination (999) == 0,
+           "indice de destino fora de faixa cai em Main LR");
+
+    // Persistencia no preset: id do ComboBox <-> indice salvo em settings.xml.
+    for (int i = 0; i < kNumPhysicalDestinations; ++i)
+    {
+        const int savedId = physicalDestinationSavedId (i);
+        check (savedId == i + 1, "id salvo = indice + 1");
+        check (physicalDestinationForSavedId (savedId) == i, "id salvo volta ao indice");
+    }
+
+    check (physicalDestinationForSavedId (-5) == 0 && physicalDestinationForSavedId (99) == 0,
+           "id salvo invalido cai em Main LR");
+
+    // --- RoutingConfig: IO de saida (qualquer canal) + destino fisico no guia ---
+    {
+        RoutingConfig c;
+        c.outputChannel = 17;   // Out 18 (alem dos 16 canais de cadeia)
+        c.inputChannel = 5;     // Input USB 6
+        c.physicalDestination = (int) PhysicalDestination::Bus3;
+
+        check (contains (routingGuide (c), "Output USB 18"), "guia usa a saida escolhida (Out 18)");
+        check (contains (routingGuide (c), "Input USB 6"), "guia usa a entrada escolhida (Input 6)");
+        check (contains (routingGuide (c), "Destino físico: Bus 3"), "guia mostra Bus 3");
+        check (contains (routingGuide (c), "roteie o Bus 3 para a saída XLR escolhida"),
+               "guia manda rotear o Bus 3 para a XLR");
+        check (contains (routingGuide (c), "mesa (Bus 3)"), "ligacao cita o destino fisico");
+
+        c.physicalDestination = (int) PhysicalDestination::Aux2;
+        check (contains (routingGuide (c), "Destino físico: Aux 2")
+                   && contains (routingGuide (c), "no Aux 2"),
+               "guia mostra Aux 2");
+
+        c.physicalDestination = (int) PhysicalDestination::ChDirect;
+        check (contains (routingGuide (c), "Destino físico: Ch Direct")
+                   && contains (routingGuide (c), "Direct Out do canal"),
+               "guia mostra Ch Direct");
+
+        c.physicalDestination = 999;   // fora de faixa -> Main LR
+        check (contains (routingGuide (c), "Destino físico: Main LR"),
+               "destino invalido no guia vira Main LR");
+
+        // Cadeia usa o proprio indice do IO de Saida (1:1 com o loop ao vivo).
+        check (chainChannelForOutput (17, false) == -1, "sem plugins = sem canal de cadeia");
+        check (chainChannelForOutput (17, true) == 17, "com plugins = canal da cadeia e o IO de saida");
+        check (chainChannelForOutput (0, true) == 0, "com plugins no canal 0");
+    }
+}
+
 int main()
 {
     testGrades();
@@ -331,6 +553,8 @@ int main()
     testCalibrationOnlyLive();
     testTextsAndBuffers();
     testLoopbackProbeAndCorrelation();
+    testLoopbackRoutingAndCalibration();
+    testLoopbackOutputSelection();
 
     if (failures == 0)
         std::cout << "LatencyToolsTests: OK" << std::endl;

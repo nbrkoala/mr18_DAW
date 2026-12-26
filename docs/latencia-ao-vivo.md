@@ -57,22 +57,31 @@ Cada slot de plugin mostra um badge `+X ms` quando declara latência (ler `Audio
 - Na lista de plugins (aba Plugins), slots acima do alvo mostram `(!)` ao lado do valor.
 - O badge aparece no mixer nos 4 slots de cada canal e na lista de plugins.
 
-## 5. Medir a latência real (loopback) — Fase 2
+## 5. Medir a latência real (loopback físico) — Fase 2
 
-O número acima é uma **estimativa do driver + plugins**. A latência real dos conversores + USB da MR18 só é conhecida com um teste físico:
+O número acima é uma **estimativa do driver + plugins**. A latência real dos conversores + USB + mesa só é conhecida com um teste físico (cabo XLR):
 
 1. Pare reprodução e gravação.
-2. Ligue um cabo de uma **saída** da MR18 para uma **entrada** (use um par livre, ex.: saída 18 → entrada 18). Não use microfone.
-3. Abre o diálogo **Medir latência (loopback)** (botão "Medir..." no rodapé).
-4. Escolha a saída e a entrada e clique em **Iniciar medição**.
-5. O app envia um sinal de teste curto (~32 ms) na saída e mede o tempo de volta na entrada.
+2. Abra o diálogo **Medir latência (loopback)** (botão "Medir..." no rodapé).
+3. Escolha o **IO de Saída (Output USB)**, o **Destino físico (XLR / Aux / Bus)** e o **Input (Return)**:
+   - O combo de **IO de Saída** lista **todos** os canais de saída ativos do dispositivo aberto no `AudioDeviceManager` (ex.: `Out 1`..`Out 18`, com o nome real do driver), não só canais de gravação/faixa — o sinal de teste é injetado diretamente nesse IO de saída. Sem seleção salva, o app sugere o último canal.
+   - O **Destino físico** documenta qual saída XLR da mesa alimenta o cabo de retorno: **Main LR**, **Bus 1–6**, **Aux 1–6** ou **Ch Direct**. É só referência do preset de loopback (salva junto com a seleção em `settings.xml`) — o app não envia roteamento via OSC. A orientação de roteamento abaixo muda conforme o destino escolhido.
+   - O **Input (Return)** continua sendo o canal de entrada ativo (USB Return) onde o cabo XLR retorna.
+4. **Roteamento na mesa** (o diálogo mostra a orientação passo a passo; o app **não** escreve Aux/Bus/Main LR/Ch Direct via OSC):
+   - No canal `N` da mesa (mesmo número da Output USB), coloque a fonte em **retorno USB (RTN)**, sem mute, fader/envio abertos e sem solo em outro canal. O botão **USB/RTN canal N (OSC)** usa apenas o comando já existente `/ch/NN/preamp/rtnsw`.
+   - Envie o canal `N` para o **Destino físico** escolhido (Main LR, Bus 1–6, Aux 1–6 ou Direct Out/Ch Direct) e roteie esse destino para uma **saída XLR** (routing de saída no app da mesa).
+   - Ligue o cabo XLR da saída escolhida até uma **entrada física** (não use microfone).
+   - Na mesa, envie essa entrada para a **Input USB** escolhida (roteamento de gravação USB).
+5. Opcional: marque **Incluir plugins na cadeia**. O probe é injetado antes da cadeia do canal escolhido e atravessa os slots de plugin; o **TOTAL** medido passa a incluir a latência real dos plugins. O canal da cadeia é o próprio canal do **IO de Saída** (o probe sai na Output USB do mesmo número; por isso o modo com plugins usa canais até 16). Se o bypass geral estiver ligado, ou o canal não tiver plugins carregados, o diálogo avisa e não inicia nesse modo.
+6. Clique em **Iniciar medição**. O app envia um sinal curto (~32 ms) na saída e captura o retorno na entrada; o medidor mostra na hora se o sinal está chegando.
 
 O diálogo mostra:
-- **Medido (ida e volta)**: atraso real detectado (correlação cruzada do sinal enviado com o capturado).
-- **Estimado pelo driver** (entrada + saída): o que o JUCE/CoreAudio declara.
-- **Delta**: a diferença (conversor/USB/mesa não declarada pelo driver).
+- **TOTAL (interface)** ou **TOTAL AO VIVO (com plugins)**: atraso real de ida e volta detectado (correlação cruzada do sinal enviado com o capturado).
+- **Driver (in+out)**: o que o JUCE/CoreAudio declara para entrada + saída.
+- **Cadeia declarada**: latência declarada pelos plugins do canal (quando "Incluir plugins" está ativo).
+- **Delta**: a diferença (conversor/USB/mesa não declarada pelo driver), salva por dispositivo.
 
-A calibração (delta) é salva por dispositivo em `settings.xml` e aplicada ao caminho ao vivo do rodapé. Repita a medição se mudar de Mac, de porta USB ou de interface.
+A calibração (delta) é salva por dispositivo em `settings.xml` e aplicada ao caminho ao vivo do rodapé sem contar os plugins duas vezes. Repita a medição se mudar de Mac, de porta USB ou de interface.
 
 > Sem o cabo de loopback físico não há como medir a latência real; os números do rodapé seguem sendo estimativas do driver.
 
@@ -94,4 +103,4 @@ A calibração (delta) é salva por dispositivo em `settings.xml` e aplicada ao 
 
 ---
 
-*Este guia acompanha a versão 0.9.8.*
+*Este guia acompanha o trabalho acumulado pós-0.9.8 (a numeração será subida quando o release for solicitado).*

@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cstdint>
+#include <unordered_map>
 
 #include "Session.h"
+#include "XAirRoutingModel.h"   // endereços /routing/... + /ch/NN/config/... (camada pura)
 #include <juce_osc/juce_osc.h>
 
 // Endereço OSC para trocar a fonte do canal entre a entrada física e o retorno USB.
@@ -382,6 +384,95 @@ public:
         send (m);
     }
 
+    // ---------------- Roteamento In/Out (X-Air / MR18) ----------------
+    // Somente endereços REAIS e documentados (ver XAirRoutingModel.h):
+    // /routing/{usb,p16,aux,main}/NN/{src,pos} e /ch/NN/config/{insrc,rtnsrc}.
+    // `value` é o índice do enum enviado à mesa (o modelo valida linha/coluna).
+    // Inteiros: a tabela do protocolo marca esses caminhos como `type: i`.
+    static String nn (int index0Based)
+    {
+        return String (index0Based + 1).paddedLeft ('0', 2);
+    }
+
+    void sendRoutingInt (const String& address, int value)
+    {
+        const OSCAddressPattern pattern (address);   // evita most-vexing-parse
+        OSCMessage m (pattern);
+        m.addInt32 (value);
+        send (m);
+    }
+
+    // Input: fonte do canal (enum insrc). Sem pos (tap local/referência).
+    void sendChannelInputSource (int ch0, int insrc)
+    {
+        sendRoutingInt ("/ch/" + nn (ch0) + "/config/insrc", insrc);
+    }
+
+    // USB Returns: qual retorno USB mono alimenta o canal (enum usbmono).
+    void sendChannelReturnSource (int ch0, int rtnsrc)
+    {
+        sendRoutingInt ("/ch/" + nn (ch0) + "/config/rtnsrc", rtnsrc);
+    }
+
+    // USB Sends: origem + tap (enum routingsrc / routetap).
+    void sendUsbSendSource (int out0, int src) { sendRoutingInt ("/routing/usb/"  + nn (out0) + "/src", src); }
+    void sendUsbSendTap    (int out0, int tap) { sendRoutingInt ("/routing/usb/"  + nn (out0) + "/pos", tap); }
+
+    // Ultranet (P16): origem + tap (enum p16src / routetap).
+    void sendP16Source (int p160, int src) { sendRoutingInt ("/routing/p16/" + nn (p160) + "/src", src); }
+    void sendP16Tap    (int p160, int tap) { sendRoutingInt ("/routing/p16/" + nn (p160) + "/pos", tap); }
+
+    // Aux Out: origem + tap (enum p16src / routetap).
+    void sendAuxOutSource (int aux0, int src) { sendRoutingInt ("/routing/aux/" + nn (aux0) + "/src", src); }
+    void sendAuxOutTap    (int aux0, int tap) { sendRoutingInt ("/routing/aux/" + nn (aux0) + "/pos", tap); }
+
+    // Main Out: origem (enum mainsrc). Sem pos (tap local/referência).
+    void sendMainOutSource (int main0, int src) { sendRoutingInt ("/routing/main/" + nn (main0) + "/src", src); }
+
+    // Pede à mesa o estado atual de todo o roteamento In/Out (lê de volta via
+    // routingValues). Enfileira num pump dedicado (não conflita com a fila de
+    // parâmetros de canal). Chamado pela mensagem thread, ao abrir o painel.
+    void requestRoutingState()
+    {
+        if (! active)
+            return;
+
+        routingPending.clear();
+        routingPendingPos = 0;
+
+        using namespace XAirRouting;
+
+        for (int tab = 0; tab < kNumTabs; ++tab)
+        {
+            const int rows = rowCountForTab (tab);
+
+            for (int row = 0; row < rows; ++row)
+            {
+                if (const auto src = sourceAddress (tab, row); src.isNotEmpty())
+                    routingPending.push_back (src);
+
+                if (tabHasTap (tab))
+                    if (const auto tap = tapAddress (tab, row); tap.isNotEmpty())
+                        routingPending.push_back (tap);
+            }
+        }
+    }
+
+    // Último valor lido de um endereço de roteamento (true se a mesa respondeu).
+    bool getRoutingValue (const String& address, int& out) const
+    {
+        const auto it = routingValues.find (address);
+
+        if (it == routingValues.end())
+            return false;
+
+        out = it->second;
+        return true;
+    }
+
+    bool hasRoutingValues() const   { return ! routingValues.empty(); }
+    void clearRoutingValues()       { routingValues.clear(); }
+
     // Envia um parâmetro do canal (ganho, gate, compressor, EQ...) em valor real.
     void sendParam (int ch, int id, double value)
     {
@@ -494,6 +585,17 @@ private:
             pendingPos = 0;
         }
 
+        // Readback do roteamento In/Out (painel In/Out): ~10 por tick para não
+        // inundar a mesa; fila dedicada, independente da de parâmetros de canal.
+        for (int k = 0; k < 10 && routingPendingPos < routingPending.size(); ++k)
+            sendQuery (routingPending[routingPendingPos++]);
+
+        if (routingPendingPos >= routingPending.size())
+        {
+            routingPending.clear();
+            routingPendingPos = 0;
+        }
+
         // Varredura de solo/comp: 1 canal por ciclo (a cada 0,5 s; ciclo completo
         // cobre os 18 canais). Evita flood de queries na mesa.
         if (ticks % 10 == 0)
@@ -558,6 +660,32 @@ private:
             connectionLostFired = false;
             setConnected (true);
             return;
+        }
+
+        // Readback do roteamento In/Out: /routing/... e /ch/NN/config/{insrc,rtnsrc}.
+        // Guardado em routingValues (endereço -> valor). Aceita int ou float.
+        {
+            const bool isRouting = address.startsWith ("/routing/")
+                || (address.startsWith ("/ch/")
+                    && (address.endsWith ("/config/insrc") || address.endsWith ("/config/rtnsrc")));
+
+            if (isRouting && m.size() >= 1)
+            {
+                int v = 0;
+
+                if (m[0].isInt32())
+                    v = m[0].getInt32();
+                else if (m[0].isFloat32())
+                    v = (int) std::lround (m[0].getFloat32());
+                else
+                    return;   // não é valor: ignora
+
+                routingValues[address] = v;
+                timedOut = false;
+                connectionLostFired = false;
+                setConnected (true);
+                return;
+            }
         }
 
         // Master LR: fader/on reais.
@@ -867,6 +995,11 @@ private:
     int ticksSinceReply = 0;   // ticks (50 ms) desde a última resposta da mesa
     std::vector<String> pending;
     size_t pendingPos = 0;
+
+    // Readback do roteamento In/Out (requestRoutingState -> routingValues).
+    std::vector<String> routingPending;
+    size_t routingPendingPos = 0;
+    std::unordered_map<String, int> routingValues;
 
     std::array<std::array<float, kNumChannels>, kMonitorTargets> channelSendLevels {};
     std::array<std::array<bool, kNumChannels>, kMonitorTargets> channelSendOn {};
