@@ -4,6 +4,12 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [0.9.6] — 2026-12-26
+### Teste
+- Versão de teste para validar o changelog exibido na janela de atualização (0.9.5 → 0.9.6).
+
+---
+
 ## [0.9.5] — 2026-12-26
 ### Novidades e Recursos
 - **Changelog na janela de atualização:** a janela "Atualização disponível" mostra o que muda entre a versão instalada e a nova (as seções do CHANGELOG.md correspondentes), em área rolável.
