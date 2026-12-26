@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MR18Daw VERSION 0.9.3)
+project(MR18Daw VERSION 0.9.4)
 
 if (APPLE)
     enable_language(OBJCXX)

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-universal}"
 DIST_DIR="${DIST_DIR:-$ROOT/dist-test}"
-VERSION="${VERSION:-0.9.3}"
+VERSION="${VERSION:-0.9.4}"
 NAME="MR18-DAW-${VERSION}-teste"
 APPBUILD="$BUILD_DIR/MR18Daw_artefacts/Release/MR18 DAW.app"
 STAGE="$DIST_DIR/dmg-stage"

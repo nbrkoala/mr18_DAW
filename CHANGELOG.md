@@ -4,6 +4,11 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [0.9.4] — 2026-12-26
+- Versão de teste para validar a atualização automática com a nova janela de atualização (barra de progresso).
+
+---
+
 ## [0.9.3] — 2026-12-26
 ### Ajustes
 - **Barra de progresso na janela de atualização:** a janela "Atualização disponível" (que abre ao detectar uma versão nova) agora mostra a barra de progresso do download ali mesmo, ao clicar em Instalar — em vez de no painel de Configurações.

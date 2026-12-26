@@ -94,4 +94,4 @@ A calibração (delta) é salva por dispositivo em `settings.xml` e aplicada ao 
 
 ---
 
-*Este guia acompanha a versão 0.9.3.*
+*Este guia acompanha a versão 0.9.4.*
