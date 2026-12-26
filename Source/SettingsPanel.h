@@ -150,10 +150,6 @@ public:
         updateStatus.setText (TRANS ("Versão atual: ") + String ("0.0.0"), dontSendNotification);
         updateStatus.setFont (Font (13.0f));
         updateStatus.setColour (Label::textColourId, Colour (0xffb8c2c8));
-        downloadBar.setPercentageDisplay (true);
-        downloadBar.setVisible (false);
-        downloadBar.setColour (juce::ProgressBar::backgroundColourId, Colour (0xff181c24));
-        downloadBar.setColour (juce::ProgressBar::foregroundColourId, Colour (0xff38BDF8));
         checkUpdatesButton.onClick = [this] { if (onCheckForUpdates) onCheckForUpdates(); };
         autoCheckToggle.setToggleState (settings.autoCheckUpdates, dontSendNotification);
         autoCheckToggle.onClick = [this]
@@ -168,8 +164,7 @@ public:
                                                             &metronomeLabel, &metronomeOutputLabel, &metronomeOutputBox,
                                                             &metronomeSoundLabel, &metronomeSoundValue, &chooseMetronomeSoundButton, &resetMetronomeSoundButton,
                                                             &pluginsLabel, &vst3Toggle, &auToggle, &restartNote,
-                                                            &updatesTitle, &updateStatus, &checkUpdatesButton, &autoCheckToggle,
-                                                            &downloadBar })
+                                                            &updatesTitle, &updateStatus, &checkUpdatesButton, &autoCheckToggle })
             leftContent.addAndMakeVisible (c);
 
         // Coluna esquerda rolável: a lista já é mais alta que a janela e cresce com novas opções.
@@ -195,24 +190,10 @@ public:
         updateStatus.setText (text, dontSendNotification);
     }
 
-    // Mostra/atualiza a barra de progresso durante o download da atualização (p em 0..1).
-    void setDownloadProgress (double p)
-    {
-        downloadProgressValue = juce::jlimit (0.0, 1.0, p);
-        downloadBar.setVisible (true);
-        downloadBar.repaint();
-    }
-
     void setChecking (bool checking)
     {
         checkUpdatesButton.setEnabled (! checking);
         checkUpdatesButton.setButtonText (checking ? TRANS ("Aguarde...") : TRANS ("Verificar agora"));
-
-        if (checking)   // nova verificação: esconde a barra de download anterior
-        {
-            downloadBar.setVisible (false);
-            downloadProgressValue = 0.0;
-        }
     }
 
     void paint (Graphics& g) override { g.fillAll (Colour (0xff323e44)); }
@@ -270,7 +251,6 @@ public:
         updateRow.removeFromLeft (8);
         updateStatus.setBounds (updateRow);
         autoCheckToggle.setBounds (row());
-        downloadBar.setBounds (row (20));
 
         leftContent.setSize (contentW, content.getY() + 8);
 
@@ -366,8 +346,6 @@ private:
     Label updatesTitle, updateStatus;
     TextButton checkUpdatesButton { TRANS ("Verificar agora") };
     ToggleButton autoCheckToggle { TRANS ("Verificar atualizações ao abrir") };
-    double downloadProgressValue = 0.0;                  // fração 0..1 lida pelo ProgressBar
-    juce::ProgressBar downloadBar { downloadProgressValue };
 
     // Coluna esquerda rolável (o conteúdo é mais alto que a janela).
     Component leftContent;

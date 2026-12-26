@@ -50,6 +50,7 @@
 #include "PluginsPanel.h"
 #include "LatencyBar.h"
 #include "LoopbackDialog.h"
+#include "UpdateDialog.h"
 #include "SettingsPanel.h"
 #include "UpdateChecker.h"
 #include "RemoteShowServer.h"
@@ -2639,11 +2640,14 @@ public:
 
         updateChecker.onDownloadProgress = [safe = juce::Component::SafePointer<MainComponent> (this)] (double p)
         {
-            if (safe != nullptr && safe->settingsPanel != nullptr)
-            {
+            if (safe == nullptr)
+                return;
+
+            if (safe->updateDialog != nullptr)
+                safe->updateDialog->setProgress (p);
+
+            if (safe->settingsPanel != nullptr)
                 safe->settingsPanel->setUpdateStatus (TRANS ("Baixando atualização... ") + String (roundToInt (p * 100.0)) + "%");
-                safe->settingsPanel->setDownloadProgress (p);
-            }
         };
 
         updateChecker.onDownloaded = [safe = juce::Component::SafePointer<MainComponent> (this)] (juce::File zip)
@@ -2663,6 +2667,12 @@ public:
             {
                 safe->settingsPanel->setChecking (false);
                 safe->settingsPanel->setUpdateStatus (TRANS ("Falha na atualização: ") + message);
+            }
+
+            if (safe->updateDialog != nullptr)
+            {
+                safe->updateDialog->setError (message);   // mostra o erro na própria janela
+                return;
             }
 
             juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
@@ -4886,41 +4896,27 @@ private:
         askToInstallUpdate (r);
     }
 
+    // Janela própria "Atualização disponível": oferece a atualização e mostra
+    // a barra de progresso do download na MESMA janela.
     void askToInstallUpdate (const UpdateChecker::Release& r)
     {
-        String message;
-        message << TRANS ("Uma nova versão está disponível: ") << r.version << "\n\n";
-
-        if (r.notes.isNotEmpty())
-            message << r.notes << "\n\n";
+        String sizeText;
 
         if (r.size > 0)
-            message << TRANS ("Tamanho do download: ") << File::descriptionOfSizeInBytes (r.size) << "\n\n";
+            sizeText = TRANS ("Tamanho do download: ") + File::descriptionOfSizeInBytes (r.size);
 
-        message << TRANS ("Baixar e instalar agora? O app vai fechar e reabrir.");
-
-        auto opts = juce::MessageBoxOptions()
-                        .withIconType (juce::MessageBoxIconType::InfoIcon)
-                        .withTitle (TRANS ("Atualização disponível"))
-                        .withMessage (message)
-                        .withButton (TRANS ("Instalar"))
-                        .withButton (TRANS ("Depois"));
+        auto* content = new UpdateDialogComponent (r.version, r.notes, sizeText);
+        content->setSize (480, 340);
 
         juce::Component::SafePointer<MainComponent> safeThis (this);
+        juce::Component::SafePointer<UpdateDialogComponent> safeContent (content);
 
-        juce::AlertWindow::showAsync (opts, [safeThis, r] (int result)
+        content->onInstall = [safeThis, r] ()
         {
             if (safeThis == nullptr)
                 return;
 
             auto* self = safeThis.getComponent();
-
-            if (result != 1)
-            {
-                self->settings.skippedVersion = r.version;
-                self->settings.save();
-                return;
-            }
 
             if (self->player.isPlaying() || self->recorder.isRecording() || self->session.recording)
             {
@@ -4938,6 +4934,9 @@ private:
                 return;
             }
 
+            if (self->updateDialog != nullptr)
+                self->updateDialog->beginDownload();
+
             if (self->settingsPanel != nullptr)
             {
                 self->settingsPanel->setChecking (true);
@@ -4946,7 +4945,32 @@ private:
 
             self->updateCheckInFlight = true;
             self->updateChecker.download (r);
-        });
+        };
+
+        content->onSkip = [safeThis, safeContent, r] ()
+        {
+            if (safeThis != nullptr)
+            {
+                safeThis->settings.skippedVersion = r.version;
+                safeThis->settings.save();
+            }
+
+            if (safeContent != nullptr)
+                if (auto* w = safeContent->findParentComponentOfClass<juce::DialogWindow>())
+                    w->exitModalState (0);
+        };
+
+        updateDialog = content;
+
+        juce::DialogWindow::LaunchOptions opts;
+        opts.dialogTitle = TRANS ("Atualização disponível");
+        opts.content.setOwned (content);
+        opts.componentToCentreAround = this;
+        opts.dialogBackgroundColour = MixerTheme::panel;
+        opts.escapeKeyTriggersCloseButton = true;
+        opts.useNativeTitleBar = false;
+        opts.resizable = false;
+        extraDialogs.push_back (opts.launchAsync());
     }
 
     void installUpdate (const File& zip)
@@ -4968,6 +4992,12 @@ private:
         {
             settingsPanel->setChecking (false);
             settingsPanel->setUpdateStatus (TRANS ("Falha ao instalar: ") + error);
+        }
+
+        if (updateDialog != nullptr)
+        {
+            updateDialog->setError (error);   // erro na própria janela de atualização
+            return;
         }
 
         juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
@@ -13605,6 +13635,7 @@ private:
     juce::Component::SafePointer<juce::DialogWindow> settingsDialog;   // popup de Configurações (null = fechado)
     bool settingsDialogOpen = false;
     UpdateChecker updateChecker;              // verifica/baixa/instala atualizações
+    juce::Component::SafePointer<UpdateDialogComponent> updateDialog;   // janela de atualização aberta
     bool updateCheckInFlight = false;         // verificação ou download em andamento
     bool silentUpdateCheck = false;           // verificação automática (sem aviso se nada mudou)
     std::vector<juce::Component::SafePointer<juce::DialogWindow>> extraDialogs;   // diálogos avulsos (fechados no destrutor)

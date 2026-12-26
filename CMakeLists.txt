@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MR18Daw VERSION 0.9.2)
+project(MR18Daw VERSION 0.9.3)
 
 if (APPLE)
     enable_language(OBJCXX)
@@ -63,6 +63,7 @@ target_sources(MR18Daw PRIVATE
     Source/LatencyTools.h
     Source/LatencyBar.h
     Source/LoopbackDialog.h
+    Source/UpdateDialog.h
     Source/MixerWebPanel.h
     Source/ChannelPanel.h
     Source/PluginsPanel.h
