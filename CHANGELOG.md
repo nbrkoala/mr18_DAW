@@ -4,6 +4,13 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [0.9.1] — 2026-12-26
+### Novidades e Recursos
+- **Versão do app visível na barra superior:** o número da versão (`v0.9.x`) aparece no canto superior direito, junto aos chips de USB/rede.
+- **Barra de progresso no download da atualização:** ao baixar uma atualização, o painel de Configurações mostra uma barra de progresso com porcentagem.
+
+---
+
 ## [0.9.0] — 2026-12-26
 ### Novidades e Recursos
 - **Multi-console (Fase 1 — fundação):**
