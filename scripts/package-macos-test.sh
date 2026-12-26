@@ -24,8 +24,20 @@ mkdir -p "$STAGE" "$ZIPSTAGE"
 ditto "$APPBUILD" "$STAGE/MR18 DAW.app"
 ln -s /Applications "$STAGE/Applications"
 xattr -cr "$STAGE/MR18 DAW.app"
-codesign --force --deep --sign - "$STAGE/MR18 DAW.app"
-codesign --verify --deep --strict "$STAGE/MR18 DAW.app"
+# Assina e verifica; o codesign ocasionalmente grava o selo com hash
+# desatualizado de recursos grandes (ex.: modelos .onnx), então reassina e
+# confere até passar.
+for attempt in 1 2 3 4; do
+    codesign --force --deep --sign - "$STAGE/MR18 DAW.app"
+    if codesign --verify --deep --strict "$STAGE/MR18 DAW.app" 2>/dev/null; then
+        break
+    fi
+    if [[ "$attempt" == 4 ]]; then
+        codesign --verify --deep --strict "$STAGE/MR18 DAW.app"
+    fi
+    echo "Selo de assinatura inválido (tentativa $attempt): reassinando..." >&2
+    sleep 2
+done
 
 ditto "$STAGE/MR18 DAW.app" "$ZIPSTAGE/MR18 DAW.app"
 
@@ -45,12 +57,25 @@ hdiutil create -volname "MR18 DAW $VERSION (teste)" \
 rm -rf "$ZIPSTAGE"
 
 # Verificação real do pacote: extrai com ditto (é assim que o updater instala)
-# e confere a assinatura do app extraído.
+# e confere a assinatura do app extraído. A verificação pode falhar de forma
+# transitória enquanto o Spotlight/QuickLook indexa o app recém-extraído;
+# por isso tenta de novo algumas vezes antes de falhar.
 VERIFY_DIR="$DIST_DIR/zip-verify"
-rm -rf "$VERIFY_DIR"
-mkdir -p "$VERIFY_DIR"
-ditto -x -k "$ZIP" "$VERIFY_DIR"
-codesign --verify --deep --strict "$VERIFY_DIR/MR18 DAW.app"
+VERIFY_OK=0
+for attempt in 1 2 3; do
+    rm -rf "$VERIFY_DIR"
+    mkdir -p "$VERIFY_DIR"
+    ditto -x -k "$ZIP" "$VERIFY_DIR"
+    if codesign --verify --deep --strict "$VERIFY_DIR/MR18 DAW.app" 2>/dev/null; then
+        VERIFY_OK=1
+        break
+    fi
+    echo "Verificação da assinatura falhou (tentativa $attempt): reextraindo..." >&2
+    sleep 2
+done
+if [[ "$VERIFY_OK" != 1 ]]; then
+    codesign --verify --deep --strict "$VERIFY_DIR/MR18 DAW.app"
+fi
 rm -rf "$VERIFY_DIR"
 
 (
