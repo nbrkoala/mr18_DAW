@@ -1597,9 +1597,7 @@ public:
         {
             auto& b = buttons[(size_t) i];
             b.setClickingTogglesState (true);
-            b.setStyle (MixerTheme::interactive, MixerTheme::focus,
-                        MixerTheme::textSecondary, MixerTheme::bg,
-                        MixerTheme::borderSubtle, MixerTheme::focus);
+            applyGroupStyle (b, i);
             b.setFontHeight (9.5f, true);
             b.setButtonText (FaderFlip::baseLabel (i));
             b.setTooltip (flipTooltip (i));
@@ -1632,7 +1630,7 @@ public:
 
         statusLabel.setText (statusText (t), juce::dontSendNotification);
         statusLabel.setColour (juce::Label::textColourId,
-                               t == FaderFlip::kMainLr ? MixerTheme::textSecondary : MixerTheme::focus);
+                               t == FaderFlip::kMainLr ? MixerTheme::textSecondary : groupColour (t));
         repaint();
     }
 
@@ -1684,6 +1682,41 @@ public:
     }
 
 private:
+    // Cores de grupo acompanham a mesa: Bus 1–6 = amarelo, FX 1–4 = azul,
+    // Main LR = neutro (acento ciano quando ativo).
+    static juce::Colour groupColour (int t)
+    {
+        return FaderFlip::isBus (t) ? juce::Colour (0xffFBBF24)   // amarelo (amber)
+             : FaderFlip::isFx  (t) ? juce::Colour (0xff3B82F6)   // azul
+                                    : MixerTheme::focus;          // Main LR (ciano)
+    }
+
+    // Aplica o estilo do grupo ao botão: inativo = fundo escuro tingido + borda/
+    // texto na cor do grupo; ativo = preenchido na cor do grupo + texto de contraste.
+    static void applyGroupStyle (MixerButton& b, int t)
+    {
+        if (FaderFlip::isBus (t))
+        {
+            const juce::Colour base { 0xffFBBF24 };   // amarelo
+            b.setStyle (juce::Colour (0xff2C2510), base,        // offBg, onBg
+                        base, MixerTheme::bg,                   // offText, onText
+                        base, base);                            // offBorder, onBorder
+        }
+        else if (FaderFlip::isFx (t))
+        {
+            const juce::Colour base { 0xff3B82F6 };   // azul
+            b.setStyle (juce::Colour (0xff10233D), base,        // offBg, onBg
+                        juce::Colour (0xff93C5FD), MixerTheme::textPrimary,  // offText, onText
+                        base, base);                            // offBorder, onBorder
+        }
+        else
+        {
+            b.setStyle (MixerTheme::interactive, MixerTheme::focus,
+                        MixerTheme::textSecondary, MixerTheme::bg,
+                        MixerTheme::borderSubtle, MixerTheme::focus);
+        }
+    }
+
     static juce::String statusText (int t)
     {
         return t == FaderFlip::kMainLr

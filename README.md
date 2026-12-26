@@ -47,9 +47,8 @@ Before **MR18 DAW**, playing live with a Mac and a Midas M-Air meant juggling mu
 ![Mixer Tab](docs/screenshots/mixer.png)
 
 ### Remote Control (`/show`) — Desktop & Mobile
-| Desktop (`/show` with setlist) | Mobile (`/show` responsive view) |
-| :---: | :---: |
-| ![Remote control on desktop](docs/screenshots/show-desktop.png) | ![Remote control on mobile](docs/screenshots/show-mobile.png) |
+
+_Screenshots coming soon (desktop setlist view and mobile responsive view)._
 
 ---
 
