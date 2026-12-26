@@ -98,6 +98,42 @@ int main()
         check (count == 4 && near (last, 0.75f), "fader: duplo clique = 0 dB");
     }
 
+    // ---------------- Fader Flip / Sends-on-Faders (mapeamento puro) ----------------
+    {
+        using namespace FaderFlip;
+
+        // Faixa de alvos: Main LR + 6 Bus + 4 FX = 11.
+        check (kNumTargets == 11, "flip: 11 alvos");
+        check (isValidTarget (kMainLr) && isValidTarget (kFirstBus) && isValidTarget (kLastBus)
+                && isValidTarget (kFirstFx) && isValidTarget (kLastFx), "flip: alvos válidos");
+        check (! isValidTarget (-1) && ! isValidTarget (kNumTargets), "flip: alvo inválido");
+        check (isBus (3) && ! isBus (0) && ! isBus (7), "flip: isBus");
+        check (isFx (7) && isFx (10) && ! isFx (6) && ! isFx (0), "flip: isFx");
+
+        // Índice do send OSC coincide com MR18Osc::kMonitorTargets (1..10).
+        check (oscSendIndex (kMainLr) == 0, "flip: Main LR -> send 0 (fader do canal)");
+        check (oscSendIndex (1) == 1 && oscSendIndex (6) == 6, "flip: Bus 1..6 -> send 01..06");
+        check (oscSendIndex (7) == 7 && oscSendIndex (10) == 10, "flip: FX 1..4 -> send 07..10");
+
+        // Rótulos base.
+        check (baseLabel (kMainLr) == "Main LR", "flip: rótulo Main LR");
+        check (baseLabel (1) == "Bus 1" && baseLabel (6) == "Bus 6", "flip: rótulos Bus");
+        check (baseLabel (7) == "FX 1" && baseLabel (10) == "FX 4", "flip: rótulos FX");
+
+        // Apelido customizado (ex.: "Higor") substitui o rótulo base em Bus/FX;
+        // Main LR nunca usa apelido; apelido vazio cai no rótulo base.
+        check (labelWithAlias (1, "Higor") == "Higor", "flip: apelido Bus");
+        check (labelWithAlias (8, "Buda") == "Buda", "flip: apelido FX");
+        check (labelWithAlias (3, "") == "Bus 3", "flip: apelido vazio -> base");
+        check (labelWithAlias (3, "   ") == "Bus 3", "flip: apelido espaços -> base");
+        check (labelWithAlias (kMainLr, "X") == "Main LR", "flip: Main LR ignora apelido");
+
+        // Contagem de alvos por grupo.
+        int buses = 0, fxs = 0;
+        for (int t = 0; t < kNumTargets; ++t) { if (isBus (t)) ++buses; if (isFx (t)) ++fxs; }
+        check (buses == 6 && fxs == 4, "flip: 6 Bus + 4 FX");
+    }
+
     if (failures == 0)
         std::cout << "MixerMathTests: OK" << std::endl;
 

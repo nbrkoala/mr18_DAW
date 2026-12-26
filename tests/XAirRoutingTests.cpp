@@ -355,6 +355,107 @@ static void testPresetBook()
     check (junk.empty(), "xml invalido -> book vazio");
 }
 
+// Política do Default Signal Tap: com applyDefaultTap=false (pos lido da mesa
+// sincronizado), a atribuição da fonte NÃO toca no tap da célula.
+static void testApplyDefaultTapPolicy()
+{
+    auto s = ar::makeDefaultState();
+    check (s.defaultTap == ar::TapPostFader, "default tap inicial = Post Fader");
+
+    // Célula com tap próprio (simulando pos lido da mesa).
+    ar::setCellTap (s, ar::TabAuxOut, 0, ar::TapPreEq);
+    check (s.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPreEq, "tap pré-definido");
+
+    // applyDefaultTap=false: coluna muda, tap é PRESERVADO (não sobrescreve).
+    ar::assignSource (s, ar::TabAuxOut, 0, 10, false);
+    check (s.tabs[ar::TabAuxOut].rows[0].column == 10, "coluna alterada (applyDefaultTap=false)");
+    check (s.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPreEq, "tap preservado (não sobrescreve pos da mesa)");
+
+    // applyDefaultTap=true (padrão): o defaultTap vira o tap da célula.
+    ar::assignSource (s, ar::TabAuxOut, 1, 10);
+    check (s.tabs[ar::TabAuxOut].rows[1].column == 10, "coluna alterada (padrão)");
+    check (s.tabs[ar::TabAuxOut].rows[1].tap == ar::TapPostFader, "tap = defaultTap (padrão)");
+
+    // Assinatura de 4 argumentos continua equivalente a applyDefaultTap=true.
+    auto s2 = ar::makeDefaultState();
+    ar::setCellTap (s2, ar::TabAuxOut, 2, ar::TapInput);
+    ar::assignSource (s2, ar::TabAuxOut, 2, 5);   // 4 args
+    check (s2.tabs[ar::TabAuxOut].rows[2].tap == ar::TapPostFader, "4 args = applyDefaultTap=true");
+}
+
+// Ponte com o LoopbackDialog: resumo da rota + aviso de inconsistência.
+static void testLoopbackBridge()
+{
+    auto s = ar::makeDefaultState();
+
+    // --- cellSummary ---
+    // Aux Out padrão row0 = Bus 1 (col 26), tap Post Fader.
+    check (ar::cellSummary (s, ar::TabAuxOut, 0) == juce::String::fromUTF8 ("Bus 1 · Post Fader"),
+           "cellSummary Bus 1 · Post Fader");
+
+    // Atribuir Ch 11 (col 10) -> "Ch 11 · Post Fader".
+    ar::assignSource (s, ar::TabAuxOut, 0, 10);
+    check (ar::cellSummary (s, ar::TabAuxOut, 0) == juce::String::fromUTF8 ("Ch 11 · Post Fader"),
+           "cellSummary Ch 11 · Post Fader");
+
+    // Aba sem tap (USB Returns): só o rótulo da coluna, sem "· tap".
+    check (ar::cellSummary (s, ar::TabUsbReturns, 0) == juce::String::fromUTF8 ("U 01"),
+           "cellSummary USB Returns sem tap");
+
+    // Célula sem atribuição.
+    s.tabs[(size_t) ar::TabAuxOut].rows[3].column = -1;
+    check (ar::cellSummary (s, ar::TabAuxOut, 3) == juce::String::fromUTF8 ("(sem atribuição)"),
+           "cellSummary sem atribuição");
+
+    // --- routeSummaryForDestination ---
+    // dest 12 = Aux 6 (aux0 = 5).
+    const auto auxSum = ar::routeSummaryForDestination (s, 12);
+    check (auxSum.startsWith (juce::String::fromUTF8 ("Aux 6 ← ")), "routeSummary Aux 6 prefixo");
+    check (auxSum.contains (juce::String::fromUTF8 ("Bus 6")), "routeSummary Aux 6 <- Bus 6 (padrão)");
+
+    // dest 3 = Bus 3 (fora da matriz).
+    const auto busSum = ar::routeSummaryForDestination (s, 3);
+    check (busSum.contains (juce::String::fromUTF8 ("Bus 3")), "routeSummary Bus 3");
+    check (busSum.contains (juce::String::fromUTF8 ("SENDS")), "routeSummary Bus menciona SENDS");
+
+    // dest 0 = Main LR; dest 13 = Ch Direct.
+    check (ar::routeSummaryForDestination (s, 0).contains (juce::String::fromUTF8 ("Main LR")), "routeSummary Main LR");
+    check (ar::routeSummaryForDestination (s, 13).contains (juce::String::fromUTF8 ("Ch Direct")), "routeSummary Ch Direct");
+    check (ar::routeSummaryForDestination (s, 99).isEmpty(), "routeSummary dest inválido vazio");
+
+    // --- usbSendSummary ---
+    // USB Sends row 10 (Out 11), padrão Ch 11 (col 10), tap Analog.
+    check (ar::usbSendSummary (s, 10) == juce::String::fromUTF8 ("USB Out 11 ← Ch 11 · Analog"),
+           "usbSendSummary Out 11");
+    check (ar::usbSendSummary (s, 99).isEmpty(), "usbSendSummary linha inválida vazia");
+
+    // --- routeConsistencyWarning ---
+    // Aux 6 (dest 12) <- Ch 11 (col 10). outIdx deve ser 10 (Out 11).
+    ar::assignSource (s, ar::TabAuxOut, 5, 10);   // Aux 6 <- Ch 11
+
+    // IO de Saída = Out 11 (outIdx 10) e USB Returns do canal 11 = U 11 (padrão): sem aviso.
+    check (ar::routeConsistencyWarning (s, 12, 10).isEmpty(), "sem aviso quando coerente (Out 11 / Ch 11)");
+
+    // IO de Saída = Out 3 (outIdx 2): diverge de Ch 11 -> aviso.
+    const auto w1 = ar::routeConsistencyWarning (s, 12, 2);
+    check (w1.contains (juce::String::fromUTF8 ("Ch 11")), "aviso menciona Ch 11");
+    check (w1.contains (juce::String::fromUTF8 ("Out 3")), "aviso menciona Out 3");
+
+    // Origem não-canal (Bus) -> sem aviso (a cadeia do loopback não depende de Out==K).
+    ar::assignSource (s, ar::TabAuxOut, 5, 26);   // Aux 6 <- Bus 1
+    check (ar::routeConsistencyWarning (s, 12, 2).isEmpty(), "sem aviso quando origem é Bus");
+
+    // Canal 11 não recebe U 11 na USB Returns -> aviso.
+    ar::assignSource (s, ar::TabAuxOut, 5, 10);           // Aux 6 <- Ch 11
+    ar::assignSource (s, ar::TabUsbReturns, 10, 0);       // Ch 11 <- U 01 (errado)
+    const auto w2 = ar::routeConsistencyWarning (s, 12, 10);
+    check (w2.contains (juce::String::fromUTF8 ("USB Returns")), "aviso menciona USB Returns");
+    check (w2.contains (juce::String::fromUTF8 ("canal 11")), "aviso menciona canal 11");
+
+    // Destino Main LR (0) -> nunca há aviso (fora da matriz Aux).
+    check (ar::routeConsistencyWarning (s, 0, 2).isEmpty(), "Main LR sem aviso");
+}
+
 static void testTapLabels()
 {
     check (ar::kNumBaseTaps == 6, "6 taps base");
@@ -380,6 +481,8 @@ int main()
     testOneDestinationPerRow();
     testTapSwitching();
     testDefaultTapAppliedOnAssign();
+    testApplyDefaultTapPolicy();
+    testLoopbackBridge();
     testSerialization();
     testPresetBook();
     testTapLabels();

@@ -67,6 +67,12 @@ public:
 
         addAndMakeVisible (topBar);
 
+        // ---------------- Fader Flip / Sends-on-Faders ----------------
+        // Apelidos da mesa (Bus 1..6 / FX 1..4) via MR18Osc (targets 1..10).
+        flipBar.aliasFor = [this] (int target) { return osc.getMonitorBusName (target); };
+        flipBar.onTargetSelected = [this] (int t) { setFaderFlipMode (t); };
+        addAndMakeVisible (flipBar);
+
         // ---------------- viewport + strips ----------------
         // O holder é dono do viewport (deleteWhenRemoved): a ordem de destruição
         // fica: strips -> holder -> viewport.
@@ -149,12 +155,37 @@ public:
         topBar.setActiveTab (t);
     }
 
+    // Fader Flip: troca o que os faders dos canais + fader mestre mostram e
+    // controlam. 0 = Main LR (normal); 1..6 = Bus 1..6; 7..10 = FX 1..4.
+    // Ao trocar, pede readback na fila dedicada do MR18Osc (message thread —
+    // nunca na audio thread).
+    void setFaderFlipMode (int t)
+    {
+        if (! FaderFlip::isValidTarget (t))
+            return;
+
+        for (auto* st : channelStrips)
+            st->setFaderFlipTarget (t);
+
+        masterStrip->setFaderFlipTarget (t);
+        flipBar.setTarget (t);
+
+        if (t != FaderFlip::kMainLr)
+            osc.requestFaderFlipReadback (t);
+
+        for (auto* st : channelStrips)
+            st->refresh();
+
+        masterStrip->refresh();
+    }
+
     void paint (juce::Graphics& g) override { g.fillAll (MixerTheme::bg); }
 
     void resized() override
     {
         auto r = getLocalBounds();
         topBar.setBounds (r.removeFromTop (MixerTheme::topBarHeight));
+        flipBar.setBounds (r.removeFromTop (MixerTheme::faderFlipBarHeight));
         inspector.setBounds (r.removeFromBottom (MixerTheme::inspectorHeight));
 
         r.reduce (12, 10);
@@ -251,6 +282,9 @@ public:
         topBar.setMonoState (player.isMasterMono());
         topBar.setConnectionStatus (session.oscConnected, mixerName());
 
+        // Apelidos de Bus/FX chegam via OSC (/bus/N/config/name, /fxsend/N/config/name).
+        flipBar.refreshLabels();
+
         // O Inspector segue o canal selecionado em qualquer lugar do app.
         if (session.selected != lastInspectorSelected)
         {
@@ -324,6 +358,7 @@ private:
     juce::String pendingIp;
 
     MixerTopBar topBar;
+    FaderFlipBar flipBar;
     juce::Viewport viewport;
     juce::Component* stripsHolder = nullptr;   // dono: viewport (deleteWhenRemoved)
     juce::OwnedArray<MixerStripView> channelStrips;   // 16 mono + AUX (índice 16)

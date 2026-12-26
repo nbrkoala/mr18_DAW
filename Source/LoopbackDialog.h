@@ -4,6 +4,9 @@
 #include "MixerTheme.h"
 #include "Player.h"
 #include "AppSettings.h"
+#include "XAirRoutingModel.h"   // resumo da rota ativa (camada pura, sem OSC/GUI)
+
+namespace ar = XAirRouting;
 
 // ============================================================================
 // Teste de latência real por loopback físico (cabo XLR).
@@ -131,6 +134,16 @@ public:
         guideLabel.setMinimumHorizontalScale (0.72f);
         guideLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
 
+        // Resumo da rota ativa do painel In/Out (estado persistido em
+        // settings.xml). Só leitura: nenhum OSC é escrito aqui — a separação
+        // entre IO USB (loopbackOutCh) e referência física
+        // (loopbackDestination) permanece intacta.
+        addAndMakeVisible (routeLabel);
+        routeLabel.setFont (MixerTheme::monoFont (10.5f, false));
+        routeLabel.setJustificationType (juce::Justification::topLeft);
+        routeLabel.setMinimumHorizontalScale (0.72f);
+        routeLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+
         setupButton (startButton, MixerTheme::interactive, MixerTheme::textPrimary, true);
         startButton.setButtonText (juce::String::fromUTF8 ("Iniciar medição"));
         startButton.onClick = [this] { startMeasurement(); };
@@ -204,6 +217,12 @@ public:
         refreshDeviceChoices();
         refreshCalibrationLabel();
         refreshGuide();
+
+        // Poller leve (message thread): se o painel In/Out salvar um novo
+        // estado enquanto este diálogo está aberto, o resumo se atualiza.
+        lastSeenRoutingState = settings.inOutRoutingState;
+        scheduleRoutePoll();
+
         setStatus (juce::String::fromUTF8 ("Pronto. Escolha IO de Saída, Destino físico e Input (Return); configure a mesa conforme a orientação acima."),
                    MixerTheme::textSecondary);
     }
@@ -251,6 +270,10 @@ public:
         guideLabel.setBounds (guideRect.reduced (8, 6));
         r.removeFromTop (6);
 
+        routeRect = r.removeFromTop (58);
+        routeLabel.setBounds (routeRect.reduced (8, 4));
+        r.removeFromTop (6);
+
         auto buttons = r.removeFromTop (30);
         startButton.setBounds (buttons.removeFromLeft (120));
         buttons.removeFromLeft (8);
@@ -281,6 +304,15 @@ public:
             g.fillRoundedRectangle (guideRect.toFloat(), 4.0f);
             g.setColour (MixerTheme::border);
             g.drawRoundedRectangle (guideRect.toFloat().reduced (0.5f), 4.0f, 1.0f);
+        }
+
+        // Caixa do resumo da rota ativa (painel In/Out).
+        if (routeRect.getWidth() > 0 && routeRect.getHeight() > 0)
+        {
+            g.setColour (MixerTheme::well);
+            g.fillRoundedRectangle (routeRect.toFloat(), 4.0f);
+            g.setColour (MixerTheme::border);
+            g.drawRoundedRectangle (routeRect.toFloat().reduced (0.5f), 4.0f, 1.0f);
         }
 
         // Barra do medidor de retorno (preenchida pelo pico capturado na entrada).
@@ -467,7 +499,8 @@ private:
     }
 
     // Atualiza o resumo do modo ("Cadeia:"), a orientação de roteamento na
-    // mesa (com o Destino físico escolhido) e o botão de fonte USB/RTN.
+    // mesa (com o Destino físico escolhido), o resumo da rota ativa (In/Out)
+    // e o botão de fonte USB/RTN.
     void refreshGuide()
     {
         const auto cfg = currentRouting();
@@ -477,12 +510,75 @@ private:
         chainLabel.setColour (juce::Label::textColourId, warn ? MixerTheme::amber : MixerTheme::textSecondary);
 
         guideLabel.setText (LatencyTools::Loopback::routingGuide (cfg), juce::dontSendNotification);
+        refreshRouteSummary (cfg);
 
         usbButton.setButtonText (cfg.outputChannel >= 0
                                      ? juce::String::fromUTF8 ("USB/RTN canal ") + juce::String (cfg.outputChannel + 1)
                                            + juce::String::fromUTF8 (" (OSC)")
                                      : juce::String::fromUTF8 ("Fonte USB (OSC)"));
         usbButton.setEnabled (! isTimerRunning() && cfg.outputChannel >= 0 && prepareUsbSource != nullptr);
+    }
+
+    // Resumo da rota ativa do painel In/Out (estado vivo persistido em
+    // settings.xml pelo XAirRoutingPanel). Só leitura — não envia OSC nem
+    // salva settings.xml; a separação IO USB <-> referência física permanece.
+    void refreshRouteSummary (const LatencyTools::Loopback::RoutingConfig& cfg)
+    {
+        ar::RoutingState st;
+
+        if (! ar::stateFromXml (settings.inOutRoutingState, st))
+        {
+            routeLabel.setText (juce::String::fromUTF8 (
+                "Rota ativa (In/Out): sem estado salvo — use \"Abrir In/Out Routing\" "
+                "para configurar a matriz e persistir o preset."),
+                juce::dontSendNotification);
+            routeLabel.setColour (juce::Label::textColourId, MixerTheme::textTertiary);
+            return;
+        }
+
+        const auto dest = ar::routeSummaryForDestination (st, cfg.physicalDestination);
+        const auto usb  = ar::usbSendSummary (st, cfg.outputChannel);
+        const auto warn = ar::routeConsistencyWarning (st, cfg.physicalDestination, cfg.outputChannel);
+
+        juce::String text = juce::String::fromUTF8 ("Rota ativa (In/Out): ") + dest;
+
+        if (usb.isNotEmpty())
+            text << "\n" << usb;
+
+        if (warn.isNotEmpty())
+        {
+            text << "\n" << warn;
+            routeLabel.setColour (juce::Label::textColourId, MixerTheme::amber);
+        }
+        else
+        {
+            routeLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        }
+
+        routeLabel.setText (text, juce::dontSendNotification);
+    }
+
+    // Poller do estado In/Out externo: roda só na message thread, compara o
+    // String já carregado em memória (sem disco) e reparseia apenas quando
+    // mudou. Reagenda-se enquanto o componente viver (SafePointer corta no
+    // destrutor). Não interfere no timer de medição (juce::Timer é único).
+    void scheduleRoutePoll()
+    {
+        juce::Component::SafePointer<LoopbackDialogComponent> safe (this);
+
+        juce::Timer::callAfterDelay (400, [safe]
+        {
+            if (safe == nullptr)
+                return;
+
+            if (safe->settings.inOutRoutingState != safe->lastSeenRoutingState)
+            {
+                safe->lastSeenRoutingState = safe->settings.inOutRoutingState;
+                safe->refreshRouteSummary (safe->currentRouting());
+            }
+
+            safe->scheduleRoutePoll();
+        });
     }
 
     // Ao marcar "Incluir plugins": acha os canais com plugin, já seleciona o
@@ -826,7 +922,7 @@ private:
     AppSettings& settings;
 
     juce::Label titleLabel, infoLabel, outLabel, destLabel, inLabel, resultLabel, calLabel, signalLabel;
-    juce::Label chainLabel, guideLabel;
+    juce::Label chainLabel, guideLabel, routeLabel;
     juce::ComboBox outBox, destBox, inBox;
     juce::TextButton startButton, usbButton, clearButton, routingButton, closeButton;
     juce::ToggleButton chainToggle;   // medir atravessando a cadeia de plugins
@@ -836,6 +932,8 @@ private:
     float meterLevel = 0.0f;           // pico de retorno (0..1) lido do Player
     juce::Rectangle<int> meterRect;    // barra pintada em paint()
     juce::Rectangle<int> guideRect;    // caixa da orientação de roteamento
+    juce::Rectangle<int> routeRect;    // caixa do resumo da rota ativa (In/Out)
+    juce::String lastSeenRoutingState; // detecta mudança do preset In/Out externo
     int probeOutCh = -1;               // seleção usada na medição em andamento
     int probeInCh = -1;
     int probeChainCh = -1;

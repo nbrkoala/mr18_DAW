@@ -259,7 +259,7 @@ private:
         }
         else if (action == "send")
         {
-            // Aba Sends: envio do canal para Bus 1..6 / FXSnd 1..2 (valor 0..100).
+            // Aba Sends: envio do canal para Bus 1..6 / FX 1..4 (valor 0..100).
             const int sendCh = params.getValue ("ch", "-1").getIntValue();
             const int target = params.getValue ("target", "-1").getIntValue();
             const double value = params.getValue ("value", "0").getDoubleValue();

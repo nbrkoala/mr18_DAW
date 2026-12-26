@@ -42,15 +42,18 @@ public:
     bool hasTimedOut() const { return timedOut; }
 
     // ---------------- Personal monitoring / X-Air Bus readback ----------------
-    // Targets 1..6 = Bus1..Bus6; targets 7..8 = FXSnd1/FXSnd2.
-    static constexpr int kMonitorTargets = 8;
+    // Targets 1..6 = Bus1..Bus6; targets 7..10 = FX 1..4 (Fader Flip).
+    // Catálogo X-Air (xr18): "Sends 07-10 are the FX buses" e /fxsend/1..4
+    // expõem mix/fader + mix/on + config/name (todos rw).
+    static constexpr int kMonitorTargets = 10;
 
     // X-Air verified OSC scheme (XAir scene + readback against MR18):
-    //   /ch/NN/mix/MM/level  (NN channel 1..18; MM send/bus 1..8; float normalized 0..1)
+    //   /ch/NN/mix/MM/level  (NN channel 1..18; MM send 01..10: 01..06 = Bus 1..6,
+    //                         07..10 = FX 1..4; float normalized 0..1)
     //   /bus/N/mix/fader     (N bus 1..6; float normalized X-Air level 0..1)
     //   /bus/N/config/name   (N bus 1..6; string real name)
-    //   /fxsend/N/mix/fader  (N FXSnd 1..2; float normalized X-Air level 0..1)
-    //   /fxsend/N/config/name(N FXSnd 1..2; string real name)
+    //   /fxsend/N/mix/fader  (N FX 1..4; float normalized X-Air level 0..1)
+    //   /fxsend/N/config/name(N FX 1..4; string real name)
     void sendChannelMonitorSend (int ch, int targetOneBased, float value)
     {
         const int source = juce::jlimit (0, kNumChannels - 1, ch);
@@ -166,8 +169,59 @@ public:
 
         for (int bus = 1; bus <= 6; ++bus)
             sendQuery ("/bus/" + String (bus) + "/config/name");
-        sendQuery ("/fxsend/1/config/name");
-        sendQuery ("/fxsend/2/config/name");
+
+        for (int fx = 1; fx <= 4; ++fx)
+            sendQuery ("/fxsend/" + String (fx) + "/config/name");
+    }
+
+    // ---------------- Fader Flip / Sends-on-Faders (Mixer) ----------------
+    // Mute do alvo de monitoramento: Bus 1..6 -> /bus/N/mix/on; FX 1..4 ->
+    // /fxsend/N/mix/on (ambos rw no catálogo X-Air). Atualiza o estado local.
+    void setMonitorTargetMuted (int targetOneBased, bool muted)
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        busMuted[(size_t) (target - 1)] = muted;
+
+        if (target <= 6)
+            sendBusMute (target - 1, muted);
+        else
+            sendFxSendMute (target - 7, muted);
+    }
+
+    bool getMonitorTargetMuted (int targetOneBased) const
+    {
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        return busMuted[(size_t) (target - 1)];
+    }
+
+    // Ao trocar o alvo do Fader Flip, enfileira a leitura de nome + fader do
+    // destino e dos 18 envios de canal (mix/01..10). A fila é drenada no
+    // timerCallback (message thread) — nunca na audio thread.
+    void requestFaderFlipReadback (int targetOneBased)
+    {
+        if (! active)
+            return;
+
+        const int target = juce::jlimit (1, kMonitorTargets, targetOneBased);
+        const String mix = String (target).paddedLeft ('0', 2);
+
+        flipPending.clear();
+        flipPendingPos = 0;
+
+        if (target <= 6)
+        {
+            flipPending.push_back ("/bus/" + String (target) + "/config/name");
+            flipPending.push_back ("/bus/" + String (target) + "/mix/fader");
+        }
+        else
+        {
+            const String fx = String (target - 6);
+            flipPending.push_back ("/fxsend/" + fx + "/config/name");
+            flipPending.push_back ("/fxsend/" + fx + "/mix/fader");
+        }
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            flipPending.push_back (path (ch, "mix/" + mix + "/level"));
     }
 
     float getChannelMonitorSendLevel (int ch, int targetOneBased) const
@@ -596,6 +650,16 @@ private:
             routingPendingPos = 0;
         }
 
+        // Readback do Fader Flip (Mixer): nome + fader do alvo + 18 envios.
+        for (int k = 0; k < 10 && flipPendingPos < flipPending.size(); ++k)
+            sendQuery (flipPending[flipPendingPos++]);
+
+        if (flipPendingPos >= flipPending.size())
+        {
+            flipPending.clear();
+            flipPendingPos = 0;
+        }
+
         // Varredura de solo/comp: 1 canal por ciclo (a cada 0,5 s; ciclo completo
         // cobre os 18 canais). Evita flood de queries na mesa.
         if (ticks % 10 == 0)
@@ -808,7 +872,8 @@ private:
             return;
         }
 
-        // FXSnd real: /fxsend/N/config/name + /fxsend/N/mix/fader (N=1..2; targets 7..8)
+        // FX send real: /fxsend/N/config/name + /fxsend/N/mix/fader + /fxsend/N/mix/on
+        // (N = 1..4; targets 7..10).
         if (address.startsWith ("/fxsend/"))
         {
             auto fxParts = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");   // "fxsend","1","mix","fader"
@@ -818,8 +883,8 @@ private:
             if (fxParts[1].length() > 6)
                 return;
 
-            const int slot = juce::jlimit (1, 2, fxParts[1].getIntValue());
-            const int target = 6 + slot - 1;   // FXSnd1 target 7; FXSnd2 target 8
+            const int slot = juce::jlimit (1, 4, fxParts[1].getIntValue());
+            const int target = 6 + slot - 1;   // FX1 target 7 ... FX4 target 10
             bool fxChanged = false;
 
             if (fxParts[2] == "config" && fxParts[3] == "name" && m[0].isString())
@@ -835,6 +900,11 @@ private:
                     busVolumes[(size_t) target] = juce::jlimit (0.0f, 1.0f, fv);
                     fxChanged = true;
                 }
+            }
+            else if (fxParts[2] == "mix" && fxParts[3] == "on" && m[0].isInt32())
+            {
+                busMuted[(size_t) target] = (m[0].getInt32() == 0);   // "on"=1 = sem mute
+                fxChanged = true;
             }
 
             if (fxChanged)
@@ -1000,6 +1070,11 @@ private:
     std::vector<String> routingPending;
     size_t routingPendingPos = 0;
     std::unordered_map<String, int> routingValues;
+
+    // Fila de readback do Fader Flip (requestFaderFlipReadback), drenada no
+    // timerCallback (~10 por tick), independente das filas de canal e In/Out.
+    std::vector<String> flipPending;
+    size_t flipPendingPos = 0;
 
     std::array<std::array<float, kNumChannels>, kMonitorTargets> channelSendLevels {};
     std::array<std::array<bool, kNumChannels>, kMonitorTargets> channelSendOn {};

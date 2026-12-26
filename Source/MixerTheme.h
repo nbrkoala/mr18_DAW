@@ -49,6 +49,7 @@ namespace MixerTheme
     // ---------------- Métricas globais ----------------
     constexpr int grid                = 4;
     constexpr int topBarHeight        = 52;
+    constexpr int faderFlipBarHeight  = 30;   // seletor Fader Flip / Sends-on-Faders
     constexpr int inspectorHeight     = 250;
     constexpr int controlHeight       = 26;
     constexpr int stripHeaderHeight   = 42;

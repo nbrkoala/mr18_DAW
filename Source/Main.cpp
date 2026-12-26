@@ -5796,7 +5796,7 @@ private:
         // Ponte: abre o painel de roteamento In/Out (estilo X AIR Edit).
         content->openInRouting = [this] { showInRoutingPanel(); };
 
-        content->setSize (820, 680);
+        content->setSize (820, 760);   // + caixa do resumo da rota ativa (In/Out)
 
         juce::DialogWindow::LaunchOptions opts;
         opts.dialogTitle = juce::String::fromUTF8 ("Medir latência (loopback)");

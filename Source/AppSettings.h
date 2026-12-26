@@ -53,6 +53,11 @@ struct AppSettings
     // Escrito/salvo apenas na thread de mensagens (nunca na thread de áudio).
     String inOutPresets;
 
+    // Estado VIVO da matriz In/Out (todas as abas + Default Signal Tap), XML.
+    // Persistido a cada alteração no XAirRoutingPanel (message thread) para o
+    // LoopbackDialog mostrar o resumo da rota ativa sem abrir o painel.
+    String inOutRoutingState;
+
     static File file() { return appDataDir().getChildFile ("settings.xml"); }
 
     static File metronomeDir()
@@ -102,6 +107,7 @@ struct AppSettings
             loopbackInCh = xml->getIntAttribute ("loopbackInCh", -1);
             loopbackDestination = xml->getIntAttribute ("loopbackDestination", 0);
             inOutPresets = xml->getStringAttribute ("inOutPresets");
+            inOutRoutingState = xml->getStringAttribute ("inOutRoutingState");
         }
 
         if (recordingsFolder == File())
@@ -147,6 +153,7 @@ struct AppSettings
         x.setAttribute ("loopbackInCh", loopbackInCh);
         x.setAttribute ("loopbackDestination", loopbackDestination);
         x.setAttribute ("inOutPresets", inOutPresets);
+        x.setAttribute ("inOutRoutingState", inOutRoutingState);
 
         // Escrita atômica (temp + rename na mesma pasta): crash no meio não
         // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).

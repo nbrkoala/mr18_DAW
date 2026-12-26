@@ -12,6 +12,60 @@
 // pelo Session/MR18Osc na thread de mensagens (S/M/ARM/faders/sends).
 // ============================================================================
 
+// ============================================================================
+// Fader Flip / Sends-on-Faders: mapeamento PURO alvo -> OSC (testável sem GUI).
+//
+// Alvos: 0 = Main LR (faders normais do canal + /lr/mix/fader),
+//        1..6 = Bus 1..6,  7..10 = FX 1..4.
+//
+// Endereços (confirmados no catálogo X-Air / xr18):
+//  - envio do canal:  /ch/NN/mix/0S/level  com S = alvo
+//                     (Bus N -> 01..06; FX N -> 07..10, "Sends 07-10 are the FX buses");
+//  - fader do destino: Bus N -> /bus/N/mix/fader;  FX N -> /fxsend/N/mix/fader;
+//  - mute do destino: Bus N -> /bus/N/mix/on;      FX N -> /fxsend/N/mix/on;
+//  - apelidos:        /bus/N/config/name, /fxsend/N/config/name.
+// ============================================================================
+namespace FaderFlip
+{
+    constexpr int kMainLr     = 0;
+    constexpr int kFirstBus   = 1;
+    constexpr int kLastBus    = 6;
+    constexpr int kFirstFx    = 7;
+    constexpr int kLastFx     = 10;
+    constexpr int kNumTargets = 11;   // Main LR + 6 Bus + 4 FX
+
+    inline bool isValidTarget (int t) { return t >= kMainLr && t <= kLastFx; }
+    inline bool isBus (int t) { return t >= kFirstBus && t <= kLastBus; }
+    inline bool isFx  (int t) { return t >= kFirstFx && t <= kLastFx; }
+
+    // Índice do send OSC (1..10) para o alvo; 0 = Main LR (fader do canal).
+    // Coincide com MR18Osc::kMonitorTargets (targets 1..6 = Bus, 7..10 = FX).
+    inline int oscSendIndex (int t)
+    {
+        return isValidTarget (t) ? t : 0;
+    }
+
+    // Rótulo base (sem apelido customizado da mesa).
+    inline juce::String baseLabel (int t)
+    {
+        if (t == kMainLr) return juce::String::fromUTF8 ("Main LR");
+        if (isBus (t))    return juce::String ("Bus ") + juce::String (t);
+        if (isFx  (t))    return juce::String ("FX ") + juce::String (t - kFirstFx + 1);
+        return {};
+    }
+
+    // Rótulo com apelido customizado (ex.: "Higor") quando existir; o Main LR
+    // nunca usa apelido.
+    inline juce::String labelWithAlias (int t, const juce::String& alias)
+    {
+        if (! isBus (t) && ! isFx (t))
+            return baseLabel (t);
+
+        const auto trimmed = alias.trim();
+        return trimmed.isNotEmpty() ? trimmed : baseLabel (t);
+    }
+}
+
 // Botão com a paleta do briefing (4 px de raio, sem texto truncado).
 class MixerButton : public juce::Button
 {
@@ -866,8 +920,17 @@ public:
             if (kind == Kind::Master)
             {
                 lastFaderChangeMs = juce::Time::getMillisecondCounter();
-                osc.sendMainFader (v);
-                osc.setMainFader (v);
+
+                // Fader Flip: o fader mestre controla o destino selecionado
+                // (Bus N -> /bus/N/mix/fader; FX N -> /fxsend/N/mix/fader).
+                if (flipTarget > FaderFlip::kMainLr)
+                    osc.setMonitorBusVolume (flipTarget, v);
+                else
+                {
+                    osc.sendMainFader (v);
+                    osc.setMainFader (v);
+                }
+
                 updateFaderText();
                 return;
             }
@@ -877,6 +940,16 @@ public:
             if (ch < 0) return;
 
             lastFaderChangeMs = juce::Time::getMillisecondCounter();
+
+            // Fader Flip: os faders dos canais controlam os envios para o
+            // destino selecionado (/ch/NN/mix/0S/level), não o fader do canal.
+            if (flipTarget > FaderFlip::kMainLr)
+            {
+                osc.setChannelMonitorSendLevel (ch, flipTarget, v);
+                updateFaderText();
+                return;
+            }
+
             session[ch].fader = v;
             osc.sendFader (ch, v);
             session.sendChangeMessage();
@@ -904,8 +977,19 @@ public:
             muteButton.onClick = [this]
             {
                 const bool muted = muteButton.getToggleState();
-                osc.sendMainMute (muted);
-                osc.setMainMuted (muted);
+
+                // Fader Flip: o M do mestre silencia o destino selecionado
+                // (Bus N -> /bus/N/mix/on; FX N -> /fxsend/N/mix/on).
+                if (flipTarget > FaderFlip::kMainLr)
+                {
+                    osc.setMonitorTargetMuted (flipTarget, muted);
+                    session.sendChangeMessage();
+                }
+                else
+                {
+                    osc.sendMainMute (muted);
+                    osc.setMainMuted (muted);
+                }
             };
 
             for (int i = 0; i < 4; ++i)
@@ -920,8 +1004,40 @@ public:
     void setHeaderInfo (const juce::String& number, const juce::String& badge)
     {
         numberText = number;
-        badgeText = badge;
+        normalBadge = badge;
+        badgeText = flipBadgeFor (badge);
         repaint();
+    }
+
+    // Fader Flip: 0 = Main LR (comportamento normal); 1..10 = os faders dos
+    // canais mostram/controlam os envios para Bus 1..6 / FX 1..4.
+    void setFaderFlipTarget (int t)
+    {
+        if (flipTarget == t || ! FaderFlip::isValidTarget (t))
+            return;
+
+        flipTarget = t;
+
+        badgeText = flipBadgeFor (normalBadge);
+
+        if (kind == Kind::Master)
+            nameField.setText (t == FaderFlip::kMainLr ? juce::String ("MASTER")
+                                                       : FaderFlip::baseLabel (t));
+
+        repaint();
+    }
+
+    int getFaderFlipTarget() const { return flipTarget; }
+
+    // Badge conforme o modo: no flip, canais mostram "SEND" e o mestre mostra
+    // o alvo (ex.: "Bus 3", "FX 2") — destaque inequívoco do modo ativo.
+    juce::String flipBadgeFor (const juce::String& normal) const
+    {
+        if (flipTarget == FaderFlip::kMainLr)
+            return normal;
+
+        return kind == Kind::Master ? FaderFlip::baseLabel (flipTarget)
+                                    : juce::String::fromUTF8 ("SEND");
     }
 
     void setSelected (bool sel)
@@ -1132,13 +1248,19 @@ private:
 
         armButton.setToggleState (armed, juce::dontSendNotification);
 
+        // Fader Flip: no modo de envios, o fader mostra/controla o nível de
+        // envio para o destino selecionado (readback via fila do MR18Osc).
+        const float shownFader = flipTarget > FaderFlip::kMainLr
+                                   ? osc.getChannelMonitorSendLevel (ch, flipTarget)
+                                   : c.fader;
+
         // Não sobrescreve o fader durante/logo após o gesto do usuário: o readback
         // da mesa pode chegar atrasado e fazia o controle voltar sozinho.
         if (! fader.isMouseButtonDown()
              && juce::Time::getMillisecondCounter() - lastFaderChangeMs > 500)
-            fader.setValue (c.fader, false);
+            fader.setValue (shownFader, false);
 
-        fader.setTrackColour (channelColour);
+        fader.setTrackColour (flipTarget > FaderFlip::kMainLr ? MixerTheme::focus : channelColour);
         updateFaderText();
 
         for (int i = 0; i < 4; ++i)
@@ -1165,12 +1287,22 @@ private:
 
     void refreshMaster()
     {
+        // Fader Flip: o fader mestre reflete o destino selecionado (Bus/FX);
+        // no Main LR, o fader principal (/lr/mix/fader).
+        const float shownMaster = flipTarget > FaderFlip::kMainLr
+                                    ? osc.getMonitorBusVolume (flipTarget)
+                                    : osc.getMainFader();
+
         if (! fader.isMouseButtonDown()
              && juce::Time::getMillisecondCounter() - lastFaderChangeMs > 500)
-            fader.setValue (osc.getMainFader(), false);
+            fader.setValue (shownMaster, false);
 
         fader.setTrackColour (MixerTheme::focus);
-        muteButton.setToggleState (osc.isMainMuted(), juce::dontSendNotification);
+
+        muteButton.setToggleState (flipTarget > FaderFlip::kMainLr
+                                     ? osc.getMonitorTargetMuted (flipTarget)
+                                     : osc.isMainMuted(),
+                                   juce::dontSendNotification);
         updateFaderText();
         repaint();
     }
@@ -1206,6 +1338,7 @@ private:
     int channelIndex = -1;
     bool selected = false;
     juce::uint32 lastFaderChangeMs = 0;
+    int flipTarget = FaderFlip::kMainLr;   // Fader Flip: 0 = Main LR; 1..10 = Bus/FX
 
     EditableNameField nameField;
     MixerButton soloButton { "S" }, muteButton { "M" }, armButton { "REC ARM" };
@@ -1216,7 +1349,7 @@ private:
     FaderControl fader;
     PanSlider pan;
 
-    juce::String numberText, badgeText = "MONO", srcText = "ANL";
+    juce::String numberText, badgeText = "MONO", normalBadge = "MONO", srcText = "ANL";
     juce::String dbText { "0.0 dB" }, pkText { "PK -inf dBFS" }, lufsText { "-inf LUFS" };
     juce::Colour channelColour { MixerTheme::border };
 
@@ -1438,4 +1571,144 @@ private:
     juce::String bpmText { "120.0 BPM" }, clockText { "00:00.00" }, connectionName;
     bool connectionOnline = false;
     juce::Rectangle<int> bpmArea, clockArea, ledArea;
+};
+
+// ============================================================================
+// Fader Flip / Sends-on-Faders: seletor de alvo (Main LR, Bus 1..6, FX 1..4)
+// com destaque inequívoco do modo ativo e retorno rápido para Main LR.
+//
+// - Apelidos customizados da mesa (ex.: "Higor", "Buda") entram via
+//   setAliasProvider (MR18Osc::getMonitorBusName, targets 1..10);
+// - Ao trocar o alvo, o MixerPanel pede readback na fila dedicada do
+//   MR18Osc (requestFaderFlipReadback) — message thread, nunca a de áudio;
+// - FX 1..4 têm escrita OSC confirmada no catálogo X-Air (/ch/NN/mix/07..10
+//   e /fxsend/1..4); qualquer alvo sem escrita confirmada ficaria em modo
+//   local/referência (aviso no rótulo de estado) — hoje não há esse caso.
+// ============================================================================
+class FaderFlipBar : public juce::Component
+{
+public:
+    std::function<void (int)> onTargetSelected;   // 0 = Main LR; 1..10 = Bus/FX
+    std::function<juce::String (int)> aliasFor;   // target 1..10 -> apelido da mesa
+
+    FaderFlipBar()
+    {
+        for (int i = 0; i < FaderFlip::kNumTargets; ++i)
+        {
+            auto& b = buttons[(size_t) i];
+            b.setClickingTogglesState (true);
+            b.setStyle (MixerTheme::interactive, MixerTheme::focus,
+                        MixerTheme::textSecondary, MixerTheme::bg,
+                        MixerTheme::borderSubtle, MixerTheme::focus);
+            b.setFontHeight (9.5f, true);
+            b.setButtonText (FaderFlip::baseLabel (i));
+            b.setTooltip (flipTooltip (i));
+            b.onClick = [this, i] { if (onTargetSelected) onTargetSelected (i); };
+            addAndMakeVisible (b);
+        }
+
+        buttons[(size_t) FaderFlip::kMainLr].setToggleState (true, juce::dontSendNotification);
+
+        statusLabel.setFont (MixerTheme::monoFont (10.0f, false));
+        statusLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        statusLabel.setJustificationType (juce::Justification::centredRight);
+        statusLabel.setText (statusText (FaderFlip::kMainLr), juce::dontSendNotification);
+        addAndMakeVisible (statusLabel);
+    }
+
+    // Sincroniza os toggles com o alvo ativo (chamado pelo MixerPanel). Os
+    // botões são toggles independentes: o clique inverte o do alvo, então
+    // ressincronizamos SEMPRE (comportamento de rádio — só o alvo ativo fica
+    // aceso), inclusive ao reclicar o alvo já ativo.
+    void setTarget (int t)
+    {
+        if (! FaderFlip::isValidTarget (t))
+            return;
+
+        activeTarget = t;
+
+        for (int i = 0; i < FaderFlip::kNumTargets; ++i)
+            buttons[(size_t) i].setToggleState (i == t, juce::dontSendNotification);
+
+        statusLabel.setText (statusText (t), juce::dontSendNotification);
+        statusLabel.setColour (juce::Label::textColourId,
+                               t == FaderFlip::kMainLr ? MixerTheme::textSecondary : MixerTheme::focus);
+        repaint();
+    }
+
+    int getTarget() const { return activeTarget; }
+
+    // Reposiciona os rótulos com os apelidos da mesa (chamado quando o
+    // Session muda — nomes/faders chegam via OSC na message thread).
+    void refreshLabels()
+    {
+        for (int i = 0; i < FaderFlip::kNumTargets; ++i)
+        {
+            const auto label = aliasFor ? FaderFlip::labelWithAlias (i, aliasFor (i))
+                                        : FaderFlip::baseLabel (i);
+
+            if (label != buttons[(size_t) i].getButtonText())
+                buttons[(size_t) i].setButtonText (label);
+        }
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (MixerTheme::panel);
+        g.setColour (MixerTheme::borderSubtle);
+        g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (12, 3);
+
+        // Larguras fixas por grupo: Main LR 62, Bus 56, FX 48.
+        auto widthFor = [] (int i)
+        {
+            return i == FaderFlip::kMainLr ? 62
+                   : FaderFlip::isBus (i)  ? 56
+                                           : 48;
+        };
+
+        for (int i = 0; i < FaderFlip::kNumTargets; ++i)
+        {
+            buttons[(size_t) i].setBounds (r.removeFromLeft (widthFor (i)).withSizeKeepingCentre
+                                           (widthFor (i), getHeight() - 6));
+            r.removeFromLeft (3);
+        }
+
+        r.removeFromLeft (8);
+        statusArea = r;
+        statusLabel.setBounds (statusArea);
+    }
+
+private:
+    static juce::String statusText (int t)
+    {
+        return t == FaderFlip::kMainLr
+            ? juce::String::fromUTF8 ("Faders = mix principal (Main LR)")
+            : juce::String::fromUTF8 ("Faders = envios para ") + FaderFlip::baseLabel (t);
+    }
+
+    static juce::String flipTooltip (int i)
+    {
+        using namespace FaderFlip;
+
+        if (i == kMainLr)
+            return juce::String::fromUTF8 ("Faders dos canais = nível do canal (mix principal).");
+
+        if (isBus (i))
+            return juce::String::fromUTF8 ("Sends-on-faders: os faders dos canais controlam os envios para o Bus ")
+                   + juce::String (i) + juce::String::fromUTF8 (" (/ch/NN/mix/0") + juce::String (i) + "/level).";
+
+        return juce::String::fromUTF8 ("Sends-on-faders: os faders dos canais controlam os envios para o FX ")
+               + juce::String (i - kFirstFx + 1) + juce::String::fromUTF8 (" (/ch/NN/mix/0")
+               + juce::String (i) + "/level).";
+    }
+
+    std::array<MixerButton, FaderFlip::kNumTargets> buttons;
+    juce::Label statusLabel;
+    juce::Rectangle<int> statusArea;
+    int activeTarget = FaderFlip::kMainLr;
 };
