@@ -150,15 +150,17 @@ public:
                 if (collecting && ! current.trim().isEmpty())
                     sections.add (current.trim());
 
-                // "## [0.9.4] — data" → versão entre colchetes.
+                // "## [0.9.4] — data" → versão entre colchetes. substring do JUCE
+                // é (índice inicial, índice FINAL, exclusivo).
                 const int open = line.indexOfChar ('[');
                 const int close = line.indexOfChar (']');
                 const auto ver = (open >= 0 && close > open) ? line.substring (open + 1, close)
                                                              : juce::String();
 
+                // intervalo (fromVersion, toVersion]: ver > instalada E ver <= nova.
                 collecting = ! ver.isEmpty()
                           && compareVersions (ver, fromVersion) > 0
-                          && compareVersions (ver, toVersion) >= 0;
+                          && compareVersions (ver, toVersion) <= 0;
 
                 current = collecting ? line : juce::String();
                 continue;

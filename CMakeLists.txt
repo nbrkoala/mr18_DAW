@@ -236,6 +236,7 @@ if (MR18_BUILD_TESTS)
     add_executable(UpdateCheckerTests tests/UpdateCheckerTests.cpp)
     target_include_directories(UpdateCheckerTests PRIVATE Source)
     target_link_libraries(UpdateCheckerTests PRIVATE juce::juce_events juce::juce_cryptography)
+    target_compile_definitions(UpdateCheckerTests PRIVATE MR18_VERSION="${PROJECT_VERSION}")
     add_test(NAME UpdateCheckerTests COMMAND UpdateCheckerTests)
 
     add_executable(MidiRecorderTests tests/MidiRecorderTests.cpp)

@@ -37,6 +37,26 @@ int main()
     const auto incomplete = U::parseManifest (R"({"version":"1.0"})");
     check (! incomplete.isValid(), "manifesto incompleto é recusado");
 
+    // extractChangelog: só as seções no intervalo (instalada, nova].
+    {
+        const auto md =
+            "# Changelog\n\nintro descartado\n\n---\n\n"
+            "## [0.9.5] — 2026-12-26\n### Recursos\n- coisa A\n\n---\n\n"
+            "## [0.9.4] — 2026-12-26\n- coisa velha\n\n---\n\n"
+            "## [0.9.6] — 2026-12-26\n### Ajustes\n- coisa B\n";
+
+        const auto cl = U::extractChangelog (md, "0.9.4", "0.9.6");
+        check (cl.contains ("0.9.5"), "inclui 0.9.5 (entre a instalada e a nova)");
+        check (cl.contains ("0.9.6"), "inclui 0.9.6 (a nova)");
+        check (cl.contains ("coisa A") && cl.contains ("coisa B"), "conteúdo das seções do intervalo");
+        check (! cl.contains ("coisa velha"), "exclui o conteúdo da versão instalada");
+        check (! cl.contains ("intro descartado"), "descarta o cabeçalho/intro do arquivo");
+
+        // Salto de uma versão só: fica apenas a nova.
+        const auto cl2 = U::extractChangelog (md, "0.9.5", "0.9.6");
+        check (cl2.contains ("0.9.6") && ! cl2.contains ("0.9.5"), "salto 0.9.5->0.9.6 traz só a 0.9.6");
+    }
+
     // Script do instalador: precisa ser LF. File::replaceWithText usa CRLF por
     // padrão no JUCE e o /bin/sh recusa um script CRLF (a atualização falhava
     // em silêncio, com o erro só no update.log).
