@@ -16,7 +16,7 @@
 #include "Translations.h"
 #include "DryRecorder.h"
 #include "MR18Osc.h"
-#include "MR18Finder.h"
+#include "ConsoleDiscovery.h"
 #include <map>
 #include <set>
 #include <iostream>
@@ -1790,6 +1790,14 @@ public:
     void setText (const juce::String& textIn) { text = textIn; repaint(); }
     bool isConnected() const { return connected; }
 
+    std::function<void()> onChipClick;   // clique abre o menu de consoles
+
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (onChipClick)
+            onChipClick();
+    }
+
     void paint (juce::Graphics& g) override
     {
         auto r = getLocalBounds().toFloat().reduced (1.0f);
@@ -2754,8 +2762,8 @@ public:
 
         player.onFinished = [this] { aplicarRegraDaUsb(); };
 
-        // Busca automática da mesa
-        finder.onFound = [this] (const MR18Finder::Found& f) { aoEncontrarMesa (f); };
+        // Busca automática da mesa (multi-console: X-Air + X32/M32)
+        finder.onFound = [this] (const ConsoleDiscovery::Found& f) { aoEncontrarConsole (f); };
 
         // Se a mesa parar de responder, solta a conexão e volta a procurar
         osc.onConnectionLost = [this]
@@ -3237,6 +3245,7 @@ public:
         netChip.setIcon (StatusChipComponent::Icon::Wifi);
         usbChip.setConnected (session.mixerUsbRecognized);
         netChip.setConnected (session.oscConnected);
+        netChip.onChipClick = [this] { mostrarMenuConsole(); };
         addAndMakeVisible (usbChip);
         addAndMakeVisible (netChip);
 
@@ -4605,11 +4614,16 @@ private:
         else if (! osc.isActive() || osc.hasTimedOut())
         {
             if (! finder.isRunning())
+            {
+                discoveredConsoles.clear();   // varredura nova: lista zerada
+                consoleChooserOpen = false;
                 finder.start();
+            }
         }
     }
 
-    void aoEncontrarMesa (const MR18Finder::Found& f)
+    // Console encontrado na rede: 1 = conecta direto; ≥2 = menu para escolher.
+    void aoEncontrarConsole (const ConsoleDiscovery::Found& f)
     {
         if (session.oscConnected)
             return;
@@ -4617,6 +4631,20 @@ private:
         if (osc.isActive() && ! osc.hasTimedOut())
             return;   // já está tentando conectar
 
+        if (ConsoleDiscovery::addUniqueFound (discoveredConsoles, f))
+        {
+            status.setText (TRANS ("Console encontrado na rede:") + " " + f.name
+                            + " (" + f.model + " @ " + f.ip + ")", dontSendNotification);
+
+            if (discoveredConsoles.size() == 1)
+                conectarConsole (f);
+            else if (! consoleChooserOpen)
+                mostrarSeletorConsole();
+        }
+    }
+
+    void conectarConsole (const ConsoleDiscovery::Found& f)
+    {
         if (osc.isActive())
             osc.disconnect();
 
@@ -4630,6 +4658,92 @@ private:
         finder.stop();
 
         status.setText (TRANS ("Mesa encontrada na rede:") + " " + f.name + " (" + f.ip + ")", dontSendNotification);
+    }
+
+    // ≥2 consoles na rede: menu para o usuário escolher qual conectar.
+    void mostrarSeletorConsole()
+    {
+        consoleChooserOpen = true;
+
+        PopupMenu menu;
+        menu.addSectionHeader (TRANS ("Consoles encontrados — escolha um:"));
+
+        for (int i = 0; i < (int) discoveredConsoles.size(); ++i)
+        {
+            const auto& f = discoveredConsoles[(size_t) i];
+            auto label = (f.model.isEmpty() ? TRANS ("Console") : f.model) + "  —  " + f.ip;
+
+            if (f.profile == nullptr || ! f.profile->controlSupported)
+                label += TRANS ("  (controle em breve)");
+
+            menu.addItem (label, [this, i]
+            {
+                consoleChooserOpen = false;
+                conectarConsole (discoveredConsoles[(size_t) i]);
+            });
+        }
+
+        menu.addItem (TRANS ("Cancelar"), [] {});
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&netChip),
+                            [this] (int) { consoleChooserOpen = false; });
+    }
+
+    // Clique no chip de rede: status atual + opções de console.
+    void mostrarMenuConsole()
+    {
+        PopupMenu menu;
+        menu.addSectionHeader (remoteConsoleModel.isEmpty()
+                                ? TRANS ("Console: nenhum conectado")
+                                : TRANS ("Console") + ": " + remoteConsoleModel + "  @  " + remoteConsoleIp);
+
+        if (! discoveredConsoles.empty())
+        {
+            menu.addSectionHeader (TRANS ("Encontrados na rede:"));
+
+            for (int i = 0; i < (int) discoveredConsoles.size(); ++i)
+            {
+                const auto& f = discoveredConsoles[(size_t) i];
+                menu.addItem (f.model + "  —  " + f.ip, [this, i]
+                {
+                    consoleChooserOpen = false;
+                    conectarConsole (discoveredConsoles[(size_t) i]);
+                });
+            }
+        }
+
+        menu.addSectionHeader (TRANS ("Ações:"));
+
+        menu.addItem (TRANS ("Procurar na rede..."), [this]
+        {
+            discoveredConsoles.clear();
+            consoleChooserOpen = false;
+
+            if (osc.isActive())
+                osc.disconnect();
+
+            const auto* prof = profileForModel (remoteConsoleModel);
+            finder.addProbeTarget (settings.mixerIp, prof != nullptr ? prof->udpPort : 10024);
+            finder.start();
+
+            status.setText (TRANS ("Procurando consoles na rede..."), dontSendNotification);
+        });
+
+        menu.addItem (TRANS ("Conectar último IP"), [this]
+        {
+            if (settings.mixerIp.isEmpty())
+                return;
+
+            ConsoleDiscovery::Found f;
+            f.ip    = settings.mixerIp;
+            f.model = remoteConsoleModel;
+            f.name  = remoteConsoleName;
+            f.profile = profileForModel (f.model);
+            f.port  = f.profile != nullptr ? f.profile->udpPort : 10024;
+            conectarConsole (f);
+        });
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&netChip));
     }
 
     //==========================================================================
@@ -5581,7 +5695,7 @@ private:
         updateLatencyBar();
     }
 
-    // Seletor rápido de buffer (32/64/128/256/512). Durante reprodução ou
+    // Seletor rápido de buffer (32/64/96/128/256/512). Durante reprodução ou
     // gravação pede confirmação: trocar no show pode causar falha de áudio.
     void requestBufferSizeChange (int samples)
     {
@@ -5625,7 +5739,7 @@ private:
         auto* content = new LoopbackDialogComponent (player, deviceManager, settings);
         content->onCalibrationChanged = [this] { settings.save(); updateLatencyBar(); };
         content->isBusy = [this] { return player.isPlaying() || session.recording || recorder.isRecording(); };
-        content->setSize (580, 430);
+        content->setSize (580, 480);
 
         juce::DialogWindow::LaunchOptions opts;
         opts.dialogTitle = juce::String::fromUTF8 ("Medir latência (loopback)");
@@ -5763,8 +5877,10 @@ private:
         const bool net = session.oscConnected;
         netChip.setConnected (net);
         netChip.setText (juce::String());   // só ícone WiFi + cor
-        netChip.setTooltip (net ? juce::String::fromUTF8 ("Rede conectada")
-                                : juce::String::fromUTF8 ("Nenhuma mesa reconhecida na rede"));
+        netChip.setTooltip (net
+            ? juce::String::fromUTF8 ("Console conectado: ") + remoteConsoleModel + " @ " + remoteConsoleIp
+                  + juce::String::fromUTF8 ("  (clique para opções)")
+            : juce::String::fromUTF8 ("Nenhuma mesa reconhecida na rede  (clique para opções)"));
 
         // Canto direito do rodapé: CPU | Mem | Mac (+ BYPASS GERAL quando ativo).
         String rightText = cachedCpuMemText.startsWith (" | ") ? cachedCpuMemText.substring (3)
@@ -11729,7 +11845,7 @@ private:
     File currentProjectFile;
     File lastSaveFolder;   // pasta escolhida uma vez para Salvar CRU no projeto
     MR18Osc osc { session };
-    MR18Finder finder;
+    ConsoleDiscovery finder;
     AudioPluginFormatManager formatManager;
     KnownPluginList knownPlugins;
     juce::StringArray favouritePlugins;   // identificadores estáveis (createIdentifierString)
@@ -13599,6 +13715,8 @@ private:
     LatencyBar latencyBar;   // Modo Latência / IEM (rodapé, visível em Gravação e Mixer)
     int xrunBaseline = 0;    // contagem do driver no último play/Zerar
     StatusChipComponent usbChip, netChip;
+    std::vector<ConsoleDiscovery::Found> discoveredConsoles;   // varredura atual (≥2 = menu)
+    bool consoleChooserOpen = false;                           // seletor já aberto?
     MarqueeRegionNameComponent regionNameLabel;   // região rolante, nome grande
     juce::Label projectNameLabel;                   // projeto, linha 4, fonte 24
 

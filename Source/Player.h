@@ -526,18 +526,38 @@ public:
         return 1000.0 * (double) juce::jmax (0, sp->instance->getLatencySamples()) / sr;
     }
 
+    // O canal tem ao menos um slot de plugin carregado? (loopback "com plugins")
+    bool hasChainPlugins (int ch) const
+    {
+        if (ch < 0 || ch >= kNumChannels)
+            return false;
+
+        const juce::SpinLock::ScopedLockType sl (lock);
+        return ! chains[(size_t) ch].empty();
+    }
+
     // --- Teste de latência por loopback (Fase 2) -----------------------------
     // A thread de mensagens prepara o pedido (startLoopbackProbe); a thread de
     // áudio captura a entrada escolhida e injeta o sinal na saída escolhida,
     // sem alocar nem bloquear. A UI faz polling em pollLoopbackCapture().
     //   0 = Idle, 1 = Requested, 2 = Running, 3 = Done
-    bool startLoopbackProbe (int outputChannel, int inputChannel)
+    // chainChannel: -1 = probe direto na saída crua (mede só o interface).
+    //               >= 0 = probe injetado ANTES da cadeia de plugins daquele
+    //               canal, atravessando os plugins antes de sair (mede a
+    //               latência real com processamento). O probe sai na saída do
+    //               próprio canal da cadeia (mapeamento 1:1 do loop ao vivo).
+    bool startLoopbackProbe (int outputChannel, int inputChannel, int chainChannel = -1)
     {
         if (loopbackState.load (std::memory_order_acquire) != 0)
             return false;
 
-        if (! juce::isPositiveAndBelow (outputChannel, kNumChannels)
-             || ! juce::isPositiveAndBelow (inputChannel, kNumChannels))
+        // Os índices são canais do DISPOSITIVO DE ÁUDIO (o diálogo os popula de
+        // getOutputChannelNames/getInputChannelNames), não a contagem interna do
+        // app. A injeção/captura já limitam pela contagem real do callback
+        // (numOutputChannels/numInputChannels), então aqui só rejeita índice
+        // negativo. (Antes limitava a kNumChannels=18 e recusava em silêncio
+        // interfaces com mais canais.)
+        if (outputChannel < 0 || inputChannel < 0)
             return false;
 
         if (loopbackSignal.empty() || loopbackCapture.empty())
@@ -545,6 +565,8 @@ public:
 
         loopbackOutCh.store (outputChannel, std::memory_order_relaxed);
         loopbackInCh.store (inputChannel, std::memory_order_relaxed);
+        loopbackChainCh.store (chainChannel, std::memory_order_relaxed);
+        loopbackInputPeak.store (0.0f, std::memory_order_relaxed);
         loopbackPos = 0;
         loopbackState.store (1, std::memory_order_release);
         return true;
@@ -569,6 +591,11 @@ public:
     }
 
     int getLoopbackMaxLagSamples() const { return loopbackMaxLagSamples.load (std::memory_order_relaxed); }
+
+    // Pico (0..1) do sinal capturado na entrada durante o teste de loopback
+    // (máximo acumulado desde o início do teste). A UI lê na thread de mensagens
+    // pra mostrar um medidor de retorno.
+    float getLoopbackInputLevel() const { return loopbackInputPeak.load (std::memory_order_relaxed); }
 
     std::vector<float> getLoopbackProbeSignal() const { return LatencyTools::Loopback::makeProbeSignal(); }
 
@@ -1719,13 +1746,24 @@ public:
                 const float* in = (inputChannelData != nullptr && inCh >= 0 && inCh < numInputChannels)
                                     ? inputChannelData[inCh] : nullptr;
 
+                float blockPeak = 0.0f;
+
                 for (int i = 0; i < numSamples; ++i)
                 {
                     const int pos = loopbackBlockPos + i;
+                    const float v = in != nullptr ? in[i] : 0.0f;
 
                     if (pos < capLen)
-                        loopbackCapture[(size_t) pos] = in != nullptr ? in[i] : 0.0f;
+                        loopbackCapture[(size_t) pos] = v;
+
+                    const float a = v < 0.0f ? -v : v;
+                    if (a > blockPeak)
+                        blockPeak = a;
                 }
+
+                // Pico de retorno (máximo acumulado) pro medidor da UI ler.
+                if (blockPeak > loopbackInputPeak.load (std::memory_order_relaxed))
+                    loopbackInputPeak.store (blockPeak, std::memory_order_relaxed);
             }
         }
 
@@ -1735,18 +1773,26 @@ public:
             if (loopbackBlockPos < 0)
                 return;
 
-            const int outCh = loopbackOutCh.load (std::memory_order_relaxed);
-            float* out = (outputs != nullptr && outCh >= 0 && outCh < nOut) ? outputs[outCh] : nullptr;
-            const int probeLen = (int) loopbackSignal.size();
+            // Injeção direta na saída só quando NÃO está medindo através da
+            // cadeia (chainCh < 0). No modo "com plugins" o probe já foi somado
+            // no monoBuffer antes do processChain (lá no loop ao vivo).
+            const int chainCh = loopbackChainCh.load (std::memory_order_relaxed);
 
-            if (out != nullptr)
+            if (chainCh < 0)
             {
-                for (int i = 0; i < n; ++i)
-                {
-                    const int pos = loopbackBlockPos + i;
+                const int outCh = loopbackOutCh.load (std::memory_order_relaxed);
+                float* out = (outputs != nullptr && outCh >= 0 && outCh < nOut) ? outputs[outCh] : nullptr;
+                const int probeLen = (int) loopbackSignal.size();
 
-                    if (pos < probeLen)
-                        out[i] += loopbackSignal[(size_t) pos];
+                if (out != nullptr)
+                {
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const int pos = loopbackBlockPos + i;
+
+                        if (pos < probeLen)
+                            out[i] += loopbackSignal[(size_t) pos];
+                    }
                 }
             }
 
@@ -1819,6 +1865,24 @@ public:
 
                 monoBuffer.clear (0, numSamples);
                 monoBuffer.copyFrom (0, 0, inputChannelData[ch], numSamples);
+
+                // Loopback "com plugins": injeta o probe ANTES da cadeia, pra que
+                // ele atravesse os plugins do canal e a latência medida inclua o
+                // processamento real. Só no canal escolhido e só medindo.
+                if (loopbackBlockPos >= 0
+                     && ch == loopbackChainCh.load (std::memory_order_relaxed))
+                {
+                    const int probeLen = (int) loopbackSignal.size();
+                    float* mb = monoBuffer.getWritePointer (0);
+
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        const int pos = loopbackBlockPos + i;
+
+                        if (pos < probeLen)
+                            mb[i] += loopbackSignal[(size_t) pos];
+                    }
+                }
 
                 processChain (ch, numSamples);
 
@@ -2332,7 +2396,9 @@ private:
     int loopbackPos = 0;   // só a thread de áudio (enquanto Running)
     std::atomic<int> loopbackState { 0 };
     std::atomic<int> loopbackOutCh { -1 }, loopbackInCh { -1 };
+    std::atomic<int> loopbackChainCh { -1 };   // -1 = probe direto; >=0 = atravessa a cadeia
     std::atomic<int> loopbackMaxLagSamples { 0 };
+    std::atomic<float> loopbackInputPeak { 0.0f };   // pico de retorno p/ medidor da UI
 
     std::atomic<bool> midiClockEnabled { false };
     std::atomic<bool> timelineMode { false };

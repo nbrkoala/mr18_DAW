@@ -4,6 +4,27 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [0.9.0] — 2026-12-26
+### Novidades e Recursos
+- **Multi-console (Fase 1 — fundação):**
+  - Nova camada de descoberta de consoles (`ConsoleProfile` + `ConsoleDiscovery`, substituindo o `MR18Finder`): varredura `/xinfo` nas portas X-Air (10024) **e** X32/M32 (10023).
+  - Chip de rede clicável na barra superior: mostra o console conectado, com menu para "Procurar na rede...", "Conectar último IP" e escolha entre múltiplos consoles.
+  - Com 1 console encontrado, conecta direto; com ≥2, abre menu para escolher.
+  - X32/M32 já são detectados e listados (controle completo na Fase 2).
+- **Modo Latência / IEM — loopback aperfeiçoado:**
+  - **Medidor de sinal de retorno** ao vivo no diálogo de medição (mostra se o probe volta, com pico em dB).
+  - **Modo "Incluir plugins":** o sinal de teste agora atravessa a cadeia de plugins do canal escolhido, medindo a latência real com processamento.
+  - **Detecção de primeira chegada (first arrival):** o atraso reportado é a primeira chegada significativa do probe, ignorando ecos posteriores mais fortes.
+  - Limiar de confiança ajustado (20%) para confirmar sinal real mesmo com plugins que degradam o teste.
+  - **Persistência** da entrada/saída escolhida entre aberturas do diálogo.
+  - Diagnóstico claro quando o sinal não é confirmado (melhor pico + atraso).
+- **Buffer de áudio:** nova opção **96** no seletor rápido ($32/64/96/128/256/512$).
+
+### Notas
+- Roteamento de bus→saída física via OSC foi investigado e **não é acessível** no protocolo OSC da linha X-Air/MR18 (esse roteamento é só do app de edição). O OSC expõe roteamento de entrada (`insrc`/`rtnsrc`/`rtnsw`), já usado pelo app.
+
+---
+
 ## [0.8.8] — 2026-12-25
 ### Novidades e Recursos
 - **Cenas de Plugins:**

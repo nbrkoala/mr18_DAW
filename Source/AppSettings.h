@@ -45,6 +45,8 @@ struct AppSettings
     String loopbackDeviceName;
     double loopbackOffsetMs = 0.0;
     double loopbackMeasuredMs = 0.0;
+    int loopbackOutCh = -1;             // última saída/canal da cadeia escolhido (id do combo)
+    int loopbackInCh = -1;              // última entrada escolhida (id do combo)
 
     static File file() { return appDataDir().getChildFile ("settings.xml"); }
 
@@ -91,6 +93,8 @@ struct AppSettings
             loopbackDeviceName = xml->getStringAttribute ("loopbackDeviceName");
             loopbackOffsetMs = xml->getDoubleAttribute ("loopbackOffsetMs", 0.0);
             loopbackMeasuredMs = xml->getDoubleAttribute ("loopbackMeasuredMs", 0.0);
+            loopbackOutCh = xml->getIntAttribute ("loopbackOutCh", -1);
+            loopbackInCh = xml->getIntAttribute ("loopbackInCh", -1);
         }
 
         if (recordingsFolder == File())
@@ -132,6 +136,8 @@ struct AppSettings
         x.setAttribute ("loopbackDeviceName", loopbackDeviceName);
         x.setAttribute ("loopbackOffsetMs", loopbackOffsetMs);
         x.setAttribute ("loopbackMeasuredMs", loopbackMeasuredMs);
+        x.setAttribute ("loopbackOutCh", loopbackOutCh);
+        x.setAttribute ("loopbackInCh", loopbackInCh);
 
         // Escrita atômica (temp + rename na mesma pasta): crash no meio não
         // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).

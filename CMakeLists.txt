@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MR18Daw VERSION 0.8.8)
+project(MR18Daw VERSION 0.9.0)
 
 if (APPLE)
     enable_language(OBJCXX)
@@ -51,7 +51,8 @@ target_sources(MR18Daw PRIVATE
     Source/Translations.h
     Source/DryRecorder.h
     Source/MR18Osc.h
-    Source/MR18Finder.h
+    Source/ConsoleProfile.h
+    Source/ConsoleDiscovery.h
     Source/Player.h
     Source/TrackList.h
     Source/MixerPanel.h
@@ -266,4 +267,9 @@ if (MR18_BUILD_TESTS)
     target_include_directories(LatencyToolsTests PRIVATE Source)
     target_link_libraries(LatencyToolsTests PRIVATE juce::juce_core)
     add_test(NAME LatencyToolsTests COMMAND LatencyToolsTests)
+
+    add_executable(ConsoleDiscoveryTests tests/ConsoleDiscoveryTests.cpp)
+    target_include_directories(ConsoleDiscoveryTests PRIVATE Source)
+    target_link_libraries(ConsoleDiscoveryTests PRIVATE juce::juce_core juce::juce_osc)
+    add_test(NAME ConsoleDiscoveryTests COMMAND ConsoleDiscoveryTests)
 endif()

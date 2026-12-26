@@ -146,14 +146,17 @@ static void testTextsAndBuffers()
 
     const double sr = 48000.0;
     check (contains (bufferChoiceLabel (128, sr), "128  (2.67 ms)"), "rotulo do buffer 128");
+    check (contains (bufferChoiceLabel (96, sr), "96  (2.00 ms)"), "rotulo do buffer 96");
     check (contains (bufferChoiceLabel (64, 0.0), "1.33 ms"), "label usa 48k quando taxa zero");
 
     check (nextLargerBuffer (32) == 64, "32 -> 64");
-    check (nextLargerBuffer (64) == 128, "64 -> 128");
+    check (nextLargerBuffer (64) == 96, "64 -> 96");
+    check (nextLargerBuffer (96) == 128, "96 -> 128");
     check (nextLargerBuffer (128) == 256, "128 -> 256");
     check (nextLargerBuffer (256) == 512, "256 -> 512");
     check (nextLargerBuffer (512) == 0, "512 nao tem proximo");
     check (nextLargerBuffer (100) == 128, "valor fora da lista");
+    check (nextLargerBuffer (80) == 96, "80 (fora da lista) -> 96");
 
     check (xrunWarningText (0, 128).isEmpty(), "sem xruns = sem aviso");
     check (contains (xrunWarningText (3, 128), "Xruns: 3"), "aviso mostra contagem");
@@ -293,6 +296,30 @@ static void testLoopbackProbeAndCorrelation()
         auto cap = makeCapture (delay, kProbeLength + maxLag, 0.0, 1.0);
         auto r = findDelay (probe.data(), (int) probe.size(), cap.data(), (int) cap.size(), 1000, sr);
         check (! r.valid || r.delaySamples != delay, "maxLag limita a busca");
+    }
+
+    // First arrival: sinal direto + eco posterior mais forte. O atraso reportado
+    // deve ser o do sinal DIRETO (primeira chegada), nunca o do eco.
+    {
+        const int direct = 600;
+        const int echo = 4000;
+        const int capLen = kProbeLength + maxLag;
+        std::vector<float> cap ((size_t) capLen, 0.0f);
+
+        for (int i = 0; i < capLen; ++i)
+        {
+            const int s1 = i - direct;
+            if (s1 >= 0 && s1 < (int) probe.size())
+                cap[(size_t) i] += 0.6f * probe[(size_t) s1];   // direto
+
+            const int s2 = i - echo;
+            if (s2 >= 0 && s2 < (int) probe.size())
+                cap[(size_t) i] += 1.0f * probe[(size_t) s2];   // eco (mais forte)
+        }
+
+        auto r = findDelay (probe.data(), (int) probe.size(), cap.data(), cap.size(), maxLag, sr);
+        check (r.valid, "first arrival: detecta com direto + eco");
+        check (r.delaySamples == direct, "first arrival: reporta o direto, nao o eco");
     }
 }
 

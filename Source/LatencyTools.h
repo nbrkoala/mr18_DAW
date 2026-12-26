@@ -26,9 +26,10 @@ namespace LatencyTools
     // Alvo por plugin (aviso âmbar quando um slot declara mais que isso).
     constexpr double kPluginWarnMs = 2.0;
 
-    // Opções do seletor rápido de buffer (amostras).
-    constexpr int kBufferChoices[] = { 32, 64, 128, 256, 512 };
-    constexpr int kNumBufferChoices = 5;
+    // Opções do seletor rápido de buffer (amostras), em ordem crescente.
+    // 96 entra entre 64 e 128: algumas interfaces aceitam esse valor intermediário.
+    constexpr int kBufferChoices[] = { 32, 64, 96, 128, 256, 512 };
+    constexpr int kNumBufferChoices = 6;
 
     enum class Grade { Good, Caution, Danger };
 
@@ -236,7 +237,14 @@ namespace LatencyTools
         constexpr int kProbeBody = 1280;          // PRBS; resto e cauda de zeros
         constexpr double kMaxLagSeconds = 0.25;   // cobre 250 ms de atraso (USB + mesa + wireless)
         constexpr float kProbeAmplitude = 0.35f;
-        constexpr double kMinConfidence = 0.25;
+        // Limiar de confirmação. Plugins (delay/lookahead/dinâmica) degradam o
+        // PRBS e a correlação cai; 20% ainda é ~2x o pior pico de ruído aleatório
+        // (~9% varrendo 12000 lags), então rejeita ruído mas confirma sinal real.
+        constexpr double kMinConfidence = 0.20;
+        // First arrival: o atraso reportado é a PRIMEIRA chegada significativa
+        // (fração do pico), não o pico mais forte. Um plugin de delay/reverb pode
+        // criar ecos posteriores mais fortes que o sinal direto.
+        constexpr double kFirstArrivalFraction = 0.5;
 
         inline std::vector<float> makeProbeSignal()
         {
@@ -292,6 +300,8 @@ namespace LatencyTools
             if (probeEnergy <= 1.0e-12)
                 return r;
 
+            // Correlação normalizada em todo o range de lag.
+            std::vector<double> corr ((size_t) maxD + 1, 0.0);
             double best = -1.0;
             int bestD = 0;
 
@@ -311,6 +321,7 @@ namespace LatencyTools
                     continue;
 
                 const double c = dot / std::sqrt (probeEnergy * energy);
+                corr[(size_t) d] = c;
 
                 if (c > best)
                 {
@@ -320,11 +331,34 @@ namespace LatencyTools
             }
 
             if (best < kMinConfidence)
+            {
+                // Reporta o melhor pico mesmo inválido, pra UI diagnosticar
+                // ("achei algo em X ms com Y%") em vez de um mudo "não detectei".
+                r.delaySamples = bestD;
+                r.delayMs = samplesToMs (bestD, sampleRate);
+                r.confidence = (best > 0.0) ? juce::jmin (1.0, best) : 0.0;
+                r.valid = false;
                 return r;
+            }
+
+            // FIRST ARRIVAL: o atraso verdadeiro é a PRIMEIRA chegada
+            // significativa do probe, não o pico mais forte. Vai do lag 0 até o
+            // primeiro que atinge boa parte do pico (borda de chegada do sinal
+            // direto); ecos posteriores mais fortes de um plugin de delay/reverb
+            // são ignorados.
+            const double threshold = best * kFirstArrivalFraction;
+            int firstD = bestD;
+
+            for (int d = 0; d <= bestD; ++d)
+                if (corr[(size_t) d] >= threshold)
+                {
+                    firstD = d;
+                    break;
+                }
 
             r.valid = true;
-            r.delaySamples = bestD;
-            r.delayMs = samplesToMs (bestD, sampleRate);
+            r.delaySamples = firstD;
+            r.delayMs = samplesToMs (firstD, sampleRate);
             r.confidence = juce::jmin (1.0, best);
             return r;
         }

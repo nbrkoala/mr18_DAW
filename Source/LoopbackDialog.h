@@ -34,11 +34,10 @@ public:
         addAndMakeVisible (infoLabel);
         infoLabel.setText (juce::String::fromUTF8 (
             "1. Pare a reprodução e a gravação.\n"
-            "2. Ligue um cabo da saída escolhida até a entrada escolhida na MR18 "
-            "(use um par livre, ex.: saída 18 -> entrada 18; evite microfones).\n"
-            "3. Clique em Iniciar: o app envia um sinal curto e mede o tempo ate ele voltar.\n"
-            "O ganho do retorno nao importa. A diferenca entre o medido e o estimado pelo "
-            "driver (delta) fica salva como calibracao deste dispositivo."),
+            "2. Saída/Entrada = canais do interface (USB da MR18), NÃO buses/LR da mesa.\n"
+            "3. Marque \"Incluir plugins\" para medir ATRAVESSANDO a cadeia do canal escolhido.\n"
+            "4. Cable a saída até a entrada; o medidor mostra se o retorno chega.\n"
+            "5. Iniciar: envia um sinal curto e mostra só o TOTAL medido."),
             juce::dontSendNotification);
         infoLabel.setFont (juce::Font (12.0f));
         infoLabel.setJustificationType (juce::Justification::topLeft);
@@ -60,6 +59,12 @@ public:
             l->setFont (juce::Font (11.0f));
             l->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
         }
+
+        chainToggle.setButtonText (juce::String::fromUTF8 ("Incluir plugins (mede atravessando a cadeia do canal)"));
+        chainToggle.setColour (juce::ToggleButton::textColourId, MixerTheme::textSecondary);
+        chainToggle.setColour (juce::ToggleButton::tickColourId, MixerTheme::focus);
+        chainToggle.onClick = [this] { onChainToggled(); };
+        addAndMakeVisible (chainToggle);
 
         setupButton (startButton, MixerTheme::interactive, MixerTheme::textPrimary, true);
         startButton.setButtonText (juce::String::fromUTF8 ("Iniciar medição"));
@@ -94,6 +99,13 @@ public:
         addAndMakeVisible (startButton);
         addAndMakeVisible (clearButton);
         addAndMakeVisible (closeButton);
+
+        addAndMakeVisible (signalLabel);
+        signalLabel.setFont (MixerTheme::monoFont (11.0f, false));
+        signalLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        signalLabel.setJustificationType (juce::Justification::centredLeft);
+        signalLabel.setText (juce::String::fromUTF8 ("Medidor de retorno: ocioso."),
+                             juce::dontSendNotification);
 
         addAndMakeVisible (resultLabel);
         resultLabel.setFont (MixerTheme::monoFont (11.5f, false));
@@ -137,6 +149,9 @@ public:
         inLabel.setBounds (row.removeFromLeft (180));
         row.removeFromLeft (8);
         inBox.setBounds (row.removeFromLeft (juce::jmin (260, row.getWidth())));
+        r.removeFromTop (4);
+
+        chainToggle.setBounds (r.removeFromTop (22));
         r.removeFromTop (10);
 
         auto buttons = r.removeFromTop (30);
@@ -147,8 +162,35 @@ public:
         closeButton.setBounds (buttonsRight.removeFromRight (84));
         r.removeFromTop (10);
 
-        resultLabel.setBounds (r.removeFromTop (juce::jmax (78, r.getHeight() - 26)));
+        signalLabel.setBounds (r.removeFromTop (18));
+        meterRect = r.removeFromTop (10).reduced (0, 3);   // barra do medidor
+        r.removeFromTop (6);
+
+        resultLabel.setBounds (r.removeFromTop (juce::jmax (64, r.getHeight() - 26)));
         calLabel.setBounds (r.removeFromBottom (22));
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        // Barra do medidor de retorno (preenchida pelo pico capturado na entrada).
+        if (meterRect.getWidth() <= 0 || meterRect.getHeight() <= 0)
+            return;
+
+        g.setColour (MixerTheme::well);
+        g.fillRoundedRectangle (meterRect.toFloat(), 3.0f);
+        g.setColour (MixerTheme::border);
+        g.drawRoundedRectangle (meterRect.toFloat(), 3.0f, 1.0f);
+
+        if (meterActive && meterLevel > 0.0f)
+        {
+            // 0..1 -> largura; cor: verde com sinal, âmbar fraco.
+            const float w = juce::jlimit (0.0f, 1.0f, meterLevel) * (float) meterRect.getWidth();
+            const bool strong = meterLevel >= 0.01f;   // ~ -40 dBFS
+            g.setColour (strong ? MixerTheme::ledOn : MixerTheme::amber);
+            g.fillRoundedRectangle (juce::Rectangle<float> ((float) meterRect.getX(),
+                                                            (float) meterRect.getY(),
+                                                            w, (float) meterRect.getHeight()), 3.0f);
+        }
     }
 
 private:
@@ -186,8 +228,18 @@ private:
             for (int i = 0; i < ins.size(); ++i)
                 inBox.addItem (juce::String (i + 1) + " - " + ins[i], i + 1);
 
-            if (! outs.isEmpty()) outBox.setSelectedId (outs.size(), juce::dontSendNotification);
-            if (! ins.isEmpty())  inBox.setSelectedId (ins.size(), juce::dontSendNotification);
+            // Restaura a última seleção (entrada/saída); senão cai no último canal.
+            if (! outs.isEmpty())
+            {
+                const bool hasSaved = settings.loopbackOutCh >= 1 && settings.loopbackOutCh <= outs.size();
+                outBox.setSelectedId (hasSaved ? settings.loopbackOutCh : outs.size(), juce::dontSendNotification);
+            }
+
+            if (! ins.isEmpty())
+            {
+                const bool hasSaved = settings.loopbackInCh >= 1 && settings.loopbackInCh <= ins.size();
+                inBox.setSelectedId (hasSaved ? settings.loopbackInCh : ins.size(), juce::dontSendNotification);
+            }
         }
 
         const bool ok = outBox.getNumItems() > 0 && inBox.getNumItems() > 0;
@@ -229,7 +281,78 @@ private:
         startButton.setEnabled (enabled && outBox.getNumItems() > 0 && inBox.getNumItems() > 0);
         outBox.setEnabled (enabled);
         inBox.setEnabled (enabled);
+        chainToggle.setEnabled (enabled);
         clearButton.setEnabled (enabled);
+    }
+
+    // Canais (0-based) que têm ao menos um plugin carregado na cadeia.
+    std::vector<int> channelsWithPlugins() const
+    {
+        std::vector<int> out;
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            if (player.hasChainPlugins (ch))
+                out.push_back (ch);
+
+        return out;
+    }
+
+    // No modo "com plugins" o probe sai na saída do próprio canal da cadeia
+    // (mapeamento 1:1 do loop ao vivo), então o combo de saída vira o seletor
+    // de canal da cadeia.
+    void updateChainMode()
+    {
+        const bool chain = chainToggle.getToggleState();
+
+        outLabel.setText (chain ? juce::String::fromUTF8 ("Canal da cadeia (plugins → saída)")
+                                : juce::String::fromUTF8 ("Saída (envia o sinal)"),
+                          juce::dontSendNotification);
+    }
+
+    // Ao marcar "Incluir plugins": acha os canais com plugin, já seleciona o
+    // primeiro como canal da cadeia e mostra quais estão disponíveis. Evita o
+    // usuário ter que adivinhar qual canal escolher.
+    void onChainToggled()
+    {
+        updateChainMode();
+
+        if (! chainToggle.getToggleState())
+            return;
+
+        const auto withPlugins = channelsWithPlugins();
+
+        if (withPlugins.empty())
+        {
+            setStatus (juce::String::fromUTF8 ("Nenhum canal tem plugins carregados. "
+                                               "Insira um plugin num canal e marque de novo."),
+                       MixerTheme::amber);
+            return;
+        }
+
+        // Só troca o canal da cadeia se o atual NÃO tem plugin — não sobrescreve
+        // uma escolha válida do usuário (e não mexe na entrada).
+        const int currentIdx = outBox.getSelectedItemIndex();
+        const bool currentHas = currentIdx >= 0 && player.hasChainPlugins (currentIdx);
+
+        if (! currentHas)
+            outBox.setSelectedId (withPlugins.front() + 1, juce::dontSendNotification);   // id = índice+1
+
+        juce::String names;
+
+        for (int c : withPlugins)
+        {
+            if (! names.isEmpty())
+                names << ", ";
+
+            names << juce::String (c + 1);
+        }
+
+        const int sel = outBox.getSelectedItemIndex() + 1;
+
+        setStatus (juce::String::fromUTF8 ("Canal da cadeia: ") + juce::String (sel)
+                   + juce::String::fromUTF8 ("  |  com plugin: ") + names
+                   + juce::String::fromUTF8 (". O probe sai na saída desse canal — cable até a entrada."),
+                   MixerTheme::focus);
     }
 
     void startMeasurement()
@@ -261,7 +384,23 @@ private:
             return;
         }
 
-        if (! player.startLoopbackProbe (outIdx, inIdx))
+        // Lembra a seleção: persiste entre aberturas do diálogo.
+        settings.loopbackOutCh = outBox.getSelectedId();
+        settings.loopbackInCh  = inBox.getSelectedId();
+        settings.save();
+
+        const bool chainMode = chainToggle.getToggleState();
+        const int chainCh = chainMode ? outIdx : -1;   // probe atravessa a cadeia deste canal
+
+        if (chainMode && ! player.hasChainPlugins (chainCh))
+        {
+            setStatus (juce::String::fromUTF8 ("O canal da cadeia não tem plugins. Carregue um plugin "
+                                               "nesse canal ou desmarque \"Incluir plugins\"."),
+                       MixerTheme::amber);
+            return;
+        }
+
+        if (! player.startLoopbackProbe (outIdx, inIdx, chainCh))
         {
             setStatus (juce::String::fromUTF8 ("Não foi possível iniciar o teste. Tente novamente em instantes."),
                        MixerTheme::amber);
@@ -269,12 +408,45 @@ private:
         }
 
         setControlsEnabled (false);
+        meterActive = true;
+        meterLevel = 0.0f;
         deadlineMs = juce::Time::getMillisecondCounter() + 8000;
-        setStatus (juce::String::fromUTF8 ("Medindo... sinal curto enviado na saída ")
-                       + juce::String (outIdx + 1) + juce::String::fromUTF8 (" e captura na entrada ")
-                       + juce::String (inIdx + 1) + ".",
+        setStatus (chainMode
+                       ? juce::String::fromUTF8 ("Medindo COM plugins na cadeia do canal ")
+                             + juce::String (outIdx + 1) + "..."
+                       : juce::String::fromUTF8 ("Medindo... sinal curto enviado na saída ")
+                             + juce::String (outIdx + 1) + juce::String::fromUTF8 (" e captura na entrada ")
+                             + juce::String (inIdx + 1) + ".",
                    MixerTheme::focus);
         startTimerHz (20);
+        repaint();
+    }
+
+    // Lê o pico de retorno do Player e atualiza o medidor + texto. Chamado a
+    // cada tick durante a medição; mostra na hora se o cabo/roteamento funciona.
+    void updateSignalMeter()
+    {
+        meterLevel = player.getLoopbackInputLevel();
+
+        const bool strong = meterLevel >= 0.01f;   // ~ -40 dBFS
+        juce::String text;
+
+        if (meterLevel <= 0.0f)
+            text = juce::String::fromUTF8 ("Medidor de retorno: AGUARDANDO sinal... (nenhum pico ainda)");
+        else
+        {
+            const double db = 20.0 * std::log10 ((double) meterLevel);
+            text = juce::String::fromUTF8 ("Medidor de retorno: pico ")
+                   + juce::String (db, 1) + " dB"
+                   + (strong ? juce::String::fromUTF8 ("  — sinal OK")
+                             : juce::String::fromUTF8 ("  — muito fraco"));
+        }
+
+        signalLabel.setText (text, juce::dontSendNotification);
+        signalLabel.setColour (juce::Label::textColourId,
+                               strong ? MixerTheme::ledOn
+                                      : (meterLevel > 0.0f ? MixerTheme::amber : MixerTheme::textSecondary));
+        repaint();
     }
 
     void timerCallback() override
@@ -283,19 +455,30 @@ private:
 
         if (player.pollLoopbackCapture (capture))
         {
+            meterActive = false;
             stopTimer();
             finishMeasurement (capture);
             return;
         }
 
+        updateSignalMeter();
+
         if (juce::Time::getMillisecondCounter() > deadlineMs)
         {
+            meterActive = false;
             stopTimer();
             player.cancelLoopbackProbe();
             setControlsEnabled (true);
+
+            const bool sawSignal = meterLevel >= 0.01f;
             setStatus (juce::String::fromUTF8 (
-                           "Tempo esgotado: nenhum retorno chegou. Confira o cabo, a saída e a entrada escolhidas."),
+                           sawSignal
+                               ? "Tempo esgotado: houve retorno, mas o sinal não foi correlacionado. "
+                                 "Reforce o cabo e tente de novo."
+                               : "Tempo esgotado: NENHUM sinal de retorno chegou (medidor zerado). "
+                                 "Confira o cabo (saída -> entrada) e o roteamento USB da mesa."),
                        MixerTheme::amber);
+            repaint();
         }
     }
 
@@ -320,9 +503,15 @@ private:
 
         if (! result.valid)
         {
-            setStatus (juce::String::fromUTF8 (
-                           "Sinal não detectado. Confira o cabo (saída -> entrada), se as saídas/entradas "
-                           "escolhidas estão ativas e se a mesa não está sem sinal nesse par."),
+            // Diagnóstico: mostra o melhor pico encontrado (confiança + atraso),
+            // pois isso diferencia "cabo errado" de "plugin distorceu o sinal".
+            const int pct = juce::roundToInt (result.confidence * 100.0);
+
+            setStatus (juce::String::fromUTF8 ("Sinal não confirmado. Melhor pico: ")
+                       + juce::String (pct) + "% no atraso de "
+                       + LatencyTools::formatMs (result.delayMs) + " ms. "
+                       + juce::String::fromUTF8 ("Confira o cabo (saída -> entrada); se o plugin for de "
+                                                 "dinâmica/lookahead, ele pode estar distorcendo o sinal de teste."),
                        MixerTheme::amber);
             return;
         }
@@ -330,8 +519,15 @@ private:
         const double estimatedMs = LatencyTools::samplesToMs (juce::jmax (0, dev->getInputLatencyInSamples())
                                                                 + juce::jmax (0, dev->getOutputLatencyInSamples()), sr);
         const double measuredMs = result.delayMs;
-        const double deltaMs = measuredMs - estimatedMs;
         const juce::String devName = dev->getName();
+
+        // Calibração = parte NÃO declarada do atraso. No modo "com plugins" o
+        // medido inclui a cadeia, então subtraímos a latência DECLARADA dela —
+        // senão os plugins seriam contados duas vezes no chip do rodapé (que já
+        // soma a pior cadeia declarada).
+        const bool chainMode = chainToggle.getToggleState();
+        const double chainMs = chainMode ? player.chainLatencyMs (outBox.getSelectedItemIndex()) : 0.0;
+        const double deltaMs = measuredMs - estimatedMs - chainMs;
 
         settings.loopbackDeviceName = devName;
         settings.loopbackOffsetMs = deltaMs;
@@ -342,21 +538,17 @@ private:
 
         refreshCalibrationLabel();
 
-        const int pct = juce::roundToInt (result.confidence * 100.0);
+        // Tela simplificada: só o TOTAL, colorido pelo grau IEM. O detalhe
+        // (delta, calibração) continua salvo e visível no calLabel embaixo.
         const auto good = LatencyTools::gradeForMs (measuredMs);
         const juce::Colour colour = good == LatencyTools::Grade::Good ? MixerTheme::ledOn
                                    : good == LatencyTools::Grade::Caution ? MixerTheme::amber
                                                                           : MixerTheme::danger;
 
-        juce::String s;
-        s << juce::String::fromUTF8 ("Medido (ida e volta): ") << LatencyTools::formatMs (measuredMs) << " ms"
-          << juce::String::fromUTF8 ("  |  confiança ") << pct << "%\n"
-          << juce::String::fromUTF8 ("Estimado pelo driver (entrada + saída): ") << LatencyTools::formatMs (estimatedMs) << " ms\n"
-          << juce::String::fromUTF8 ("Delta (conversor/USB/mesa não declarado): ")
-          << (deltaMs >= 0.0 ? "+" : "-") << LatencyTools::formatMs (std::abs (deltaMs)) << " ms\n"
-          << juce::String::fromUTF8 ("Atraso detectado: ") << result.delaySamples << juce::String::fromUTF8 (" amostras @ ")
-          << juce::String (sr, 0) << " Hz\n"
-          << juce::String::fromUTF8 ("Calibração salva para: ") << devName;
+        const juce::String s = (chainMode
+                                    ? juce::String::fromUTF8 ("TOTAL AO VIVO (com plugins): ")
+                                    : juce::String::fromUTF8 ("TOTAL (interface): "))
+                               + LatencyTools::formatMs (measuredMs) + " ms";
 
         setStatus (s, colour);
     }
@@ -365,11 +557,15 @@ private:
     juce::AudioDeviceManager& deviceManager;
     AppSettings& settings;
 
-    juce::Label titleLabel, infoLabel, outLabel, inLabel, resultLabel, calLabel;
+    juce::Label titleLabel, infoLabel, outLabel, inLabel, resultLabel, calLabel, signalLabel;
     juce::ComboBox outBox, inBox;
     juce::TextButton startButton, clearButton, closeButton;
+    juce::ToggleButton chainToggle;   // medir atravessando a cadeia de plugins
 
     juce::uint32 deadlineMs = 0;
+    bool meterActive = false;          // medidor ao vivo durante a medição
+    float meterLevel = 0.0f;           // pico de retorno (0..1) lido do Player
+    juce::Rectangle<int> meterRect;    // barra pintada em paint()
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LoopbackDialogComponent)
 };
