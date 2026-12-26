@@ -8,7 +8,7 @@ APP_PATH="${APP_PATH:?Set APP_PATH=/path/MR18 DAW.app}"
 DEVELOPER_ID="${DEVELOPER_ID:?Set DEVELOPER_ID=Developer ID Application: Name (TEAMID)}"
 NOTARY_PROFILE="${NOTARY_PROFILE:?Set NOTARY_PROFILE=keychain-profile}"
 OUT_DIR="${OUT_DIR:-dist-release}"
-VERSION="${VERSION:-0.9.1}"
+VERSION="${VERSION:-0.9.2}"
 NAME="MR18-DAW-${VERSION}"
 
 mkdir -p "$OUT_DIR"

@@ -4,6 +4,12 @@ Todas as atualizações e melhorias introduzidas nas versões do **MR18 DAW** es
 
 ---
 
+## [0.9.2] — 2026-12-26
+### Ajustes
+- **Versão no título da janela:** o número da versão (`v0.9.x`) agora aparece ao lado do nome do programa na barra de título nativa (junto de fechar/minimizar/maximizar), em vez de na barra superior.
+
+---
+
 ## [0.9.1] — 2026-12-26
 ### Novidades e Recursos
 - **Versão do app visível na barra superior:** o número da versão (`v0.9.x`) aparece no canto superior direito, junto aos chips de USB/rede.

@@ -3249,14 +3249,8 @@ public:
         usbChip.setConnected (session.mixerUsbRecognized);
         netChip.setConnected (session.oscConnected);
         netChip.onChipClick = [this] { mostrarMenuConsole(); };
-        versionLabel.setText (juce::String ("v") + MR18_VERSION, juce::dontSendNotification);
-        versionLabel.setFont (juce::Font (11.0f, juce::Font::bold));
-        versionLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-        versionLabel.setJustificationType (juce::Justification::centredRight);
-        versionLabel.setTooltip (juce::String ("MR18 DAW ") + MR18_VERSION);
         addAndMakeVisible (usbChip);
         addAndMakeVisible (netChip);
-        addAndMakeVisible (versionLabel);
 
         session.addChangeListener (this);
 
@@ -3992,8 +3986,6 @@ public:
 
             full.removeFromRight (6);
             netChip.setBounds (full.removeFromRight (34).reduced (0, 5));
-            full.removeFromRight (6);
-            versionLabel.setBounds (full.removeFromRight (52).reduced (0, 5));
             full.removeFromRight (6);
             usbChip.setBounds (full.removeFromRight (usbW).reduced (0, 5));
             full.removeFromRight (4);
@@ -13722,7 +13714,7 @@ private:
     std::array<std::array<bool, kNumChannels>, kNumMuteGroups> muteGroupMembers {};
     std::array<bool, kNumMuteGroups> muteGroupActive {};
     std::unique_ptr<MuteGroupEditor> muteGroupEditor;
-    Label status, cpuMemLabel, timeLabel, alertBanner, transportInfoLabel, versionLabel;
+    Label status, cpuMemLabel, timeLabel, alertBanner, transportInfoLabel;
     LatencyBar latencyBar;   // Modo Latência / IEM (rodapé, visível em Gravação e Mixer)
     int xrunBaseline = 0;    // contagem do driver no último play/Zerar
     StatusChipComponent usbChip, netChip;
@@ -14070,7 +14062,7 @@ public:
         s.load();
         applyLanguage (s.language);
 
-        window = std::make_unique<MainWindow> (getApplicationName());
+        window = std::make_unique<MainWindow> (String (getApplicationName()) + "  v" + MR18_VERSION);
     }
 
     void shutdown() override { window = nullptr; }
