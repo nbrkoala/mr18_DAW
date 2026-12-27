@@ -34,7 +34,15 @@ jobs:
                | grep -v -E "$IGNORED"; then
             echo 'Warnings found in project sources'; exit 1
           fi
-          ctest --test-dir build-ci --output-on-failure -C Release
+      - name: Fast tests (excluding MidiInstrumentRenderTests)
+        run: |
+          ctest --test-dir build-ci --output-on-failure -C Release -E '^MidiInstrumentRenderTests$'
+      - name: MidiInstrumentRenderTests (isolated)
+        timeout-minutes: 20
+        run: |
+          # Render de instrumentos MIDI/VST3 é longo (~5-6 min) e roda numa
+          # etapa própria para não atrasar o sinal rápido dos demais testes.
+          ctest --test-dir build-ci --output-on-failure -C Release -R '^MidiInstrumentRenderTests$'
       - name: Package
         run: |
           BUILD_DIR="$GITHUB_WORKSPACE/build-ci" bash scripts/package-macos-test.sh

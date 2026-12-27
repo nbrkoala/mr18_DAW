@@ -50,7 +50,9 @@ Cada aba traz um ponto discreto (com tooltip) indicando o estado do readback:
 
 O estado vem da fila dedicada de readback do `MR18Osc`
 (`requestRoutingState` / `getRoutingValue`), drenada no timer — *message
-thread*, nunca a de áudio.
+thread*, nunca a de áudio. Ao conectar (ou reconectar) com o painel aberto, o
+estado `Synced` é invalidado e uma leitura nova é requisitada; se a conexão cair
+ou expirar, as abas voltam a `Local-only` em vez de manter leitura antiga.
 
 ## OSC — o que é real e o que é local/referência
 
@@ -93,8 +95,11 @@ discreto** quando a seleção não bate com a rota configurada, evitando medir o
 caminho errado com o cabo XLR:
 
 - a rota `Aux Out` define `Aux N ← Ch K`, mas o **IO de Saída** selecionado não
-  é `Out K`; ou
-- o canal `K` não recebe o retorno USB `K` na aba **USB Returns**.
+  é `Out K`;
+- o canal `K` não recebe o retorno USB `K` na aba **USB Returns**; ou
+- a linha da aba **USB Sends** correspondente ao **IO de Saída** selecionado
+  foi trocada em relação ao patch de fábrica (`USB Out NN ← Ch NN`; `Aux L/R`
+  em `Out 17/18`), podendo capturar outro sinal no retorno da DAW.
 
 A ponte é **somente leitura**: não envia OSC nem regrava `settings.xml` por
 causa dela. A separação entre **IO USB** (`AppSettings.loopbackOutCh`) e

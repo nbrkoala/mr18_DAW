@@ -416,6 +416,14 @@ namespace XAirRouting
         auto& cell = s.tabs[(size_t) tab].rows[(size_t) row];
         cell.column = column;
 
+        // Abas sem escrita OSC de Tap (Input, USB Returns, Main Out) ficam em
+        // modo local/referência: o campo tap nunca recebe o Default Signal Tap.
+        if (! tabHasTap (tab))
+        {
+            cell.tap = -1;
+            return;
+        }
+
         if (applyDefaultTap && s.defaultTap >= 0)
             cell.tap = s.defaultTap;
         else if (cell.tap < 0)
@@ -539,6 +547,10 @@ namespace XAirRouting
 
                 if (! isValidTap (cell.tap))
                     cell.tap = factoryTapForTab (tab);
+
+                // Abas sem pos não guardam Tap (modo local/referência).
+                if (! tabHasTap (tab))
+                    cell.tap = -1;
             }
         }
 
@@ -720,11 +732,46 @@ namespace XAirRouting
                + juce::String::fromUTF8 (" ← ") + cellSummary (s, TabUsbSends, out0Based);
     }
 
+    // Aviso discreto da aba USB Sends para o IO de Saída selecionado (out0):
+    // no patch de fábrica USB Out NN ← Ch NN (Aux L/R nas linhas 17/18). Se a
+    // linha foi trocada para outra origem, o retorno capturado pela DAW pode
+    // não corresponder ao canal medido. Retorna "" no padrão ou sem linha.
+    inline juce::String usbSendConsistencyWarning (const RoutingState& s, int out0Based)
+    {
+        const auto u = [] (const char* t) { return juce::String::fromUTF8 (t); };
+
+        if (out0Based < 0 || out0Based >= rowCountForTab (TabUsbSends))
+            return {};
+
+        const int factoryCol = columnIndexForOsc (TabUsbSends, factorySourceOsc (TabUsbSends, out0Based));
+        const auto& cell = s.tabs[(size_t) TabUsbSends].rows[(size_t) out0Based];
+
+        if (cell.column == factoryCol)
+            return {};   // padrão de fábrica: nada a avisar
+
+        const auto& cols = columnsForTab (TabUsbSends);
+
+        if (cell.column < 0 || cell.column >= (int) cols.size())
+            return {};
+
+        const auto expected = factoryCol >= 0 && factoryCol < (int) cols.size()
+                                  ? cols[(size_t) factoryCol].label : juce::String();
+
+        return u ("Aviso: USB Sends define USB Out ")
+               + juce::String (out0Based + 1).paddedLeft ('0', 2)
+               + u (" ← ") + cols[(size_t) cell.column].label
+               + (expected.isNotEmpty() ? u (" (padrão ") + expected + u (")") : juce::String())
+               + u (" — confira o retorno capturado antes de medir.");
+    }
+
     // Aviso discreto quando a rota In/Out não bate com a medição de loopback
     // (evita medir o caminho errado com o cabo XLR):
     //  - Destino Aux N alimentado por "Ch K": a cadeia do loopback exige que o
     //    IO de Saída seja Out K (o retorno USB K cai no canal K) e que o canal
-    //    K receba U K na aba USB Returns.
+    //    K receba U K na aba USB Returns;
+    //  - USB Sends: a linha do IO de Saída selecionado deve estar no patch de
+    //    fábrica (Ch NN; Aux L/R em Out 17/18), senão o retorno capturado pode
+    //    não bater com o canal medido.
     // Retorna "" quando não há aviso.
     inline juce::String routeConsistencyWarning (const RoutingState& s,
                                                  int physicalDestination,
@@ -732,50 +779,51 @@ namespace XAirRouting
     {
         const auto u = [] (const char* t) { return juce::String::fromUTF8 (t); };
 
-        // Somente destinos Aux têm linha na matriz In/Out.
-        if (physicalDestination < 7 || physicalDestination > 12)
-            return {};
-
-        const int aux0 = physicalDestination - 7;
-
-        if (! isValidCell (s, TabAuxOut, aux0))
-            return {};
-
-        const auto& cell = s.tabs[(size_t) TabAuxOut].rows[(size_t) aux0];
-        const auto& cols = columnsForTab (TabAuxOut);
-
-        if (cell.column < 0 || cell.column >= (int) cols.size())
-            return {};   // sem atribuição: nada a contrastar
-
-        const auto label = cols[(size_t) cell.column].label;
-
-        // Somente quando a origem é um canal ("Ch K"): a cadeia do loopback
-        // depende de Out (outIdx + 1) == K.
-        if (! label.startsWith ("Ch "))
-            return {};
-
-        const int k = label.substring (3).getIntValue();
-
-        if (k < 1 || k > 16)
-            return {};
-
-        if (outIdx0Based >= 0 && outIdx0Based + 1 != k)
-            return u ("Aviso: a rota In/Out define Aux ") + juce::String (aux0 + 1)
-                   + u (" ← Ch ") + juce::String (k)
-                   + u (", mas o IO de Saída selecionado é Out ") + juce::String (outIdx0Based + 1)
-                   + u (" — a medição pode não refletir o cabo XLR.");
-
-        // O canal K precisa receber o retorno USB K (aba USB Returns).
-        if (isValidCell (s, TabUsbReturns, k - 1))
+        // Destinos Aux têm linha na matriz In/Out (prioridade sobre USB Sends).
+        if (physicalDestination >= 7 && physicalDestination <= 12)
         {
-            const auto& rtn = s.tabs[(size_t) TabUsbReturns].rows[(size_t) (k - 1)];
+            const int aux0 = physicalDestination - 7;
 
-            if (rtn.column != k - 1)   // coluna k-1 = U K
-                return u ("Aviso: o canal ") + juce::String (k)
-                       + u (" não recebe o retorno USB ") + juce::String (k)
-                       + u (" na aba USB Returns — verifique antes de medir.");
+            if (isValidCell (s, TabAuxOut, aux0))
+            {
+                const auto& cell = s.tabs[(size_t) TabAuxOut].rows[(size_t) aux0];
+                const auto& cols = columnsForTab (TabAuxOut);
+
+                if (cell.column >= 0 && cell.column < (int) cols.size())
+                {
+                    const auto label = cols[(size_t) cell.column].label;
+
+                    // Somente quando a origem é um canal ("Ch K"): a cadeia do
+                    // loopback depende de Out (outIdx + 1) == K.
+                    if (label.startsWith ("Ch "))
+                    {
+                        const int k = label.substring (3).getIntValue();
+
+                        if (k >= 1 && k <= 16)
+                        {
+                            if (outIdx0Based >= 0 && outIdx0Based + 1 != k)
+                                return u ("Aviso: a rota In/Out define Aux ") + juce::String (aux0 + 1)
+                                       + u (" ← Ch ") + juce::String (k)
+                                       + u (", mas o IO de Saída selecionado é Out ") + juce::String (outIdx0Based + 1)
+                                       + u (" — a medição pode não refletir o cabo XLR.");
+
+                            // O canal K precisa receber o retorno USB K (aba USB Returns).
+                            if (isValidCell (s, TabUsbReturns, k - 1))
+                            {
+                                const auto& rtn = s.tabs[(size_t) TabUsbReturns].rows[(size_t) (k - 1)];
+
+                                if (rtn.column != k - 1)   // coluna k-1 = U K
+                                    return u ("Aviso: o canal ") + juce::String (k)
+                                           + u (" não recebe o retorno USB ") + juce::String (k)
+                                           + u (" na aba USB Returns — verifique antes de medir.");
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        return {};
+        // Sem divergência na rota Aux: confere o patch da saída USB escolhida.
+        return usbSendConsistencyWarning (s, outIdx0Based);
     }
 }

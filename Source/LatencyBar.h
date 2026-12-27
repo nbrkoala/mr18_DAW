@@ -66,7 +66,8 @@ public:
         measureButton.setTooltip (juce::String::fromUTF8 (
             "Mede a latência real por loopback (cabo XLR de uma saída para uma entrada da MR18).\n"
             "No diálogo escolha o IO de Saída (Output USB), o Destino físico (Main LR, Bus, Aux ou Ch Direct) "
-            "e o Input (Return); se quiser, inclua a cadeia de plugins no total."));
+            "e o Input (Return), veja o resumo da rota ativa (In/Out) e o aviso quando a rota divergir; "
+            "se quiser, inclua a cadeia de plugins no total."));
         measureButton.setColour (juce::TextButton::buttonColourId, MixerTheme::interactive);
         measureButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
         measureButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textPrimary);
@@ -77,7 +78,9 @@ public:
         // Atalho para o roteamento In/Out (estilo X AIR Edit), visível no Mixer.
         routingButton.setButtonText (juce::String::fromUTF8 ("In/Out"));
         routingButton.setTooltip (juce::String::fromUTF8 (
-            "Abre o painel de roteamento In/Out (Input, USB Returns, USB Sends, Ultranet, Aux Out, Main Out)."));
+            "Abre o painel de roteamento In/Out (Input, USB Returns, USB Sends, Ultranet, Aux Out, Main Out), "
+            "com indicador OSC por aba (Synced/Stale/Local-only). O estado vivo alimenta o resumo da rota ativa "
+            "no diálogo de medição de latência."));
         routingButton.setColour (juce::TextButton::buttonColourId, MixerTheme::interactive);
         routingButton.setColour (juce::TextButton::buttonOnColourId, MixerTheme::focus);
         routingButton.setColour (juce::TextButton::textColourOffId, MixerTheme::textPrimary);

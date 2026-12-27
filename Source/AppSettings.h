@@ -49,8 +49,9 @@ struct AppSettings
     int loopbackInCh = -1;              // última entrada escolhida (id do combo)
     int loopbackDestination = 0;        // referência física XLR (0=Main LR, 1-6 Bus, 7-12 Aux, 13 Ch Direct)
 
-    // Presets de roteamento In/Out (estilo X AIR Edit): objeto JSON {nome: estado}.
-    // Escrito/salvo apenas na thread de mensagens (nunca na thread de áudio).
+    // Presets de roteamento In/Out (estilo X AIR Edit): XML <presetBook> com
+    // nome -> estado. Escrito/salvo apenas na thread de mensagens (nunca na
+    // thread de áudio).
     String inOutPresets;
 
     // Estado VIVO da matriz In/Out (todas as abas + Default Signal Tap), XML.

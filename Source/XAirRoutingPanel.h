@@ -53,16 +53,15 @@ class TabStatusButton : public juce::TextButton
 public:
     enum State { LocalOnly, Synced, Stale };
 
+    TabStatusButton() { updateTooltip(); }
+
     void setStatusState (State s)
     {
         if (state == s)
             return;
 
         state = s;
-
-        setTooltip (s == Synced ? juce::String::fromUTF8 ("Synced — valores lidos da mesa via OSC.")
-                   : s == Stale ? juce::String::fromUTF8 ("Stale — editado localmente; a mesa pode divergir (use \"Ler da mesa\").")
-                                : juce::String::fromUTF8 ("Local-only — sem conexão/leitura OSC; alterações ficam no preset."));
+        updateTooltip();
         repaint();
     }
 
@@ -80,6 +79,13 @@ public:
     }
 
 private:
+    void updateTooltip()
+    {
+        setTooltip (state == Synced ? juce::String::fromUTF8 ("Synced — valores lidos da mesa via OSC.")
+                   : state == Stale ? juce::String::fromUTF8 ("Stale — editado localmente; a mesa pode divergir (use \"Ler da mesa\").")
+                                    : juce::String::fromUTF8 ("Local-only — sem conexão/leitura OSC; alterações ficam no preset."));
+    }
+
     State state = LocalOnly;
 };
 
@@ -149,6 +155,7 @@ public:
         {
             const int idx = defaultTapBox.getSelectedItemIndex();
             state.defaultTap = idx <= 0 ? -1 : ar::kBaseTaps[idx - 1];
+            persistState();   // message thread; não altera pos já existentes
         };
         addAndMakeVisible (defaultTapBox);
 
@@ -177,9 +184,13 @@ public:
         // Timer permanente (2 Hz): indicadores de estado por aba + leitura da
         // mesa quando a janela de readback estiver aberta. Message thread.
         startTimerHz (2);
+        lastOscActive = isMixerOnline();
 
-        if (osc.isActive())
+        if (lastOscActive)
         {
+            // Descarta leituras antigas de outra sessão do painel antes de pedir
+            // o estado atual: só vale o que a mesa responder nesta leitura.
+            osc.clearRoutingValues();
             osc.requestRoutingState();
             startReadbackPoll();
         }
@@ -264,6 +275,9 @@ public:
     static constexpr int rowPitch    = 26;
 
 private:
+    // Conexão operacional: ativa e sem timeout pendente do MR18Osc.
+    bool isMixerOnline() const { return osc.isActive() && ! osc.hasTimedOut(); }
+
     void styleButton (juce::TextButton& b, const char* text)
     {
         b.setButtonText (juce::String::fromUTF8 (text));
@@ -293,7 +307,7 @@ private:
 
     void updateModeLabel()
     {
-        const bool connected = osc.isActive();
+        const bool connected = isMixerOnline();
 
         juce::String tapInfo;
 
@@ -317,7 +331,7 @@ private:
     // ---------------- indicadores de estado por aba ----------------
     void updateTabStatus()
     {
-        const bool connected = osc.isActive();
+        const bool connected = isMixerOnline();
 
         for (int t = 0; t < ar::kNumTabs; ++t)
         {
@@ -378,7 +392,7 @@ private:
     // ---------------- envio OSC ----------------
     void sendSourceOsc (int tab, int row, int oscValue)
     {
-        if (! osc.isActive())
+        if (! isMixerOnline())
             return;
 
         switch (tab)
@@ -395,7 +409,7 @@ private:
 
     void sendTapOsc (int tab, int row, int tap)
     {
-        if (! osc.isActive() || ! ar::tabHasTap (tab))
+        if (! isMixerOnline() || ! ar::tabHasTap (tab))
             return;
 
         switch (tab)
@@ -429,17 +443,19 @@ private:
         // posterior), o pos lido da mesa NÃO é sobrescrito — a atribuição da
         // fonte preserva o Tap atual. Fora desse caso (desconectado ou aba sem
         // pos), o Default Signal Tap se aplica normalmente.
-        const bool respectMixerTap = osc.isActive() && ar::tabHasTap (activeTab)
+        const bool online = isMixerOnline();
+        const bool respectMixerTap = online && ar::tabHasTap (activeTab)
                                      && tabSynced[(size_t) activeTab]
                                      && ! tabDirty[(size_t) activeTab];
 
         ar::assignSource (state, activeTab, row, col, ! respectMixerTap);
         tabDirty[(size_t) activeTab] = true;
         persistState();
+        updateTabStatus();
 
         const int v = ar::sourceOscForCell (state, activeTab, row);
 
-        if (osc.isActive() && v >= 0)
+        if (online && v >= 0)
             sendSourceOsc (activeTab, row, v);
 
         canvas.repaint();
@@ -447,11 +463,11 @@ private:
         const auto& cols = ar::columnsForTab (activeTab);
         setStatus (ar::rowLabel (activeTab, row) + juce::String::fromUTF8 (" -> ")
                    + cols[(size_t) col].label
-                   + (osc.isActive() ? juce::String::fromUTF8 ("  (OSC enviado)")
-                                     : juce::String::fromUTF8 ("  (local; mesa desconectada)"))
+                   + (online ? juce::String::fromUTF8 ("  (OSC enviado)")
+                             : juce::String::fromUTF8 ("  (local; mesa desconectada)"))
                    + (respectMixerTap ? juce::String::fromUTF8 ("  (Tap preservado da mesa)")
                                       : juce::String()),
-                   osc.isActive() ? MixerTheme::focus : MixerTheme::amber);
+                   online ? MixerTheme::focus : MixerTheme::amber);
     }
 
     void onCellRightClick (int row)
@@ -471,26 +487,33 @@ private:
         for (int t = 0; t < ar::kNumRoutingTaps; ++t)
             m.addItem (t + 1, ar::tapLabel (t), true, cell.tap == t);
 
+        juce::Component::SafePointer<XAirRoutingPanel> safe (this);
+
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&canvas),
-                         [this, row] (int result)
+                         [safe, row] (int result)
                          {
-                             if (result <= 0)
+                             if (safe == nullptr || result <= 0)
                                  return;
 
+                             auto* self = safe.getComponent();
+                             const int tab = self->activeTab;
                              const int tap = result - 1;
-                             ar::setCellTap (state, activeTab, row, tap);
-                             tabDirty[(size_t) activeTab] = true;
-                             persistState();
+                             ar::setCellTap (self->state, tab, row, tap);
+                             self->tabDirty[(size_t) tab] = true;
+                             self->persistState();
+                             self->updateTabStatus();
 
-                             if (osc.isActive())
-                                 sendTapOsc (activeTab, row, tap);
+                             const bool online = self->isMixerOnline();
 
-                             canvas.repaint();
-                             setStatus (ar::rowLabel (activeTab, row)
-                                                                + juce::String::fromUTF8 (": Tap = ")
-                                                                + ar::tapLabel (tap)
-                                                                + (osc.isActive() ? juce::String::fromUTF8 ("  (OSC)") : juce::String::fromUTF8 ("  (local)")),
-                                        MixerTheme::focus);
+                             if (online)
+                                 self->sendTapOsc (tab, row, tap);
+
+                             self->canvas.repaint();
+                             self->setStatus (ar::rowLabel (tab, row)
+                                              + juce::String::fromUTF8 (": Tap = ")
+                                              + ar::tapLabel (tap)
+                                              + (online ? juce::String::fromUTF8 ("  (OSC)") : juce::String::fromUTF8 ("  (local)")),
+                                              online ? MixerTheme::focus : MixerTheme::amber);
                          });
     }
 
@@ -547,33 +570,37 @@ private:
         for (int i = 0; i < (int) names.size(); ++i)
             m.addItem (i + 1, names[(size_t) i]);
 
+        juce::Component::SafePointer<XAirRoutingPanel> safe (this);
+
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&loadButton),
-                         [this, names] (int result)
+                         [safe, names] (int result)
                          {
-                             if (result <= 0 || result > (int) names.size())
+                             if (safe == nullptr || result <= 0 || result > (int) names.size())
                                  return;
 
+                             auto* self = safe.getComponent();
                              const auto name = names[(size_t) (result - 1)];
                              ar::RoutingState loaded;
 
-                             if (book.get (name, loaded))
+                             if (self->book.get (name, loaded))
                              {
-                                 state = loaded;
+                                 self->state = loaded;
 
                                  // Preset é edição local: todas as abas ficam
                                  // Stale até a próxima leitura da mesa.
                                  for (int t = 0; t < ar::kNumTabs; ++t)
-                                     tabDirty[(size_t) t] = true;
+                                     self->tabDirty[(size_t) t] = true;
 
-                                 persistState();
+                                 self->persistState();
+                                 self->updateTabStatus();
 
-                                 canvas.setBounds (0, 0, matrixContentWidth(), matrixContentHeight());
-                                 canvas.repaint();
-                                 defaultTapBox.setSelectedId (defaultTapComboId (state.defaultTap),
-                                                              juce::dontSendNotification);
-                                 setStatus (juce::String::fromUTF8 ("Preset \"") + name
-                                            + juce::String::fromUTF8 ("\" carregado."),
-                                            MixerTheme::focus);
+                                 self->canvas.setBounds (0, 0, self->matrixContentWidth(), self->matrixContentHeight());
+                                 self->canvas.repaint();
+                                 self->defaultTapBox.setSelectedId (defaultTapComboId (self->state.defaultTap),
+                                                                    juce::dontSendNotification);
+                                 self->setStatus (juce::String::fromUTF8 ("Preset \"") + name
+                                                  + juce::String::fromUTF8 ("\" carregado."),
+                                                  MixerTheme::focus);
                              }
                          });
     }
@@ -581,7 +608,7 @@ private:
     // ---------------- readback da mesa ----------------
     void requestReadback()
     {
-        if (! osc.isActive())
+        if (! isMixerOnline())
         {
             setStatus (juce::String::fromUTF8 ("Mesa não conectada via OSC."), MixerTheme::amber);
             return;
@@ -592,8 +619,12 @@ private:
         // Sem dado novo ainda: indicadores voltam a Local-only até a leitura
         // confirmar os valores de cada aba.
         for (int t = 0; t < ar::kNumTabs; ++t)
+        {
             tabSynced[(size_t) t] = false;
+            tabGotData[(size_t) t] = false;
+        }
 
+        updateTabStatus();
         osc.requestRoutingState();
         startReadbackPoll();
         setStatus (juce::String::fromUTF8 ("Lendo roteamento da mesa..."), MixerTheme::focus);
@@ -606,9 +637,47 @@ private:
 
     void timerCallback() override
     {
+        const bool nowActive = isMixerOnline();
+
+        // Transição de conexão: ao conectar pede leitura nova (não reaproveita
+        // Synced antigo); ao cair descarta a janela e volta a Local-only.
+        if (nowActive != lastOscActive)
+        {
+            lastOscActive = nowActive;
+
+            if (nowActive)
+            {
+                for (int t = 0; t < ar::kNumTabs; ++t)
+                {
+                    tabSynced[(size_t) t] = false;
+                    tabGotData[(size_t) t] = false;
+                }
+
+                osc.clearRoutingValues();
+                osc.requestRoutingState();
+                startReadbackPoll();
+                updateModeLabel();
+                setStatus (juce::String::fromUTF8 ("Mesa conectada — lendo roteamento..."), MixerTheme::focus);
+            }
+            else
+            {
+                readbackUntilMs = 0;
+
+                for (int t = 0; t < ar::kNumTabs; ++t)
+                {
+                    tabSynced[(size_t) t] = false;
+                    tabGotData[(size_t) t] = false;
+                }
+
+                updateModeLabel();
+                setStatus (juce::String::fromUTF8 ("Mesa desconectada — alterações ficam no preset."),
+                           MixerTheme::amber);
+            }
+        }
+
         bool changed = false;
 
-        if (readbackUntilMs != 0 && juce::Time::getMillisecondCounter() <= readbackUntilMs)
+        if (nowActive && readbackUntilMs != 0 && juce::Time::getMillisecondCounter() <= readbackUntilMs)
         {
             for (int tab = 0; tab < ar::kNumTabs; ++tab)
             {
@@ -622,18 +691,22 @@ private:
                     if (osc.getRoutingValue (ar::sourceAddress (tab, row), v))
                     {
                         const int col = ar::columnIndexForOsc (tab, v);
-                        if (col >= 0 && cell.column != col) { cell.column = col; changed = true; }
 
-                        tabSynced[(size_t) tab] = true;
-                        tabGotData[(size_t) tab] = true;
+                        if (col >= 0)
+                        {
+                            if (cell.column != col) { cell.column = col; changed = true; }
+
+                            tabSynced[(size_t) tab] = true;
+                            tabGotData[(size_t) tab] = true;
+                        }
                     }
 
                     if (ar::tabHasTap (tab))
                     {
                         int t = 0;
-                        if (osc.getRoutingValue (ar::tapAddress (tab, row), t))
+                        if (osc.getRoutingValue (ar::tapAddress (tab, row), t) && ar::isValidTap (t))
                         {
-                            if (ar::isValidTap (t) && cell.tap != t) { cell.tap = t; changed = true; }
+                            if (cell.tap != t) { cell.tap = t; changed = true; }
 
                             tabSynced[(size_t) tab] = true;
                             tabGotData[(size_t) tab] = true;
@@ -645,22 +718,44 @@ private:
             if (changed)
                 canvas.repaint();
         }
-        else if (readbackUntilMs != 0)
+        else if (nowActive && readbackUntilMs != 0)
         {
             // Fim da janela de leitura: abas que receberam dados da mesa ficam
             // Synced (edição local posterior as marca Stale de novo).
             readbackUntilMs = 0;
+            bool anyData = false;
 
             for (int tab = 0; tab < ar::kNumTabs; ++tab)
                 if (tabGotData[(size_t) tab])
                 {
+                    anyData = true;
                     tabDirty[(size_t) tab] = false;
                     tabGotData[(size_t) tab] = false;
                 }
 
-            persistState();
+            if (anyData)
+            {
+                persistState();
+                setStatus (juce::String::fromUTF8 ("Roteamento lido da mesa."), MixerTheme::textSecondary);
+            }
+            else
+            {
+                setStatus (juce::String::fromUTF8 ("Sem resposta de roteamento da mesa — valores locais/preset mantidos."),
+                           MixerTheme::amber);
+            }
+
             updateModeLabel();
-            setStatus (juce::String::fromUTF8 ("Roteamento lido da mesa."), MixerTheme::textSecondary);
+        }
+        else if (readbackUntilMs != 0)
+        {
+            // Sem conexão operacional (ex.: timeout do MR18Osc): descarta.
+            readbackUntilMs = 0;
+
+            for (int t = 0; t < ar::kNumTabs; ++t)
+            {
+                tabSynced[(size_t) t] = false;
+                tabGotData[(size_t) t] = false;
+            }
         }
 
         updateTabStatus();
@@ -737,6 +832,7 @@ private:
 
     int hoverRow = -1, hoverCol = -1;
     juce::uint32 readbackUntilMs = 0;
+    bool lastOscActive = false;   // detecta transições de conexão/timetout para o readback
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (XAirRoutingPanel)
 };

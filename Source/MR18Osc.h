@@ -314,6 +314,15 @@ public:
         timedOut = false;
         pending.clear();
         pendingPos = 0;
+
+        // Filas/last-read de roteamento e Fader Flip não sobrevivem à queda:
+        // ao reconectar o painel precisa de leitura nova da mesa.
+        routingPending.clear();
+        routingPendingPos = 0;
+        flipPending.clear();
+        flipPendingPos = 0;
+        routingValues.clear();
+
         setConnected (false);
     }
 

@@ -260,6 +260,18 @@ static void testDefaultTapAppliedOnAssign()
     s3.tabs[ar::TabAuxOut].rows[0].tap = ar::TapInput;
     ar::assignSource (s3, ar::TabAuxOut, 0, 4);
     check (s3.tabs[ar::TabAuxOut].rows[0].tap == ar::TapInput, "keep+com tap -> mantem ativo");
+
+    // Abas sem escrita OSC de Tap (Input, USB Returns, Main Out): o campo tap
+    // fica em modo local/referência (-1) e NUNCA recebe o Default Signal Tap.
+    auto s4 = ar::makeDefaultState();
+    s4.defaultTap = ar::TapPreEq;
+    ar::assignSource (s4, ar::TabInput, 0, 3);
+    check (s4.tabs[ar::TabInput].rows[0].column == 3, "Input: coluna atribuida sem tap");
+    check (s4.tabs[ar::TabInput].rows[0].tap == -1, "Input: Default Signal Tap nao grava tap");
+    ar::assignSource (s4, ar::TabUsbReturns, 2, 4);
+    check (s4.tabs[ar::TabUsbReturns].rows[2].tap == -1, "USB Returns: tap permanece -1");
+    ar::assignSource (s4, ar::TabMainOut, 0, 1);
+    check (s4.tabs[ar::TabMainOut].rows[0].tap == -1, "Main Out: tap permanece -1");
 }
 
 static void testSerialization()
@@ -308,6 +320,35 @@ static void testSerialization()
     check (fixed.tabs[ar::TabAuxOut].rows[0].column == ar::columnIndexForOsc (ar::TabAuxOut, 26),
            "coluna fora de faixa -> padrão (Bus 1)");
     check (fixed.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPostFader, "tap inválido -> fábrica");
+
+    // XML legado com tap gravado em aba sem pos: normaliza para -1 (local/ref).
+    juce::XmlElement legacy ("routingState");
+    legacy.setAttribute ("defaultTap", ar::TapPostFader);
+
+    for (int t = 0; t < ar::kNumTabs; ++t)
+    {
+        auto* tabEl = new juce::XmlElement ("tab");
+        tabEl->setAttribute ("id", t);
+
+        for (int r = 0; r < ar::rowCountForTab (t); ++r)
+        {
+            auto* rowEl = new juce::XmlElement ("row");
+            rowEl->setAttribute ("c", 0);
+            rowEl->setAttribute ("t", ar::TapPreEq);
+            tabEl->addChildElement (rowEl);
+        }
+
+        legacy.addChildElement (tabEl);
+    }
+
+    ar::RoutingState legacyBack;
+    check (ar::stateFromXml (legacy.toString(), legacyBack), "xml legado carrega");
+    check (legacyBack.tabs[ar::TabInput].rows[0].tap == -1
+               && legacyBack.tabs[ar::TabUsbReturns].rows[0].tap == -1
+               && legacyBack.tabs[ar::TabMainOut].rows[0].tap == -1,
+           "xml legado: abas sem pos normalizam tap para -1");
+    check (legacyBack.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPreEq,
+           "xml legado: aba com pos preserva tap");
 }
 
 static void testPresetBook()
@@ -454,6 +495,33 @@ static void testLoopbackBridge()
 
     // Destino Main LR (0) -> nunca há aviso (fora da matriz Aux).
     check (ar::routeConsistencyWarning (s, 0, 2).isEmpty(), "Main LR sem aviso");
+
+    // --- USB Sends: aviso quando a linha do IO de Saída diverge do padrão ---
+    ar::RoutingState us = ar::makeDefaultState();
+
+    // Patch de fábrica: Out 11 -> linha 11 = Ch 11; Out 18 -> linha 18 = Aux R.
+    check (ar::usbSendConsistencyWarning (us, 10).isEmpty(), "USB Sends padrão Out 11 sem aviso");
+    check (ar::usbSendConsistencyWarning (us, 17).isEmpty(), "USB Sends padrão Out 18 (Aux R) sem aviso");
+    check (ar::usbSendConsistencyWarning (us, -1).isEmpty()
+               && ar::usbSendConsistencyWarning (us, 99).isEmpty(),
+           "USB Sends linha inválida sem aviso");
+
+    // Linha 11 trocada para Bus 2 -> aviso menciona USB Out 11, origem e padrão Ch 11.
+    ar::assignSource (us, ar::TabUsbSends, 10, 26 + 1);   // Bus 2
+    const auto wUsb = ar::usbSendConsistencyWarning (us, 10);
+    check (wUsb.contains (juce::String::fromUTF8 ("USB Out 11")), "aviso USB Sends menciona USB Out 11");
+    check (wUsb.contains (juce::String::fromUTF8 ("Bus 2")), "aviso USB Sends menciona origem Bus 2");
+    check (wUsb.contains (juce::String::fromUTF8 ("padrão Ch 11")), "aviso USB Sends menciona padrão Ch 11");
+
+    // O aviso da USB Sends também aparece via routeConsistencyWarning (Main LR).
+    const auto wUsbMain = ar::routeConsistencyWarning (us, 0, 10);
+    check (wUsbMain.contains (juce::String::fromUTF8 ("USB Sends")), "routeConsistencyWarning inclui USB Sends");
+
+    // Divergência na rota Aux tem prioridade sobre o aviso de USB Sends.
+    ar::assignSource (us, ar::TabAuxOut, 5, 10);   // Aux 6 <- Ch 11
+    const auto wAuxFirst = ar::routeConsistencyWarning (us, 12, 2);   // Out 3 != Ch 11
+    check (wAuxFirst.contains (juce::String::fromUTF8 ("IO de Saída selecionado é Out 3")),
+           "aviso da rota Aux tem prioridade");
 }
 
 static void testTapLabels()

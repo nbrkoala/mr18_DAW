@@ -270,7 +270,7 @@ public:
         guideLabel.setBounds (guideRect.reduced (8, 6));
         r.removeFromTop (6);
 
-        routeRect = r.removeFromTop (58);
+        routeRect = r.removeFromTop (64);
         routeLabel.setBounds (routeRect.reduced (8, 4));
         r.removeFromTop (6);
 
