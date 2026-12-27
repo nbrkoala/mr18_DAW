@@ -1099,7 +1099,7 @@ public:
         for (int i = 0; i < numSendColumns; ++i)
         {
             auto& col = sendColumns[(size_t) i];
-            const int busIdx = i;   // 0..5 = Bus 1..6; 6/7 = FX1/FX2
+            const int busIdx = i;   // 0..5 = Bus 1..6; 6..9 = FX 1..4
             const auto name = osc.getMonitorBusName (busIdx + 1);
             const juce::String main = busIdx < 6 ? ("Bus " + juce::String (busIdx + 1)) : ("FX" + juce::String (busIdx - 5));
             col.setCaption (main, name);
@@ -1201,7 +1201,8 @@ public:
 private:
     enum Tab { tabPreamp = 0, tabGate, tabComp, tabEq, tabBuses, numTabs };
 
-    static constexpr int numSendColumns = 8;
+    // Bus 1..6 + FX 1..4 = todos os alvos do Fader Flip (MR18Osc::kMonitorTargets).
+    static constexpr int numSendColumns = MR18Osc::kMonitorTargets;
 
     int targetChannel() const { return target >= 16 ? 16 : target; }
 

@@ -212,16 +212,21 @@ public:
         {
             flipPending.push_back ("/bus/" + String (target) + "/config/name");
             flipPending.push_back ("/bus/" + String (target) + "/mix/fader");
+            flipPending.push_back ("/bus/" + String (target) + "/mix/on");
         }
         else
         {
             const String fx = String (target - 6);
             flipPending.push_back ("/fxsend/" + fx + "/config/name");
             flipPending.push_back ("/fxsend/" + fx + "/mix/fader");
+            flipPending.push_back ("/fxsend/" + fx + "/mix/on");
         }
 
         for (int ch = 0; ch < kNumChannels; ++ch)
+        {
             flipPending.push_back (path (ch, "mix/" + mix + "/level"));
+            flipPending.push_back (path (ch, "mix/" + mix + "/on"));
+        }
     }
 
     float getChannelMonitorSendLevel (int ch, int targetOneBased) const

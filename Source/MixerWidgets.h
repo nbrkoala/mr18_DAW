@@ -64,6 +64,25 @@ namespace FaderFlip
         const auto trimmed = alias.trim();
         return trimmed.isNotEmpty() ? trimmed : baseLabel (t);
     }
+
+    // Escrita OSC confirmada por alvo (catálogo X-Air / MR18):
+    //  - Main LR: /lr/mix/fader + /lr/mix/on;
+    //  - Bus 1..6: /ch/NN/mix/01..06/level + /bus/N/mix/fader + /bus/N/mix/on;
+    //  - FX 1..4:  /ch/NN/mix/07..10/level + /fxsend/N/mix/fader + /fxsend/N/mix/on.
+    // Alvo sem escrita confirmada fica em modo local/referência: a UI mostra o
+    // estado local e NENHUM OSC é enviado (nada de endereço inventado).
+    inline bool hasConfirmedOscWrite (int t)
+    {
+        if (t == kMainLr)
+            return true;
+
+        return isBus (t) || isFx (t);
+    }
+
+    inline bool isLocalReference (int t)
+    {
+        return isValidTarget (t) && ! hasConfirmedOscWrite (t);
+    }
 }
 
 // Botão com a paleta do briefing (4 px de raio, sem texto truncado).
@@ -923,8 +942,12 @@ public:
 
                 // Fader Flip: o fader mestre controla o destino selecionado
                 // (Bus N -> /bus/N/mix/fader; FX N -> /fxsend/N/mix/fader).
+                // Alvo sem escrita OSC confirmada fica em local/referência.
                 if (flipTarget > FaderFlip::kMainLr)
-                    osc.setMonitorBusVolume (flipTarget, v);
+                {
+                    if (FaderFlip::hasConfirmedOscWrite (flipTarget))
+                        osc.setMonitorBusVolume (flipTarget, v);
+                }
                 else
                 {
                     osc.sendMainFader (v);
@@ -943,9 +966,12 @@ public:
 
             // Fader Flip: os faders dos canais controlam os envios para o
             // destino selecionado (/ch/NN/mix/0S/level), não o fader do canal.
+            // Alvo sem escrita OSC confirmada fica em local/referência.
             if (flipTarget > FaderFlip::kMainLr)
             {
-                osc.setChannelMonitorSendLevel (ch, flipTarget, v);
+                if (FaderFlip::hasConfirmedOscWrite (flipTarget))
+                    osc.setChannelMonitorSendLevel (ch, flipTarget, v);
+
                 updateFaderText();
                 return;
             }
@@ -982,7 +1008,9 @@ public:
                 // (Bus N -> /bus/N/mix/on; FX N -> /fxsend/N/mix/on).
                 if (flipTarget > FaderFlip::kMainLr)
                 {
-                    osc.setMonitorTargetMuted (flipTarget, muted);
+                    if (FaderFlip::hasConfirmedOscWrite (flipTarget))
+                        osc.setMonitorTargetMuted (flipTarget, muted);
+
                     session.sendChangeMessage();
                 }
                 else
@@ -1011,18 +1039,25 @@ public:
 
     // Fader Flip: 0 = Main LR (comportamento normal); 1..10 = os faders dos
     // canais mostram/controlam os envios para Bus 1..6 / FX 1..4.
-    void setFaderFlipTarget (int t)
+    // alias = nome customizado da mesa (ex.: "Higor"); o mestre mostra o
+    // apelido no campo de nome e o rótulo base no badge ("Bus 1").
+    void setFaderFlipTarget (int t, const juce::String& alias = {})
     {
-        if (flipTarget == t || ! FaderFlip::isValidTarget (t))
+        if (! FaderFlip::isValidTarget (t))
+            return;
+
+        const auto label = FaderFlip::labelWithAlias (t, alias);
+
+        if (flipTarget == t && flipLabel == label)
             return;
 
         flipTarget = t;
-
+        flipLabel = label;
         badgeText = flipBadgeFor (normalBadge);
 
         if (kind == Kind::Master)
             nameField.setText (t == FaderFlip::kMainLr ? juce::String ("MASTER")
-                                                       : FaderFlip::baseLabel (t));
+                                                       : label);
 
         repaint();
     }
@@ -1339,6 +1374,7 @@ private:
     bool selected = false;
     juce::uint32 lastFaderChangeMs = 0;
     int flipTarget = FaderFlip::kMainLr;   // Fader Flip: 0 = Main LR; 1..10 = Bus/FX
+    juce::String flipLabel;                // rótulo exibido no mestre (apelido ou base)
 
     EditableNameField nameField;
     MixerButton soloButton { "S" }, muteButton { "M" }, armButton { "REC ARM" };
@@ -1640,13 +1676,26 @@ public:
     // Session muda — nomes/faders chegam via OSC na message thread).
     void refreshLabels()
     {
+        bool changed = false;
+
         for (int i = 0; i < FaderFlip::kNumTargets; ++i)
         {
-            const auto label = aliasFor ? FaderFlip::labelWithAlias (i, aliasFor (i))
-                                        : FaderFlip::baseLabel (i);
+            const auto label = displayLabel (i);
 
             if (label != buttons[(size_t) i].getButtonText())
+            {
                 buttons[(size_t) i].setButtonText (label);
+                changed = true;
+            }
+        }
+
+        // O texto de status à direita também acompanha o apelido do alvo ativo.
+        statusLabel.setText (statusText (activeTarget), juce::dontSendNotification);
+
+        if (changed)
+        {
+            resized();
+            repaint();
         }
     }
 
@@ -1661,18 +1710,13 @@ public:
     {
         auto r = getLocalBounds().reduced (12, 3);
 
-        // Larguras fixas por grupo: Main LR 62, Bus 56, FX 48.
-        auto widthFor = [] (int i)
-        {
-            return i == FaderFlip::kMainLr ? 62
-                   : FaderFlip::isBus (i)  ? 56
-                                           : 48;
-        };
-
+        // Larguras base por grupo (Main LR 62, Bus 56, FX 48) e alargamento
+        // pontual para apelidos longos (ex.: "Neuber", "Danilo") sem clipar.
         for (int i = 0; i < FaderFlip::kNumTargets; ++i)
         {
-            buttons[(size_t) i].setBounds (r.removeFromLeft (widthFor (i)).withSizeKeepingCentre
-                                           (widthFor (i), getHeight() - 6));
+            const int w = widthForButton (i);
+            buttons[(size_t) i].setBounds (r.removeFromLeft (w).withSizeKeepingCentre
+                                           (w, getHeight() - 6));
             r.removeFromLeft (3);
         }
 
@@ -1717,11 +1761,33 @@ private:
         }
     }
 
-    static juce::String statusText (int t)
+    // Rótulo exibido no botão/status: apelido da mesa quando existir.
+    juce::String displayLabel (int t) const
     {
-        return t == FaderFlip::kMainLr
-            ? juce::String::fromUTF8 ("Faders = mix principal (Main LR)")
-            : juce::String::fromUTF8 ("Faders = envios para ") + FaderFlip::baseLabel (t);
+        return aliasFor ? FaderFlip::labelWithAlias (t, aliasFor (t))
+                        : FaderFlip::baseLabel (t);
+    }
+
+    // Largura do botão: base do grupo, alargada para caber o apelido (máx. 84).
+    int widthForButton (int i) const
+    {
+        const int base = i == FaderFlip::kMainLr ? 62
+                         : FaderFlip::isBus (i) ? 56
+                                                : 48;
+        const auto text = buttons[(size_t) i].getButtonText();
+        const int needed = juce::roundToInt (MixerTheme::uiFont (9.5f, true).getStringWidthFloat (text)) + 14;
+        return juce::jlimit (base, 84, juce::jmax (base, needed));
+    }
+
+    juce::String statusText (int t) const
+    {
+        if (t == FaderFlip::kMainLr)
+            return juce::String::fromUTF8 ("Faders = mix principal (Main LR)");
+
+        return juce::String::fromUTF8 ("Faders = envios para ") + displayLabel (t)
+               + (FaderFlip::isLocalReference (t)
+                      ? juce::String::fromUTF8 (" (local/referência — sem escrita OSC)")
+                      : juce::String());
     }
 
     static juce::String flipTooltip (int i)

@@ -164,13 +164,18 @@ public:
         if (! FaderFlip::isValidTarget (t))
             return;
 
+        const auto alias = t == FaderFlip::kMainLr ? juce::String()
+                                                    : osc.getMonitorBusName (t);
+
         for (auto* st : channelStrips)
             st->setFaderFlipTarget (t);
 
-        masterStrip->setFaderFlipTarget (t);
+        masterStrip->setFaderFlipTarget (t, alias);
         flipBar.setTarget (t);
 
-        if (t != FaderFlip::kMainLr)
+        // Readback na fila dedicada do MR18Osc só para alvo com escrita OSC
+        // confirmada; alvo sem suporte ficaria em local/referência.
+        if (t != FaderFlip::kMainLr && FaderFlip::hasConfirmedOscWrite (t))
             osc.requestFaderFlipReadback (t);
 
         for (auto* st : channelStrips)
@@ -303,6 +308,13 @@ public:
 
         // Apelidos de Bus/FX chegam via OSC (/bus/N/config/name, /fxsend/N/config/name).
         flipBar.refreshLabels();
+
+        // O mestre em Fader Flip acompanha o apelido atualizado do alvo ativo.
+        const int flipTarget = flipBar.getTarget();
+        masterStrip->setFaderFlipTarget (flipTarget,
+                                         flipTarget == FaderFlip::kMainLr
+                                             ? juce::String()
+                                             : osc.getMonitorBusName (flipTarget));
 
         // O Inspector segue o canal selecionado em qualquer lugar do app.
         if (session.selected != lastInspectorSelected)

@@ -132,6 +132,29 @@ int main()
         int buses = 0, fxs = 0;
         for (int t = 0; t < kNumTargets; ++t) { if (isBus (t)) ++buses; if (isFx (t)) ++fxs; }
         check (buses == 6 && fxs == 4, "flip: 6 Bus + 4 FX");
+
+        // Apelidos de exemplo do briefing.
+        check (labelWithAlias (2, "Buda") == "Buda", "flip: apelido Buda");
+        check (labelWithAlias (4, "Neuber") == "Neuber", "flip: apelido Neuber");
+        check (labelWithAlias (5, "Danilo") == "Danilo", "flip: apelido Danilo");
+        check (labelWithAlias (6, "Felipe") == "Felipe", "flip: apelido Felipe");
+        check (labelWithAlias (6, "") == "Bus 6", "flip: Bus 6 sem apelido -> base");
+
+        // Escrita OSC confirmada: Main LR, Bus 1..6 e FX 1..4 (todos os alvos
+        // válidos). Nenhum FX 1..4 cai em local/referência; alvo fora da faixa
+        // não tem escrita.
+        check (hasConfirmedOscWrite (kMainLr), "flip: Main LR tem escrita OSC");
+        for (int t = kFirstBus; t <= kLastBus; ++t)
+            check (hasConfirmedOscWrite (t), "flip: Bus tem escrita OSC confirmada");
+        for (int t = kFirstFx; t <= kLastFx; ++t)
+            check (hasConfirmedOscWrite (t), "flip: FX tem escrita OSC confirmada");
+        check (! hasConfirmedOscWrite (-1) && ! hasConfirmedOscWrite (kNumTargets),
+               "flip: alvo inválido sem escrita OSC");
+        check (! isLocalReference (kMainLr), "flip: Main LR nao e local/referencia");
+        for (int t = kFirstBus; t <= kLastFx; ++t)
+            check (! isLocalReference (t), "flip: Bus/FX 1..4 nao sao local/referencia");
+        check (! isLocalReference (-1) && ! isLocalReference (kNumTargets),
+               "flip: alvo invalido nao e local/referencia");
     }
 
     if (failures == 0)
