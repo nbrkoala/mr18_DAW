@@ -62,6 +62,10 @@ public:
             return false;
         }
 
+        if (port == 0)
+            port = listener->getBoundPort();   // porta efêmera (testes)
+
+        stateVersion.store (1, std::memory_order_release);
         running = true;
         lastError.clear();
         startThread();
@@ -89,6 +93,8 @@ public:
     bool isRunning() const { return running.load(); }
     int getPort() const { return port; }
     juce::String getLastError() const { return lastError; }
+    juce::String getSessionToken() const { return sessionToken; }
+    juce::uint64 getStateVersion() const { return stateVersion.load (std::memory_order_acquire); }
 
     juce::StringArray getNetworkUrls() const
     {
@@ -167,6 +173,14 @@ private:
     int port = 8080;
     juce::String lastError;
     juce::String sessionToken;   // invalidado no stop; página antiga exige reload
+
+    // Controle de concorrência otimista das escritas de configuração:
+    // cada escrita aceita incrementa stateVersion; um POST que traga
+    // expectedVersion/baseVersion (ou If-Match) diferente do atual recebe
+    // 409 Conflict e NÃO executa o callback (a página recarrega o estado).
+    std::atomic<juce::uint64> stateVersion { 1 };
+    juce::CriticalSection writeLock;   // serializa checagem + escrita
+    int lastResponseStatus = 0;        // só thread do servidor (para o bump pós-sucesso)
 
     void handleClient (juce::StreamingSocket& client)
     {
@@ -449,7 +463,96 @@ private:
         return {};   // timeout (shutdown): responde vazio em vez de travar/morrer
     }
 
+    static bool isVersionedMutationPath (const juce::String& path)
+    {
+        // Só configuração do show entra no controle de versão; monitor
+        // pessoal (faders por instância) e transporte ficam livres.
+        return path == "/api/show/order" || path == "/api/show/move"
+            || path == "/api/show/region-pause" || path == "/api/show/region-end-action"
+            || path == "/api/show/quick-volume" || path == "/api/screen-mode";
+    }
+
+    bool expectedVersionMatches (const Request& req) const
+    {
+        juce::String expected = queryStringParam (req, "expectedVersion");
+
+        if (expected.isEmpty()) expected = queryStringParam (req, "baseVersion");
+        if (expected.isEmpty()) expected = queryStringParam (req, "version");
+
+        if (expected.isEmpty())
+        {
+            juce::String ifMatch = headerValue (req.headers.joinIntoString ("\n"), "If-Match").trim();
+            if (ifMatch.startsWith ("W/")) ifMatch = ifMatch.substring (2).trim();
+            if (ifMatch.startsWithChar ('"')) ifMatch = ifMatch.substring (1);
+            if (ifMatch.endsWithChar ('"')) ifMatch = ifMatch.dropLastCharacters (1);
+            expected = ifMatch.trim();
+        }
+
+        if (expected.isEmpty())
+            return true;   // cliente antigo sem versão: aceita (compatível)
+
+        if (expected.length() > 20 || ! expected.containsOnly ("0123456789"))
+            return false;
+
+        const juce::uint64 got = (juce::uint64) expected.getLargeIntValue();
+        return got == stateVersion.load (std::memory_order_acquire);
+    }
+
+    void writeConflictResponse (juce::StreamingSocket& client)
+    {
+        const auto current = stateVersion.load (std::memory_order_acquire);
+        juce::String body;
+        body << "{\"error\":\"version_conflict\",\"stateVersion\":"
+             << juce::String ((juce::int64) current)
+             << ",\"message\":"
+             << juce::JSON::toString (juce::var (juce::String::fromUTF8 (
+                    "Estado alterado em outro dispositivo; recarregando o estado atual.")))
+             << "}";
+        writeResponse (client, 409, "application/json; charset=utf-8", body,
+                       "ETag: \"" + juce::String ((juce::int64) current) + "\"\r\n", true);
+    }
+
     void handleRequest (juce::StreamingSocket& client, const Request& req)
+    {
+        if (req.method == "POST")
+        {
+            const juce::CriticalSection::ScopedLockType sl (writeLock);
+
+            if (isVersionedMutationPath (req.path) && ! expectedVersionMatches (req))
+            {
+                writeConflictResponse (client);
+                return;
+            }
+
+            const bool versioned = isVersionedMutationPath (req.path);
+
+            // Incrementa antes de responder para que o corpo {"ok":true,
+            // "stateVersion":N} já traga a versão nova; se a validação do
+            // endpoint falhar (400/403), desfaz o incremento.
+            if (versioned)
+                stateVersion.fetch_add (1, std::memory_order_acq_rel);
+
+            lastResponseStatus = 0;
+            handleRequestInner (client, req);
+
+            if (versioned && lastResponseStatus != 200)
+                stateVersion.fetch_sub (1, std::memory_order_acq_rel);
+
+            return;
+        }
+
+        handleRequestInner (client, req);
+    }
+
+    void writeOk (juce::StreamingSocket& client)
+    {
+        juce::String body;
+        body << "{\"ok\":true,\"stateVersion\":"
+             << juce::String ((juce::int64) stateVersion.load (std::memory_order_acquire)) << "}";
+        writeResponse (client, 200, "application/json; charset=utf-8", body, {}, true);
+    }
+
+    void handleRequestInner (juce::StreamingSocket& client, const Request& req)
     {
         if (req.method == "OPTIONS")
         {
@@ -512,9 +615,17 @@ private:
                     writeInstanceLimitResponse (client);
                     return;
                 }
+
+                const auto version = stateVersion.load (std::memory_order_acquire);
+                if (obj != nullptr)
+                    obj->setProperty ("stateVersion", (juce::int64) version);
+
+                writeResponse (client, 200, "application/json; charset=utf-8", juce::JSON::toString (state),
+                               "ETag: \"" + juce::String ((juce::int64) version) + "\"\r\n", true);
+                return;
             }
 
-            writeResponse (client, 200, "application/json; charset=utf-8", juce::JSON::toString (state));
+            writeResponse (client, 200, "application/json; charset=utf-8", juce::JSON::toString (state), {}, true);
             return;
         }
 
@@ -526,7 +637,7 @@ private:
                                      if (callbacks.leaveInstance) callbacks.leaveInstance (instanceId);
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -545,7 +656,7 @@ private:
                                      if (callbacks.playRegion) callbacks.playRegion (index);
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -564,7 +675,7 @@ private:
                                      if (callbacks.recordRegion) callbacks.recordRegion (index);
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -580,7 +691,7 @@ private:
                                      if (callbacks.startSequence) callbacks.startSequence (record);
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -591,7 +702,7 @@ private:
                                      if (callbacks.stop) callbacks.stop();
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -602,7 +713,7 @@ private:
                                      if (callbacks.panic) callbacks.panic();
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -636,7 +747,7 @@ private:
                                      return true;
                                  });
             if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -688,7 +799,7 @@ private:
                                          : true;
                                  });
             if (! accepted) { writeInstanceLimitResponse (client); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -727,7 +838,7 @@ private:
                                          : true;
                                  });
             if (! accepted) { writeInstanceLimitResponse (client); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -753,7 +864,7 @@ private:
                                          : true;
                                  });
             if (! accepted) { writeInstanceLimitResponse (client); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -782,7 +893,7 @@ private:
                 return;
             }
 
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -827,7 +938,7 @@ private:
                                      return true;
                                  });
             if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -857,7 +968,7 @@ private:
                                      return true;
                                  });
             if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -877,7 +988,7 @@ private:
                                      return true;
                                  });
             if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -906,7 +1017,7 @@ private:
                                      return true;
                                  });
             if (! accepted) { writeResponse (client, 403, "application/json; charset=utf-8", "{\"error\":\"show_access_denied\"}"); return; }
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -917,7 +1028,7 @@ private:
                                      if (callbacks.resetShowClock) callbacks.resetShowClock();
                                      return {};
                                  });
-            writeResponse (client, 200, "application/json; charset=utf-8", "{\"ok\":true}");
+            writeOk (client);
             return;
         }
 
@@ -927,10 +1038,13 @@ private:
     void writeResponse (juce::StreamingSocket& client, int status, const juce::String& contentType,
                         const juce::String& body, const juce::String& extraHeaders = {}, bool noCache = false)
     {
+        lastResponseStatus = status;
+
         const juce::String statusText = status == 200 ? "OK"
                                       : status == 204 ? "No Content"
                                       : status == 400 ? "Bad Request"
                                       : status == 403 ? "Forbidden"
+                                      : status == 409 ? "Conflict"
                                       : status == 404 ? "Not Found"
                                       : status == 410 ? "Gone"
                                       : status == 429 ? "Too Many Requests"
@@ -1185,6 +1299,8 @@ let order=[], regs=[], selected=null, active=false, organizing=false, dragPos=nu
 let consoleState={}, channels=[], monitorState={}, screenMode='MONITOR_ONLY', monitorSelection={}, instanceId='default', regionEndAction=0;
 let monitorFaderActive=false, monitorSendTimers={}, busLocked=false, canAccessShow=false;
 let quickMix={}, showElapsedSec=0;
+let stateVersion=0, offline=false, reconnectAttempts=0, reconnectTimer=null, reloadScheduled=false, conflictNotice='';
+const REQUEST_TIMEOUT_MS=8000;
 try{
  const urlParams=new URLSearchParams(window.location.search);
  instanceId=urlParams.get('instance')||urlParams.get('instanceId')||'';
@@ -1196,13 +1312,84 @@ function dbText(db){db=Number(db);return db<=-89.9?'-\u221e dB':db.toFixed(1)+' 
 function fmtHms(s){s=Math.max(0,Math.floor(s||0));return String(Math.floor(s/3600)).padStart(2,'0')+':'+String(Math.floor(s/60)%60).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
 function renderShowClock(){const rem=document.getElementById('showRemaining');if(rem)rem.textContent='Restante '+(remainingSec>=0?fmt(remainingSec):'--:--');const el=document.getElementById('showElapsed');if(el)el.textContent='Show '+fmtHms(showElapsedSec);}
 function renderQuickMix(){const box=document.getElementById('quickMix');if(!box)return;[['click','Click'],['guia','Guia'],['vs','VS']].forEach(([key,label])=>{const q=quickMix[key]||{};const found=!!q.found;const db=Number(q.volumeDb||0);let row=box.querySelector('[data-role="'+key+'"]');if(!row){row=document.createElement('div');row.className='quickRow';row.dataset.role=key;row.innerHTML='<label></label><input type="range" min="-100" max="12" step="0.1"><span class="val"></span>';const rg=row.querySelector('input');rg.oninput=()=>{row.querySelector('.val').textContent=dbText(Number(rg.value));};rg.onchange=()=>{setQuickVolume(key,Number(rg.value));};box.appendChild(row);}const lb=row.querySelector('label');lb.textContent=label;lb.title=found?(q.name||''):'Faixa não encontrada no projeto';const rg=row.querySelector('input');rg.disabled=!found;if(document.activeElement!==rg)rg.value=db;const val=row.querySelector('.val');val.className='val'+(found?'':' missing');val.textContent=found?dbText(db):'-';});}
-function setQuickVolume(role,valueDb){api('/api/show/quick-volume',{role,valueDb}).then(()=>load()).catch(showRemoteError);}
-function resetShowClock(){api('/api/show/clock-reset',{}).then(()=>load()).catch(showRemoteError);}
-function remoteErrorMessage(e){if(e&&e.status===429)return (e.payload&&e.payload.message)||'Limite de 10 instâncias simultâneas.';if(e&&e.status===410)return (e.payload&&e.payload.message)||'Modo Show foi fechado; recarregue a página.';if(e&&e.status===403)return 'Sem permissão para este Layout.';return 'Erro ao conectar';}
-function showRemoteError(e){const msg=remoteErrorMessage(e);const status=document.getElementById('status');if(status)status.textContent=msg;const body=document.getElementById('monitorBody');if(body)body.textContent=msg;}
-async function api(path,data){let reqPath=path+(path.includes('?')?'&':'?')+'instance='+encodeURIComponent(instanceId);reqPath+='&remoteSession='+encodeURIComponent(window.__REMOTE_SESSION__||'');const body=data===undefined?undefined:JSON.stringify(Object.assign({},data,{instance:instanceId,instanceId:instanceId,remoteSession:window.__REMOTE_SESSION__||''}));const r=await fetch(reqPath,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body});if(!r.ok){let payload=null;try{payload=await r.json();}catch(_){}const err=new Error((payload&&(payload.message||payload.error))||('HTTP '+r.status));err.status=r.status;err.payload=payload;throw err;}return r.json();}
+function setQuickVolume(role,valueDb){writeConfig('/api/show/quick-volume',{role,valueDb}).then(()=>load(true)).catch(showRemoteError);}
+function resetShowClock(){api('/api/show/clock-reset',{}).then(()=>load(true)).catch(showRemoteError);}
+function remoteErrorMessage(e){
+ if(e&&e.network)return e.aborted?'Tempo esgotado ao conectar ao MR18 DAW':'Sem conexão com o MR18 DAW';
+ if(e&&e.status===409)return (e.payload&&e.payload.message)||'Estado alterado em outro dispositivo; recarregando o estado atual.';
+ if(e&&e.status===429)return (e.payload&&e.payload.message)||'Limite de 10 instâncias simultâneas.';
+ if(e&&e.status===410)return (e.payload&&e.payload.message)||'Modo Show foi fechado; recarregue a página.';
+ if(e&&e.status===403)return 'Sem permissão para este Layout.';
+ if(e&&e.status>=500)return 'Erro no servidor do Modo Show.';
+ return 'Erro ao conectar';
+}
+function clearReconnectTimer(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}}
+function setStatusText(text){const el=document.getElementById('status');if(!el)return;if(text)el.hidden=false;el.textContent=text;}
+function scheduleReconnect(){
+ offline=true;reconnectAttempts++;
+ setStatusText('Sem conexão — reconectando'+(reconnectAttempts>1?' (tentativa '+reconnectAttempts+')':'')+'…');
+ clearReconnectTimer();
+ const delay=Math.min(10000,500*Math.pow(2,Math.min(reconnectAttempts-1,5)));
+ reconnectTimer=setTimeout(()=>{reconnectTimer=null;load(true);},delay);
+}
+function scheduleSessionReload(){
+ if(reloadScheduled)return;reloadScheduled=true;
+ const status=document.getElementById('status');
+ setStatusText('Modo Show foi reaberto; recarregando…');
+ let allow=true;
+ try{const last=Number(sessionStorage.getItem('mr18ReloadAt')||0);if(Date.now()-last<5000)allow=false;sessionStorage.setItem('mr18ReloadAt',String(Date.now()));}catch(_){}
+ if(allow)setTimeout(()=>{try{location.reload();}catch(_){}},1200);
+ else setTimeout(()=>{reloadScheduled=false;load(true);},3000);
+}
+function showRemoteError(e){
+ const msg=remoteErrorMessage(e);
+ if(e&&e.network){scheduleReconnect();return;}
+ setStatusText(msg);
+ if(e&&e.status===410){scheduleSessionReload();return;}
+ if(e&&e.status===409){
+  conflictNotice=msg;setTimeout(()=>{conflictNotice='';},4000);
+  clearReconnectTimer();reconnectTimer=setTimeout(()=>{reconnectTimer=null;load(true);},150);
+  return;
+ }
+ const body=document.getElementById('monitorBody');if(body)body.textContent=msg;
+}
+async function api(path,data,opts){
+ opts=opts||{};
+ let reqPath=path+(path.includes('?')?'&':'?')+'instance='+encodeURIComponent(instanceId);
+ reqPath+='&remoteSession='+encodeURIComponent(window.__REMOTE_SESSION__||'');
+ const body=data===undefined?undefined:JSON.stringify(Object.assign({},data,{instance:instanceId,instanceId:instanceId,remoteSession:window.__REMOTE_SESSION__||''}));
+ const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+ const timer=ctrl?setTimeout(()=>{try{ctrl.abort();}catch(_){}} ,opts.timeoutMs||REQUEST_TIMEOUT_MS):null;
+ let r;
+ try{
+  r=await fetch(reqPath,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body,cache:'no-store',signal:ctrl?ctrl.signal:undefined});
+ }catch(err){
+  if(timer)clearTimeout(timer);
+  const e=new Error(err&&err.name==='AbortError'?'Tempo esgotado ao conectar ao MR18 DAW':'Sem conexão com o MR18 DAW');
+  e.status=0;e.network=true;e.aborted=!!(err&&err.name==='AbortError');throw e;
+ }
+ if(timer)clearTimeout(timer);
+ if(!r.ok){
+  let payload=null;try{payload=await r.json();}catch(_){}
+  const err=new Error((payload&&(payload.message||payload.error))||('HTTP '+r.status));
+  err.status=r.status;err.payload=payload;throw err;
+ }
+ let out={};try{out=await r.json();}catch(_){out={};}
+ if(out&&out.stateVersion!==undefined&&Number.isFinite(Number(out.stateVersion)))stateVersion=Number(out.stateVersion);
+ return out;
+}
+function writeConfig(path,data){const p=Object.assign({},data);if(Number.isFinite(stateVersion)&&stateVersion>0)p.expectedVersion=stateVersion;return api(path,p);}
 let loading=false;
-async function load(){if(loading)return;loading=true;try{const st=await api('/api/show');regs=st.regions||[];order=st.order||regs.map((_,i)=>i);checked=st.checked||st.checkedRegions||[];nowReg=(st.nowPlayingRegion===undefined?-1:st.nowPlayingRegion);nextReg=(st.nextRegion===undefined?-1:st.nextRegion);remainingSec=(st.remainingSec===undefined?-1:st.remainingSec);nowName=st.nowPlayingName||'';nextName=st.nextRegionName||'';quickMix=st.quickMix||{};showElapsedSec=Number(st.showElapsedSec)||0;active=!!(st.playing||st.recording||st.remoteSequenceActive);consoleState=st.console||st.mixer||{};channels=st.channels||[];monitorState=st.monitor||{};busLocked=!!st.busSelected;canAccessShow=!!st.canAccessShow;screenMode=st.screenMode==='BOTH'||st.screenMode==='SHOW_ONLY'||st.screenMode==='MONITOR_ONLY'?st.screenMode:'MONITOR_ONLY';regionEndAction=Number.isInteger(st.regionEndAction)?Math.max(0,Math.min(3,st.regionEndAction)):0;document.getElementById('project').textContent=st.project||'';document.getElementById('status').textContent=(st.playing?'Tocando':'Parado')+(st.recording?' • Gravando':'')+(st.remoteSequenceActive?' • Sequência':'');const nn=document.getElementById('nowNext');if(nowReg>=0){nn.classList.add('show');nn.innerHTML='';nn.appendChild(document.createTextNode('▶ Tocando agora: '+(nowName||('Região '+(nowReg+1)))+(remainingSec>=0?' — restam '+fmt(remainingSec):'')));if(nextReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='A seguir: '+(nextName||('Região '+(nextReg+1)));nn.appendChild(s);}else if(nowReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='Fim do setlist';nn.appendChild(s);}}else{nn.classList.remove('show');nn.innerHTML='';}if(!dragActive)render();renderShowClock();renderQuickMix();}catch(e){showRemoteError(e);}finally{loading=false;}}
+async function load(force){
+ if(loading)return;if(offline&&!force)return;
+ loading=true;
+ try{
+  const st=await api('/api/show');
+  if(st&&st.stateVersion!==undefined&&Number.isFinite(Number(st.stateVersion)))stateVersion=Number(st.stateVersion);
+  const wasOffline=offline;offline=false;reconnectAttempts=0;clearReconnectTimer();
+  regs=st.regions||[];order=st.order||regs.map((_,i)=>i);checked=st.checked||st.checkedRegions||[];nowReg=(st.nowPlayingRegion===undefined?-1:st.nowPlayingRegion);nextReg=(st.nextRegion===undefined?-1:st.nextRegion);remainingSec=(st.remainingSec===undefined?-1:st.remainingSec);nowName=st.nowPlayingName||'';nextName=st.nextRegionName||'';quickMix=st.quickMix||{};showElapsedSec=Number(st.showElapsedSec)||0;active=!!(st.playing||st.recording||st.remoteSequenceActive);consoleState=st.console||st.mixer||{};channels=st.channels||[];monitorState=st.monitor||{};busLocked=!!st.busSelected;canAccessShow=!!st.canAccessShow;screenMode=st.screenMode==='BOTH'||st.screenMode==='SHOW_ONLY'||st.screenMode==='MONITOR_ONLY'?st.screenMode:'MONITOR_ONLY';regionEndAction=Number.isInteger(st.regionEndAction)?Math.max(0,Math.min(3,st.regionEndAction)):0;document.getElementById('project').textContent=st.project||'';setStatusText(conflictNotice||(wasOffline?'Reconectado • ':'')+(st.playing?'Tocando':'Parado')+(st.recording?' • Gravando':'')+(st.remoteSequenceActive?' • Sequência':''));const nn=document.getElementById('nowNext');if(nowReg>=0){nn.classList.add('show');nn.innerHTML='';nn.appendChild(document.createTextNode('▶ Tocando agora: '+(nowName||('Região '+(nowReg+1)))+(remainingSec>=0?' — restam '+fmt(remainingSec):'')));if(nextReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='A seguir: '+(nextName||('Região '+(nextReg+1)));nn.appendChild(s);}else if(nowReg>=0){const s=document.createElement('span');s.className='nxt';s.textContent='Fim do setlist';nn.appendChild(s);}}else{nn.classList.remove('show');nn.innerHTML='';}if(!dragActive)render();renderShowClock();renderQuickMix();
+ }catch(e){showRemoteError(e);}finally{loading=false;}
+}
 function sanitizePauseSeconds(v){return String(v==null?'':v).replace(/\D/g,'').slice(0,3);}
 function pauseAfter(ri){const r=regs[ri];const n=Number(r&&r.pauseAfterSec!==undefined?r.pauseAfterSec:0);return isFinite(n)?Math.max(0,Math.min(999,Math.floor(n))):0;}
 function regionDuration(ri){const r=regs[ri];return r?Math.max(0,(+r.duration||((+r.endSec||0)-(+r.startSec||0))||0)):0;}
@@ -1249,10 +1436,10 @@ function renderShow(){
 function renderTotal(){
  let el=document.getElementById('showTotal');if(!el)return;el.textContent='Tempo total do show: '+fmt(totalShowSec())+(regionEndAction===2?' (inclui pausas)':''); 
 }
-async function commitPlaylist(next){if(!canAccessShow)return;order=next.filter(ri=>regs[ri]);render();try{await api('/api/show/order',{order});}finally{await load();}}
+async function commitPlaylist(next){if(!canAccessShow)return;order=next.filter(ri=>regs[ri]);render();try{await writeConfig('/api/show/order',{order});}catch(e){showRemoteError(e);}finally{await load(true);}}
 async function toggleRegionPlaylist(ri){if(!canAccessShow)return;const next=order.slice();const at=next.indexOf(ri);if(at>=0)next.splice(at,1);else next.push(ri);await commitPlaylist(next);}
-async function setRegionPause(ri,value){if(!canAccessShow)return;const sec=Math.max(0,Math.min(999,Number(sanitizePauseSeconds(value))||0));if(regs[ri])regs[ri].pauseAfterSec=sec;render();try{await api('/api/show/region-pause',{index:ri,regionIndex:ri,regionId:regs[ri]?regs[ri].id:null,pauseAfterSec:sec,seconds:sec});}finally{await load();}}
-async function setRegionEndAction(action){if(!canAccessShow)return;action=Number(action);if(!Number.isInteger(action)||action<0||action>3)action=0;regionEndAction=action;render();try{await api('/api/show/region-end-action',{action,value:action,regionEndAction:action});}finally{await load();}}
+async function setRegionPause(ri,value){if(!canAccessShow)return;const sec=Math.max(0,Math.min(999,Number(sanitizePauseSeconds(value))||0));if(regs[ri])regs[ri].pauseAfterSec=sec;render();try{await writeConfig('/api/show/region-pause',{index:ri,regionIndex:ri,regionId:regs[ri]?regs[ri].id:null,pauseAfterSec:sec,seconds:sec});}catch(e){showRemoteError(e);}finally{await load(true);}}
+async function setRegionEndAction(action){if(!canAccessShow)return;action=Number(action);if(!Number.isInteger(action)||action<0||action>3)action=0;regionEndAction=action;render();try{await writeConfig('/api/show/region-end-action',{action,value:action,regionEndAction:action});}catch(e){showRemoteError(e);}finally{await load(true);}}
 
 function render(){renderMode();renderConsoleAndChannels();if(screenMode!=='MONITOR_ONLY')renderShow();if(screenMode!=='SHOW_ONLY')renderMonitor();}
 function renderMode(){
@@ -1427,7 +1614,7 @@ function setMonitorChannelLevel(channel,value){
    delete monitorSendTimers[key];
  },35);
 }
-function setScreenMode(mode){if(!busLocked)return;if(mode!=='BOTH'&&mode!=='SHOW_ONLY'&&mode!=='MONITOR_ONLY')mode='MONITOR_ONLY';if((mode==='BOTH'||mode==='SHOW_ONLY')&&!canAccessShow)mode='MONITOR_ONLY';screenMode=mode;renderMode();api('/api/screen-mode',{mode:screenMode,screenMode}).then(()=>load()).catch(()=>{screenMode='MONITOR_ONLY';renderMode();showRemoteError;});}
+function setScreenMode(mode){if(!busLocked)return;if(mode!=='BOTH'&&mode!=='SHOW_ONLY'&&mode!=='MONITOR_ONLY')mode='MONITOR_ONLY';if((mode==='BOTH'||mode==='SHOW_ONLY')&&!canAccessShow)mode='MONITOR_ONLY';screenMode=mode;renderMode();writeConfig('/api/screen-mode',{mode:screenMode,screenMode}).then(()=>load(true)).catch(showRemoteError);}
 function toggleOrganize(ev){if(ev){ev.preventDefault();ev.stopPropagation();}if(!canAccessShow){organizing=false;renderMode();return;}organizing=!organizing;dragActive=false;ptrDrag=null;document.body.classList.toggle('organizing',organizing);const b=document.getElementById('organizeButton');if(b){b.classList.toggle('organizing',organizing);b.setAttribute('aria-pressed',organizing?'true':'false');b.style.opacity=organizing?'0.55':'1';b.textContent=organizing?'Organizar (ligado)':'Organizar';}render();}
 function onDragStart(e){dragActive=true;dragPos=+this.dataset.pos;e.dataTransfer.setData('text/plain',String(dragPos));e.dataTransfer.effectAllowed='move';}
 function onDragOver(e){if(!organizing)return;e.preventDefault();e.dataTransfer.dropEffect='move';this.classList.add('dropTarget');}
@@ -1435,7 +1622,7 @@ function onDragEnd(){dragActive=false;dragPos=null;document.querySelectorAll('.d
 function onPointerDown(e){if(!organizing||e.pointerType==='mouse')return;const li=e.currentTarget;dragActive=true;ptrDrag={li:li,id:e.pointerId,y:e.clientY,moved:false};try{li.setPointerCapture(e.pointerId);}catch(_){}e.preventDefault();}
 function onPointerMove(e){if(!ptrDrag||e.pointerId!==ptrDrag.id)return;if(!ptrDrag.moved&&Math.abs(e.clientY-ptrDrag.y)<8)return;ptrDrag.moved=true;const el=document.elementFromPoint(e.clientX,e.clientY);const t=el&&el.closest('li');document.querySelectorAll('li.dropTarget').forEach(x=>x.classList.remove('dropTarget'));if(t&&t!==ptrDrag.li)t.classList.add('dropTarget');e.preventDefault();}
 function onPointerUp(e){if(!ptrDrag||e.pointerId!==ptrDrag.id)return;const li=ptrDrag.li,from=+li.dataset.pos,moved=ptrDrag.moved;const el=document.elementFromPoint(e.clientX,e.clientY);const t=el&&el.closest('li');const to=t?+t.dataset.pos:from;ptrDrag=null;dragActive=false;try{li.releasePointerCapture(e.pointerId);}catch(_){}document.querySelectorAll('li.dropTarget').forEach(x=>x.classList.remove('dropTarget'));if(moved&&Number.isFinite(from)&&Number.isFinite(to)&&to!==from)commitOrder(from,to);else render();}
-async function commitOrder(from,to){const [x]=order.splice(from,1);order.splice(to,0,x);render();try{await api('/api/show/order',{order});}finally{await load();}}
+async function commitOrder(from,to){const [x]=order.splice(from,1);order.splice(to,0,x);render();try{await writeConfig('/api/show/order',{order});}catch(e){showRemoteError(e);}finally{await load(true);}}
 async function onDrop(e){if(!organizing)return;e.preventDefault();e.stopPropagation();const from=dragPos??+e.dataTransfer.getData('text/plain');const to=+this.dataset.pos;onDragEnd();if(!Number.isFinite(from)||!Number.isFinite(to)||from===to){render();return;}commitOrder(from,to);}
 async function stopAll(){active=false;await api('/api/show/stop',{});await load();}
 async function playPos(pos){if(active){await stopAll();return;}selected=pos;const ri=order[pos];if(ri===undefined)return;active=true;await api('/api/show/play',{index:ri});}
@@ -1475,8 +1662,10 @@ async function acquireWakeLock(){
   setWakeDot(true);
  }catch(e){setWakeDot(false);}
 }
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')acquireWakeLock();});
-renderMode();load();setInterval(load,1000);acquireWakeLock();
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){acquireWakeLock();if(offline)load(true);}});
+window.addEventListener('online',()=>{offline=false;reconnectAttempts=0;clearReconnectTimer();load(true);});
+window.addEventListener('offline',()=>{offline=true;setStatusText('Sem conexão — aguardando rede…');});
+renderMode();load();setInterval(()=>{if(!offline)load();},1000);acquireWakeLock();
 </script>
 </body>
 </html>")HTML");

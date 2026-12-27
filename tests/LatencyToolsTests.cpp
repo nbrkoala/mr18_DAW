@@ -545,6 +545,72 @@ static void testLoopbackOutputSelection()
     }
 }
 
+static void testAudioTelemetry()
+{
+    using namespace LatencyTools;
+
+    // effectiveXruns: maior entre driver e lacunas de callback (sem contar em dobro).
+    {
+        AudioHealth h;
+        check (h.effectiveXruns() == 0, "sem xruns = 0");
+        h.xruns = 2;
+        h.callbackXruns = 5;
+        check (h.effectiveXruns() == 5, "lacunas de callback maiores que o driver prevalecem");
+        h.xruns = 9;
+        h.callbackXruns = 4;
+        check (h.effectiveXruns() == 9, "xruns do driver maiores prevalecem");
+    }
+
+    // Aviso: xruns/dropouts têm prioridade sobre silêncio.
+    {
+        AudioHealth h;
+        h.hasTelemetry = true;
+        h.recording = true;
+        check (audioWarningText (h, 128).isEmpty(), "gravando sem falhas nem silencio = sem aviso");
+
+        h.silenceSeconds = 1.5;
+        check (audioWarningText (h, 128).isEmpty(), "silencio curto (<3 s) nao avisa");
+
+        h.silenceSeconds = 3.2;
+        h.longestSilenceSeconds = 7.0;
+        h.totalSilentSeconds = 12.0;
+        check (contains (audioWarningText (h, 128), "Silêncio há 3 s"), "aviso de silencio mostra segundos");
+        check (contains (audioWarningText (h, 128), "maior 7.0 s"), "aviso de silencio inclui maior trecho");
+        check (contains (audioHealthTooltip (h), "silêncio atual 3.2 s"), "tooltip mostra silencio atual");
+        check (contains (audioHealthTooltip (h), "Aviso: silêncio contínuo"), "tooltip avisa silencio na gravacao");
+
+        h.silenceSeconds = 4.0;
+        h.recording = false;
+        check (audioWarningText (h, 128).isEmpty(), "fora da gravacao nao avisa silencio");
+
+        h.recording = true;
+        h.callbackXruns = 2;
+        h.dropouts = 3;
+        const auto w = audioWarningText (h, 128);
+        check (contains (w, "Xruns: 2"), "aviso prioriza xruns");
+        check (contains (w, "dropouts: 3"), "aviso mostra dropouts");
+        check (contains (w, "considere buffer 256"), "aviso sugere buffer maior");
+        check (! contains (w, "Silêncio"), "xruns substituem o aviso de silencio");
+
+        h.callbackXruns = 0;
+        h.dropouts = 1;
+        check (contains (audioWarningText (h, 512), "USB"), "buffer maximo fala da USB");
+        check (contains (audioHealthTooltip (h), "dropouts de gravação 1"), "tooltip mostra dropouts");
+        check (contains (audioHealthTooltip (h), "xruns driver 0"), "tooltip mostra xruns do driver");
+    }
+
+    // Sem telemetria e sem contadores = tooltip vazio (não polui o rodapé).
+    {
+        AudioHealth h;
+        check (audioHealthTooltip (h).isEmpty(), "tooltip vazio sem telemetria");
+        h.silenceSeconds = 1.0;
+        h.longestSilenceSeconds = 2.0;
+        h.recordedSeconds = 10.0;
+        h.hasTelemetry = true;
+        check (contains (audioHealthTooltip (h), "Gravação: 10.0 s"), "tooltip mostra tempo gravado");
+    }
+}
+
 int main()
 {
     testGrades();
@@ -555,6 +621,7 @@ int main()
     testLoopbackProbeAndCorrelation();
     testLoopbackRoutingAndCalibration();
     testLoopbackOutputSelection();
+    testAudioTelemetry();
 
     if (failures == 0)
         std::cout << "LatencyToolsTests: OK" << std::endl;

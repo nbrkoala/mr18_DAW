@@ -132,6 +132,52 @@ public:
     bool isRecording() const { return recording.load(); }
 
     //==========================================================================
+    // Telemetria de áudio (thread de áudio -> message thread, sem locks):
+    //  - callbackGaps: lacunas entre callbacks detectadas pelo hostTime;
+    //  - dropouts: blocos perdidos ao gravar (fila do ThreadedWriter cheia ou
+    //    SpinLock ocupado no callback);
+    //  - silêncio: amostras gravadas com pico abaixo de -60 dBFS (corridas,
+    //    maior trecho e total), em amostras; a UI converte para segundos.
+    //==========================================================================
+    static constexpr float kSilencePeakThreshold = 0.001f;   // ~-60 dBFS
+
+    struct Telemetry
+    {
+        juce::uint64 callbackGaps = 0;
+        juce::uint64 dropouts = 0;
+        juce::int64 recordedSamples = 0;
+        juce::int64 silentRunSamples = 0;
+        juce::int64 longestSilentSamples = 0;
+        juce::int64 totalSilentSamples = 0;
+        double sampleRate = 0.0;
+    };
+
+    Telemetry readTelemetry() const
+    {
+        Telemetry t;
+        t.callbackGaps = callbackGapCount.load (std::memory_order_relaxed);
+        t.dropouts = dropoutCount.load (std::memory_order_relaxed);
+        t.recordedSamples = recSamples.load (std::memory_order_relaxed);
+        t.silentRunSamples = silentRunSamples.load (std::memory_order_relaxed);
+        t.longestSilentSamples = longestSilentSamples.load (std::memory_order_relaxed);
+        t.totalSilentSamples = totalSilentSamples.load (std::memory_order_relaxed);
+        t.sampleRate = sampleRate.load (std::memory_order_relaxed);
+        return t;
+    }
+
+    // Zera os contadores (message thread; atômicos: o callback pode continuar
+    // incrementando — a corrida é benigna e nunca bloqueia o áudio).
+    void resetTelemetry()
+    {
+        callbackGapCount.store (0, std::memory_order_relaxed);
+        dropoutCount.store (0, std::memory_order_relaxed);
+        recSamples.store (0, std::memory_order_relaxed);
+        silentRunSamples.store (0, std::memory_order_relaxed);
+        longestSilentSamples.store (0, std::memory_order_relaxed);
+        totalSilentSamples.store (0, std::memory_order_relaxed);
+    }
+
+    //==========================================================================
     // Leitura (thread de UI) dos picos ao vivo de uma faixa gravada.
     // Copia as entradas absolutas [firstEntry, lastEntry) p/ outMin/outMax
     // (redimensiona; entradas já sobrescritas no anel são descartadas).
@@ -322,6 +368,8 @@ public:
         lastTakeFiles.clear();
         lastTakeEntries.clear();
         vuAccum = 0;
+        resetTelemetry();   // telemetria é por take (silêncio/dropouts começam do zero)
+        lastHostTimeNs = 0;
 
         // Nome de faixa pode conter '/' ou ':' (quebraria o caminho) — saneia p/ montar o arquivo.
         auto sanitizeFileStem = [] (const String& s)
@@ -477,7 +525,11 @@ public:
         // take é salvo/descartado; o próximo start() substitui o snapshot.
     }
 
-    void audioDeviceAboutToStart (AudioIODevice* device) override { sampleRate = device->getCurrentSampleRate(); }
+    void audioDeviceAboutToStart (AudioIODevice* device) override
+    {
+        sampleRate = device->getCurrentSampleRate();
+        lastHostTimeNs = 0;   // relógio do host recomeça com o dispositivo
+    }
 
     void audioDeviceStopped() override
     {
@@ -495,11 +547,36 @@ public:
 
     void audioDeviceIOCallbackWithContext (const float* const* inputChannelData, int numInputChannels,
                                            float* const* outputChannelData, int numOutputChannels,
-                                           int numSamples, const AudioIODeviceCallbackContext&) override
+                                           int numSamples, const AudioIODeviceCallbackContext& context) override
     {
         for (int ch = 0; ch < numOutputChannels; ++ch)
             if (outputChannelData[ch] != nullptr)
                 FloatVectorOperations::clear (outputChannelData[ch], numSamples);
+
+        // Lacuna de callback (xrun do host/driver): compara o intervalo real
+        // entre callbacks (hostTime) com o esperado por numSamples/sampleRate.
+        // Só aritmética e atomic relaxado; nada de lock/alocação/IO.
+        if (context.hostTimeNs != nullptr && numSamples > 0)
+        {
+            const juce::uint64 now = *context.hostTimeNs;
+
+            if (lastHostTimeNs != 0 && now > lastHostTimeNs)
+            {
+                const double sr = sampleRate.load (std::memory_order_relaxed);
+                const double expectedNs = sr > 0.0 ? (double) numSamples * 1.0e9 / sr : 0.0;
+                const double deltaNs = (double) (now - lastHostTimeNs);
+
+                if (expectedNs > 0.0 && deltaNs > expectedNs * 1.75 + 500000.0)
+                {
+                    // Se o relógio mudou (reset), o salto é enorme: conta como 1.
+                    const double missedD = std::floor (deltaNs / expectedNs) - 1.0;
+                    const juce::uint64 missed = (juce::uint64) juce::jlimit (1.0, 64.0, missedD);
+                    callbackGapCount.fetch_add (missed, std::memory_order_relaxed);
+                }
+            }
+
+            lastHostTimeNs = now;
+        }
 
         // VU meter independente de gravação; pico bruto por canal físico (`abs` máximo no bloco).
         // Throttled: ~23 atualizações/s em 48 kHz, sem alocar por bloco depois do primeiro.
@@ -529,11 +606,38 @@ public:
         }
 
         const SpinLock::ScopedTryLockType sl (lock);
+        const bool wasRecording = recording.load (std::memory_order_relaxed);
 
-        if (! sl.isLocked() || ! recording.load() || inputChannelData == nullptr || numSamples <= 0)
+        if (! sl.isLocked())
+        {
+            if (wasRecording)
+                dropoutCount.fetch_add (1, std::memory_order_relaxed);   // bloco perdido: lock ocupado
+
+            return;
+        }
+
+        if (! wasRecording)
             return;
 
+        if (inputChannelData == nullptr || numSamples <= 0)
+        {
+            dropoutCount.fetch_add (1, std::memory_order_relaxed);   // bloco sem entrada: lacuna na gravação
+            return;
+        }
+
         const int n = jmin (numInputChannels, (int) writers.size());
+        bool blockDropped = false;
+        bool wroteAny = false;
+        float blockPeak = 0.0f;
+
+        auto trackPeak = [&blockPeak] (const float* data, int count)
+        {
+            if (data == nullptr)
+                return;
+
+            for (int i = 0; i < count; ++i)
+                blockPeak = juce::jmax (blockPeak, std::abs (data[i]));
+        };
 
         for (int w = 0; w < n; ++w)
         {
@@ -553,7 +657,13 @@ public:
                 if (inputChannelData[inCh] == nullptr || inputChannelData[inCh + 1] == nullptr)
                     continue;
                 const float* stereo[2] = { inputChannelData[inCh], inputChannelData[inCh + 1] };
-                writers[(size_t) w]->write (stereo, numSamples);
+
+                if (! writers[(size_t) w]->write (stereo, numSamples))
+                    blockDropped = true;
+
+                wroteAny = true;
+                trackPeak (inputChannelData[inCh], numSamples);
+                trackPeak (inputChannelData[inCh + 1], numSamples);
 
                 // Picos ao vivo (anel lock-free; sem alocação nem repaint aqui).
                 if (w < (int) liveRingPtrs.size() && liveRingPtrs[(size_t) w] != nullptr)
@@ -562,11 +672,37 @@ public:
             else if (inputChannelData[inCh] != nullptr)
             {
                 const float* data = inputChannelData[inCh];
-                writers[(size_t) w]->write (&data, numSamples);
+
+                if (! writers[(size_t) w]->write (&data, numSamples))
+                    blockDropped = true;
+
+                wroteAny = true;
+                trackPeak (data, numSamples);
 
                 // Picos ao vivo (anel lock-free; sem alocação nem repaint aqui).
                 if (w < (int) liveRingPtrs.size() && liveRingPtrs[(size_t) w] != nullptr)
                     liveRingPtrs[(size_t) w]->push (data, nullptr, numSamples);
+            }
+        }
+
+        if (blockDropped)
+            dropoutCount.fetch_add (1, std::memory_order_relaxed);   // 1 bloco perdido (qualquer faixa)
+
+        if (wroteAny)
+        {
+            recSamples.fetch_add (numSamples, std::memory_order_relaxed);
+
+            if (blockPeak < kSilencePeakThreshold)
+            {
+                const juce::int64 run = silentRunSamples.fetch_add (numSamples, std::memory_order_relaxed) + numSamples;
+                totalSilentSamples.fetch_add (numSamples, std::memory_order_relaxed);
+
+                if (run > longestSilentSamples.load (std::memory_order_relaxed))
+                    longestSilentSamples.store (run, std::memory_order_relaxed);
+            }
+            else
+            {
+                silentRunSamples.store (0, std::memory_order_relaxed);
             }
         }
     }
@@ -582,4 +718,13 @@ private:
     std::shared_ptr<const std::vector<std::shared_ptr<LivePeakRing>>> liveRings;
     std::atomic<bool> recording { false };
     std::atomic<double> sampleRate { 0.0 };
+
+    // Telemetria (escrita só na thread de áudio; leitura/reset na message thread).
+    std::atomic<juce::uint64> callbackGapCount { 0 };
+    std::atomic<juce::uint64> dropoutCount { 0 };
+    std::atomic<juce::int64> recSamples { 0 };
+    std::atomic<juce::int64> silentRunSamples { 0 };
+    std::atomic<juce::int64> longestSilentSamples { 0 };
+    std::atomic<juce::int64> totalSilentSamples { 0 };
+    juce::uint64 lastHostTimeNs = 0;   // só thread de áudio
 };

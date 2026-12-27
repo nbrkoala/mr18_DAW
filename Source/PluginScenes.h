@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
+#include <set>
+#include <utility>
 #include <vector>
 
 inline constexpr int kNumPluginScenes = 4;
@@ -264,4 +267,235 @@ inline std::vector<int> advanceSceneSchedule (SceneScheduleState& st,
     st.lastPos = pos;
     st.wasActive = true;
     return due;
+}
+
+// ============================================================================
+// Snapshot LOCAL do show (XML, salvo/restaurado na message thread): combina
+//  - cena OSC/rotas: estado da matriz In/Out + presets (AppSettings);
+//  - cenas de plugins + vínculos MIDI dos 4 botões (PluginScenes);
+//  - parâmetros do /show: Modo Show, Buses liberados, ação de fim de região,
+//    pausas/ordem das regiões, layout/Bus do monitor, volumes rápidos,
+//    regiões vistas e cronômetro.
+// Nada aqui roda na thread de áudio; é só (de)serialização pura de XML.
+// ============================================================================
+inline constexpr int kLocalSnapshotVersion = 1;
+
+struct LocalSnapshotShowState
+{
+    bool showMode = false;
+    juce::String allowedBusIds;                 // CSV "1,2,3"
+    int regionEndAction = 0;                    // 0..3
+    juce::String screenMode = "MONITOR_ONLY";   // MONITOR_ONLY/BOTH/SHOW_ONLY
+    bool busSelected = false;
+    int monitorBus = 1;                         // 1..kMonitorTargets (8)
+    float monitorBusVolume = 0.75f;
+    std::array<double, 3> quickVolumeDb { { 0.0, 0.0, 0.0 } };   // Click, Guia, VS
+    std::set<int> checkedRegions;               // índices vistos
+    std::vector<int> orderRegionIds;            // ordem da playlist (IDs de região)
+    std::vector<std::pair<int, int>> regionPauses;   // índice da região -> pausa (s)
+    double showElapsedSec = 0.0;
+    bool showClockStarted = false;
+};
+
+struct LocalSnapshot
+{
+    juce::String appVersion;
+    juce::int64 createdMs = 0;
+    juce::String routingState;                  // XML do estado In/Out (AppSettings::inOutRoutingState)
+    juce::String routingPresets;                // XML dos presets In/Out (AppSettings::inOutPresets)
+    std::array<juce::String, kNumPluginScenes> sceneMidi;
+    std::array<PluginScene, kNumPluginScenes> scenes;
+    LocalSnapshotShowState show;
+};
+
+namespace LocalSnapshotDetail
+{
+    inline juce::String joinInts (const std::vector<int>& v)
+    {
+        juce::StringArray parts;
+        for (int x : v)
+            parts.add (juce::String (x));
+        return parts.joinIntoString (",");
+    }
+
+    inline std::vector<int> splitInts (const juce::String& text)
+    {
+        std::vector<int> out;
+        juce::StringArray parts;
+        parts.addTokens (text, ",", "");
+        for (auto p : parts)
+        {
+            p = p.trim();
+            if (p.isEmpty() || p.length() > 9)
+                continue;
+            out.push_back (p.getIntValue());
+        }
+        return out;
+    }
+
+    inline juce::String joinPairs (const std::vector<std::pair<int, int>>& v)
+    {
+        juce::StringArray parts;
+        for (const auto& p : v)
+            parts.add (juce::String (p.first) + ":" + juce::String (p.second));
+        return parts.joinIntoString (",");
+    }
+
+    inline std::vector<std::pair<int, int>> splitPairs (const juce::String& text)
+    {
+        std::vector<std::pair<int, int>> out;
+        juce::StringArray parts;
+        parts.addTokens (text, ",", "");
+        for (auto p : parts)
+        {
+            p = p.trim();
+            if (p.isEmpty())
+                continue;
+            const auto kv = juce::StringArray::fromTokens (p, ":", "");
+            if (kv.size() != 2)
+                continue;
+            out.push_back ({ kv[0].trim().getIntValue(), kv[1].trim().getIntValue() });
+        }
+        return out;
+    }
+}
+
+inline std::unique_ptr<juce::XmlElement> createLocalSnapshotXml (const LocalSnapshot& snap)
+{
+    auto root = std::make_unique<juce::XmlElement> ("localSnapshot");
+    root->setAttribute ("version", kLocalSnapshotVersion);
+    root->setAttribute ("appVersion", snap.appVersion);
+    root->setAttribute ("createdMs", juce::String ((juce::int64) snap.createdMs));
+
+    auto* routing = root->createNewChildElement ("oscRouting");
+    routing->setAttribute ("state", snap.routingState);
+    routing->setAttribute ("presets", snap.routingPresets);
+
+    for (int i = 0; i < kNumPluginScenes; ++i)
+    {
+        auto* m = root->createNewChildElement ("sceneMidi");
+        m->setAttribute ("index", i);
+        m->setAttribute ("value", snap.sceneMidi[(size_t) i]);
+    }
+
+    if (auto scenesXml = createPluginScenesXml (snap.scenes))
+        root->addChildElement (scenesXml.release());
+
+    const auto& s = snap.show;
+    auto* show = root->createNewChildElement ("show");
+    show->setAttribute ("showMode", s.showMode ? 1 : 0);
+    show->setAttribute ("allowedBusIds", s.allowedBusIds);
+    show->setAttribute ("regionEndAction", s.regionEndAction);
+    show->setAttribute ("screenMode", s.screenMode);
+    show->setAttribute ("busSelected", s.busSelected ? 1 : 0);
+    show->setAttribute ("monitorBus", s.monitorBus);
+    show->setAttribute ("monitorBusVolume", (double) s.monitorBusVolume);
+    show->setAttribute ("quickClickDb", s.quickVolumeDb[0]);
+    show->setAttribute ("quickGuiaDb", s.quickVolumeDb[1]);
+    show->setAttribute ("quickVsDb", s.quickVolumeDb[2]);
+    show->setAttribute ("checkedRegions", LocalSnapshotDetail::joinInts (
+                            std::vector<int> (s.checkedRegions.begin(), s.checkedRegions.end())));
+    show->setAttribute ("order", LocalSnapshotDetail::joinInts (s.orderRegionIds));
+    show->setAttribute ("regionPauses", LocalSnapshotDetail::joinPairs (s.regionPauses));
+    show->setAttribute ("showElapsedSec", s.showElapsedSec);
+    show->setAttribute ("showClockStarted", s.showClockStarted ? 1 : 0);
+
+    return root;
+}
+
+inline bool restoreLocalSnapshotFromXml (const juce::XmlElement& xml, LocalSnapshot& out)
+{
+    if (! xml.hasTagName ("localSnapshot"))
+        return false;
+
+    const int version = xml.getIntAttribute ("version", 0);
+    if (version < 1 || version > kLocalSnapshotVersion)
+        return false;
+
+    LocalSnapshot snap;
+    snap.appVersion = xml.getStringAttribute ("appVersion");
+    snap.createdMs = (juce::int64) xml.getStringAttribute ("createdMs").getLargeIntValue();
+
+    if (auto* routing = xml.getChildByName ("oscRouting"))
+    {
+        snap.routingState = routing->getStringAttribute ("state");
+        snap.routingPresets = routing->getStringAttribute ("presets");
+    }
+
+    for (auto* m : xml.getChildWithTagNameIterator ("sceneMidi"))
+    {
+        const int index = m->getIntAttribute ("index", -1);
+        if (juce::isPositiveAndBelow (index, kNumPluginScenes))
+            snap.sceneMidi[(size_t) index] = m->getStringAttribute ("value");
+    }
+
+    if (auto* scenesXml = xml.getChildByName ("scenes"))
+        restorePluginScenesFromXml (*scenesXml, snap.scenes);
+
+    if (auto* show = xml.getChildByName ("show"))
+    {
+        auto& s = snap.show;
+        s.showMode = show->getBoolAttribute ("showMode", false);
+        s.allowedBusIds = show->getStringAttribute ("allowedBusIds");
+        s.regionEndAction = juce::jlimit (0, 3, show->getIntAttribute ("regionEndAction", 0));
+        s.screenMode = show->getStringAttribute ("screenMode", "MONITOR_ONLY");
+        if (s.screenMode != "BOTH" && s.screenMode != "SHOW_ONLY" && s.screenMode != "MONITOR_ONLY")
+            s.screenMode = "MONITOR_ONLY";
+        s.busSelected = show->getBoolAttribute ("busSelected", false);
+        s.monitorBus = juce::jlimit (1, 8, show->getIntAttribute ("monitorBus", 1));
+        s.monitorBusVolume = (float) juce::jlimit (0.0, 1.0, show->getDoubleAttribute ("monitorBusVolume", 0.75));
+        s.quickVolumeDb[0] = juce::jlimit (-100.0, 12.0, show->getDoubleAttribute ("quickClickDb", 0.0));
+        s.quickVolumeDb[1] = juce::jlimit (-100.0, 12.0, show->getDoubleAttribute ("quickGuiaDb", 0.0));
+        s.quickVolumeDb[2] = juce::jlimit (-100.0, 12.0, show->getDoubleAttribute ("quickVsDb", 0.0));
+
+        for (int idx : LocalSnapshotDetail::splitInts (show->getStringAttribute ("checkedRegions")))
+            if (idx >= 0 && idx < 10000)
+                s.checkedRegions.insert (idx);
+
+        s.orderRegionIds = LocalSnapshotDetail::splitInts (show->getStringAttribute ("order"));
+
+        for (const auto& p : LocalSnapshotDetail::splitPairs (show->getStringAttribute ("regionPauses")))
+            if (p.first >= 0 && p.first < 10000)
+                s.regionPauses.push_back ({ p.first, juce::jlimit (0, 999, p.second) });
+
+        s.showElapsedSec = juce::jmax (0.0, show->getDoubleAttribute ("showElapsedSec", 0.0));
+        s.showClockStarted = show->getBoolAttribute ("showClockStarted", false);
+    }
+
+    out = std::move (snap);
+    return true;
+}
+
+// Escrita atômica (tmp + move na mesma pasta): crash no meio não corrompe o
+// snapshot anterior. Sempre chamada na message thread.
+inline bool saveLocalSnapshotFile (const juce::File& dest, const LocalSnapshot& snap)
+{
+    auto xml = createLocalSnapshotXml (snap);
+    if (xml == nullptr)
+        return false;
+
+    if (! dest.getParentDirectory().createDirectory())
+        return false;
+
+    const juce::File tmp = dest.getSiblingFile (dest.getFileName() + ".tmp");
+    if (! xml->writeTo (tmp))
+        return false;
+
+    if (tmp.moveFileTo (dest))
+        return true;
+
+    tmp.deleteFile();
+    return false;
+}
+
+inline bool loadLocalSnapshotFile (const juce::File& src, LocalSnapshot& out)
+{
+    if (! src.existsAsFile())
+        return false;
+
+    auto xml = juce::parseXML (src);
+    if (xml == nullptr)
+        return false;
+
+    return restoreLocalSnapshotFromXml (*xml, out);
 }

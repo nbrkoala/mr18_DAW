@@ -4177,6 +4177,265 @@ private:
         arrange.repaint();   // etiquetas das cenas agendadas na timeline acompanham o nome/estado
     }
 
+    //==========================================================================
+    // Snapshot local (XML): cena OSC/rotas + cenas de plugins + parâmetros do
+    // /show. Captura/restauração rodam SÓ na message thread (sem tocar na
+    // thread de áudio); o arquivo é escrito de forma atômica (tmp + move).
+    //==========================================================================
+    File snapshotsFolder() const
+    {
+        auto d = appDataDir().getChildFile ("snapshots");
+        d.createDirectory();
+        return d;
+    }
+
+    LocalSnapshot captureLocalSnapshot()
+    {
+        LocalSnapshot snap;
+        snap.appVersion = MR18_VERSION;
+        snap.createdMs = juce::Time::currentTimeMillis();
+        snap.routingState = settings.inOutRoutingState;
+        snap.routingPresets = settings.inOutPresets;
+
+        for (int i = 0; i < kNumPluginScenes; ++i)
+            snap.sceneMidi[(size_t) i] = settings.sceneMidi[i];
+
+        snap.scenes = pluginScenes;
+
+        auto& s = snap.show;
+        const auto& data = arrange.project();
+        s.showMode = projectData.showMode || data.showMode;
+        {
+            const auto allowed = remoteShowAllowedBusIds();
+            s.allowedBusIds = LocalSnapshotDetail::joinInts (std::vector<int> (allowed.begin(), allowed.end()));
+        }
+        s.regionEndAction = juce::jlimit (0, 3, data.regionEndAction);
+
+        for (int idx : currentModoShowOrder())
+            if (idx >= 0 && idx < (int) data.regions.size())
+                s.orderRegionIds.push_back (data.regions[(size_t) idx].id);
+
+        for (size_t i = 0; i < data.regions.size(); ++i)
+            if (data.regions[i].pauseAfterSec > 0)
+                s.regionPauses.push_back ({ (int) i, juce::jlimit (0, 999, data.regions[i].pauseAfterSec) });
+
+        s.showElapsedSec = showElapsedSec;
+        s.showClockStarted = showClockStarted;
+        s.checkedRegions = remoteCheckedRegions;
+
+        for (int role = 0; role < 3; ++role)
+            s.quickVolumeDb[(size_t) role] = showQuickTrackVolumeDb (role);
+
+        auto it = remoteMonitorInstances.find (remoteMonitorKey ("default"));
+        if (it != remoteMonitorInstances.end())
+        {
+            s.screenMode = it->second.screenMode;
+            s.busSelected = it->second.busSelected;
+            s.monitorBus = juce::jlimit (1, MR18Osc::kMonitorTargets, it->second.bus);
+            s.monitorBusVolume = juce::jlimit (0.0f, 1.0f, it->second.busVolume);
+        }
+
+        return snap;
+    }
+
+    bool applyLocalSnapshot (const LocalSnapshot& snap, juce::String& errorOut)
+    {
+        // Valida roteamento/presets antes de tocar em qualquer estado.
+        if (snap.routingState.isNotEmpty())
+        {
+            XAirRouting::RoutingState st;
+            if (! XAirRouting::stateFromXml (snap.routingState, st))
+            {
+                errorOut = juce::String::fromUTF8 ("roteamento In/Out inválido no snapshot");
+                return false;
+            }
+        }
+
+        if (snap.routingPresets.isNotEmpty())
+        {
+            auto px = juce::XmlDocument::parse (snap.routingPresets);
+            if (px == nullptr || ! px->hasTagName ("presetBook"))
+            {
+                errorOut = juce::String::fromUTF8 ("presets In/Out inválidos no snapshot");
+                return false;
+            }
+        }
+
+        // Rotas / cena OSC + vínculos MIDI das cenas.
+        settings.inOutRoutingState = snap.routingState;
+        settings.inOutPresets = snap.routingPresets;
+
+        for (int i = 0; i < kNumPluginScenes; ++i)
+            settings.sceneMidi[i] = snap.sceneMidi[(size_t) i];
+
+        loadSceneMidiBindings();
+        settings.save();
+
+        // Cenas de plugins (4 slots) — grava o scenes.xml do projeto atual.
+        pluginScenes = snap.scenes;
+        saveScenesNow();
+        refreshSceneButtons();
+        arrange.repaint();
+
+        // ---- parâmetros do /show ----
+        const auto& sh = snap.show;
+        setRemoteShowOnlyAllowedBuses (sh.showMode);
+
+        {
+            std::set<int> ids;
+            for (int id : LocalSnapshotDetail::splitInts (sh.allowedBusIds))
+                if (id >= 1 && id <= MR18Osc::kMonitorTargets)
+                    ids.insert (id);
+            setRemoteShowAllowedBusIds (ids);
+        }
+
+        setProjectRegionEndAction (sh.regionEndAction);
+
+        for (int role = 0; role < 3; ++role)
+            setShowQuickTrackVolumeDb (role, sh.quickVolumeDb[(size_t) role]);
+
+        // Pausas/ordem das regiões: só com o transporte remoto parado (não
+        // troca a região corrente de uma sequência em andamento).
+        if (! remoteSequenceActive)
+        {
+            auto& data = arrange.project();
+            const int n = (int) data.regions.size();
+            std::vector<int> newIds;
+            std::vector<bool> seen ((size_t) n, false);
+
+            for (int id : sh.orderRegionIds)
+                for (int i = 0; i < n; ++i)
+                    if (! seen[(size_t) i] && data.regions[(size_t) i].id == id)
+                    {
+                        seen[(size_t) i] = true;
+                        newIds.push_back (id);
+                        break;
+                    }
+
+            const bool hasOrderToApply = ! sh.orderRegionIds.empty() && ! newIds.empty();
+            const bool setlistChanges = hasOrderToApply && newIds != data.setlist;
+
+            bool pausesChange = false;
+            for (const auto& p : sh.regionPauses)
+                if (p.first >= 0 && p.first < n
+                    && data.regions[(size_t) p.first].pauseAfterSec != juce::jlimit (0, 999, p.second))
+                {
+                    pausesChange = true;
+                    break;
+                }
+
+            if (setlistChanges || pausesChange)
+            {
+                recordUndo (makeUndoState (data, session.trackDefs, arrange.getPlayhead()));
+
+                for (const auto& p : sh.regionPauses)
+                    if (p.first >= 0 && p.first < n)
+                        data.regions[(size_t) p.first].pauseAfterSec = juce::jlimit (0, 999, p.second);
+
+                if (setlistChanges)
+                    data.setlist = std::move (newIds);
+
+                projectData = data;
+                projectDirty = true;
+                arrange.refreshRegionSidebarOrder();
+
+                if (remoteModoShow != nullptr)
+                    remoteModoShow->rebuild (false);
+            }
+        }
+
+        remoteCheckedRegions.clear();
+        {
+            const int n = (int) arrange.project().regions.size();
+            for (int idx : sh.checkedRegions)
+                if (idx >= 0 && idx < n)
+                    remoteCheckedRegions.insert (idx);
+        }
+
+        if (auto* inst = remoteMonitorInstance ("default"))
+        {
+            inst->bus = juce::jlimit (1, MR18Osc::kMonitorTargets, sh.monitorBus);
+            inst->busVolume = juce::jlimit (0.0f, 1.0f, sh.monitorBusVolume);
+            inst->busSelected = sh.busSelected;
+            juce::String mode = sh.screenMode;
+            if (mode != "BOTH" && mode != "SHOW_ONLY" && mode != "MONITOR_ONLY")
+                mode = "MONITOR_ONLY";
+            if ((mode == "BOTH" || mode == "SHOW_ONLY") && ! remoteInstanceCanAccessShow ("default"))
+                mode = "MONITOR_ONLY";
+            inst->screenMode = mode;
+        }
+
+        showElapsedSec = juce::jmax (0.0, sh.showElapsedSec);
+        showClockStarted = sh.showClockStarted;
+        showClockLastMs = juce::Time::getMillisecondCounter();
+
+        if (remoteModoShow != nullptr)
+            remoteModoShow->setShowClock (showElapsedSec);
+
+        pushShowQuickMixToUi();
+        updateModoShowNowNext (player.getPositionSeconds());
+        updateLatencyBar();
+        return true;
+    }
+
+    void salvarSnapshotLocalComo()
+    {
+        const File suggested = snapshotsFolder().getChildFile (
+            "snapshot-" + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S") + ".xml");
+
+        chooser = std::make_unique<FileChooser> (juce::String::fromUTF8 ("Salvar snapshot local (XML)"),
+                                                 suggested, "*.xml", true);
+        chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles
+                                  | FileBrowserComponent::warnAboutOverwriting,
+                              [this] (const FileChooser& fc)
+                              {
+                                  auto f = fc.getResult();
+                                  if (f == File())
+                                      return;
+
+                                  if (! f.hasFileExtension ("xml"))
+                                      f = f.withFileExtension ("xml");
+
+                                  const auto snap = captureLocalSnapshot();
+
+                                  if (saveLocalSnapshotFile (f, snap))
+                                      status.setText (juce::String::fromUTF8 ("Snapshot local salvo em ") + f.getFullPathName(),
+                                                      dontSendNotification);
+                                  else
+                                      status.setText (juce::String::fromUTF8 ("Não foi possível salvar o snapshot local."),
+                                                      dontSendNotification);
+                              });
+    }
+
+    void restaurarSnapshotLocal()
+    {
+        chooser = std::make_unique<FileChooser> (juce::String::fromUTF8 ("Restaurar snapshot local (XML)"),
+                                                 snapshotsFolder(), "*.xml", true);
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                              [this] (const FileChooser& fc)
+                              {
+                                  auto f = fc.getResult();
+                                  if (! f.existsAsFile())
+                                      return;
+
+                                  LocalSnapshot snap;
+                                  if (! loadLocalSnapshotFile (f, snap))
+                                  {
+                                      status.setText (juce::String::fromUTF8 ("Snapshot local inválido: ") + f.getFileName(),
+                                                      dontSendNotification);
+                                      return;
+                                  }
+
+                                  juce::String err;
+                                  if (applyLocalSnapshot (snap, err))
+                                      status.setText (juce::String::fromUTF8 ("Snapshot local restaurado: ") + f.getFileName(),
+                                                      dontSendNotification);
+                                  else
+                                      status.setText (juce::String::fromUTF8 ("Não foi possível restaurar o snapshot: ") + err,
+                                                      dontSendNotification);
+                              });
+    }
+
     void loadScenesForCurrentProject()
     {
         for (auto& sc : pluginScenes)
@@ -5716,6 +5975,7 @@ private:
     {
         const int n = readXRunCount();
         xrunBaseline = n > 0 ? n : 0;
+        recorder.resetTelemetry();   // telemetria (dropouts/lacunas/silêncio) recomeça junto
     }
 
     int currentXruns() const
@@ -5752,7 +6012,24 @@ private:
         in.processPluginsOnPlayback = player.getProcessPluginsOnPlayback();
         in.bypassAll = player.getBypassAll();
 
-        latencyBar.update (LatencyTools::computeEstimate (in), currentXruns());
+        // Telemetria não-bloqueante do DryRecorder (atomics escritos na thread
+        // de áudio): lacunas de callback, dropouts de gravação e silêncio.
+        const auto tel = recorder.readTelemetry();
+        const double sr = tel.sampleRate > 0.0 ? tel.sampleRate
+                       : (in.sampleRate > 0.0 ? in.sampleRate : 48000.0);
+
+        LatencyTools::AudioHealth health;
+        health.xruns = currentXruns();
+        health.callbackXruns = tel.callbackGaps;
+        health.dropouts = tel.dropouts;
+        health.recording = recorder.isRecording();
+        health.recordedSeconds = (double) tel.recordedSamples / sr;
+        health.silenceSeconds = (double) tel.silentRunSamples / sr;
+        health.longestSilenceSeconds = (double) tel.longestSilentSamples / sr;
+        health.totalSilentSeconds = (double) tel.totalSilentSamples / sr;
+        health.hasTelemetry = true;
+
+        latencyBar.update (LatencyTools::computeEstimate (in), health.xruns, health);
     }
 
     void applyBufferSizeChange (int newSamples)
@@ -13118,6 +13395,9 @@ private:
                 m.addItem (140, juce::String::fromUTF8 ("Limpar Pasta"));
                 m.addItem (141, juce::String::fromUTF8 ("Backup do projeto..."));
                 m.addSeparator();
+                m.addItem (167, juce::String::fromUTF8 ("Salvar snapshot local (XML)..."));
+                m.addItem (168, juce::String::fromUTF8 ("Restaurar snapshot local (XML)..."));
+                m.addSeparator();
                 m.addItem (151, juce::String::fromUTF8 ("Copiar diagnóstico sanitizado"));
                 m.addItem (109, juce::String::fromUTF8 ("Encerrar programa"));        // quit
             }
@@ -13222,6 +13502,8 @@ private:
             case 109: juce::JUCEApplication::getInstance()->systemRequestedQuit(); break;   // encerrar
             case 140: showCleanFolderDialog(); break;                   // MR18 DAW -> Limpar Pasta
             case 141: backupProjectFolder(); break;                     // MR18 DAW -> Backup portátil
+            case 167: salvarSnapshotLocalComo(); break;                 // Arquivo -> Salvar snapshot local
+            case 168: restaurarSnapshotLocal(); break;                  // Arquivo -> Restaurar snapshot local
             case 151: copySanitizedDiagnostic(); break;                // diagnóstico sanitizado
             case 147: showAudioImportDialog (juce::Array<juce::File>()); break; // Exportação -> Importar áudio...
             case 142: converterRppParaMr18(); break;                    // Exportação -> Converter .RPP

@@ -263,6 +263,104 @@ int main()
         }
     }
 
+    // ---- Snapshot local: XML cena OSC + plugins + parâmetros do /show ------
+    {
+        LocalSnapshot snap;
+        snap.appVersion = "0.9.9";
+        snap.createdMs = 1760000000123LL;
+        snap.routingState = "<routingState v=\"1\" defaultTap=\"4\"><tab index=\"0\" src=\"1\"/></routingState>";
+        snap.routingPresets = "<presetBook v=\"1\"><preset name=\"Palco\"/></presetBook>";
+        snap.sceneMidi[0] = "cc:1:20";
+        snap.sceneMidi[3] = "note:10:60";
+        snap.scenes[1].name = "Refrao";
+        {
+            PluginSceneStep st;
+            st.channel = 2;
+            st.slot = 0;
+            st.pluginName = "Comp";
+            st.bypass = true;
+            st.state = makeState ({ 0xde, 0xad, 0xbe, 0xef });
+            snap.scenes[1].steps.push_back (st);
+        }
+
+        auto& sh = snap.show;
+        sh.showMode = true;
+        sh.allowedBusIds = "1,3,7";
+        sh.regionEndAction = 2;
+        sh.screenMode = "BOTH";
+        sh.busSelected = true;
+        sh.monitorBus = 5;
+        sh.monitorBusVolume = 0.6f;
+        sh.quickVolumeDb = { { -3.5, 1.25, -100.0 } };
+        sh.checkedRegions = { 0, 2, 5 };
+        sh.orderRegionIds = { 10, 20, 30 };
+        sh.regionPauses = { { 0, 4 }, { 3, 12 } };
+        sh.showElapsedSec = 123.5;
+        sh.showClockStarted = true;
+
+        auto xml = createLocalSnapshotXml (snap);
+        check (xml != nullptr && xml->hasTagName ("localSnapshot"), "snapshot XML criado");
+        check (xml->getIntAttribute ("version") == kLocalSnapshotVersion, "versao do snapshot");
+        check (xml->getChildByName ("scenes") != nullptr, "snapshot embute as cenas de plugins");
+        check (xml->getChildByName ("show") != nullptr, "snapshot embute os parametros do /show");
+
+        LocalSnapshot back;
+        check (restoreLocalSnapshotFromXml (*xml, back), "snapshot XML restaura");
+        check (back.appVersion == "0.9.9" && back.createdMs == 1760000000123LL, "metadados voltam");
+        check (back.routingState == snap.routingState, "estado OSC/rotas volta (com escaping)");
+        check (back.routingPresets == snap.routingPresets, "presets de rotas voltam");
+        check (back.sceneMidi[0] == "cc:1:20" && back.sceneMidi[3] == "note:10:60"
+                   && back.sceneMidi[1].isEmpty(), "vinculos MIDI das cenas voltam");
+        check (back.scenes[1].name == "Refrao" && back.scenes[1].steps.size() == 1
+                   && back.scenes[1].steps[0].bypass && back.scenes[1].steps[0].state == snap.scenes[1].steps[0].state,
+               "cenas de plugins voltam com estado/bypass");
+        check (back.scenes[0].steps.empty() && back.scenes[2].steps.empty(), "cenas vazias continuam vazias");
+        check (back.show.showMode && back.show.allowedBusIds == "1,3,7" && back.show.regionEndAction == 2,
+               "showMode/buses/acao de fim voltam");
+        check (back.show.screenMode == "BOTH" && back.show.busSelected && back.show.monitorBus == 5,
+               "layout/bus do monitor voltam");
+        check (std::abs (back.show.monitorBusVolume - 0.6f) < 1e-6f, "volume do bus volta");
+        check (std::abs (back.show.quickVolumeDb[0] + 3.5) < 1e-9
+                   && std::abs (back.show.quickVolumeDb[1] - 1.25) < 1e-9
+                   && std::abs (back.show.quickVolumeDb[2] + 100.0) < 1e-9, "volumes rapidos voltam");
+        check (back.show.checkedRegions == snap.show.checkedRegions, "regioes vistas voltam");
+        check (back.show.orderRegionIds == snap.show.orderRegionIds, "ordem da playlist volta");
+        check (back.show.regionPauses == snap.show.regionPauses, "pausas por regiao voltam");
+        check (std::abs (back.show.showElapsedSec - 123.5) < 1e-9 && back.show.showClockStarted,
+               "cronometro do show volta");
+
+        // Arquivo: escrita atômica (tmp+move) e leitura de volta.
+        const auto tmp = juce::File::createTempFile (".xml");
+        tmp.deleteFile();
+        check (saveLocalSnapshotFile (tmp, snap), "snapshot salvo em arquivo");
+        check (tmp.existsAsFile() && ! tmp.getSiblingFile (tmp.getFileName() + ".tmp").existsAsFile(),
+               "arquivo final existe e tmp foi movido");
+        LocalSnapshot fromFile;
+        check (loadLocalSnapshotFile (tmp, fromFile), "snapshot carregado do arquivo");
+        check (fromFile.routingState == snap.routingState && fromFile.show.orderRegionIds == snap.show.orderRegionIds
+                   && fromFile.scenes[1].steps.size() == 1, "roundtrip por arquivo preserva o conteudo");
+        tmp.deleteFile();
+
+        LocalSnapshot ignored;
+        juce::XmlElement wrongTag ("outraCoisa");
+        check (! restoreLocalSnapshotFromXml (wrongTag, ignored), "tag errada e recusada");
+        juce::XmlElement wrongVersion ("localSnapshot");
+        wrongVersion.setAttribute ("version", 99);
+        check (! restoreLocalSnapshotFromXml (wrongVersion, ignored), "versao futura e recusada");
+        juce::XmlElement noVersion ("localSnapshot");
+        check (! restoreLocalSnapshotFromXml (noVersion, ignored), "snapshot sem versao e recusado");
+
+        const auto badFile = juce::File::createTempFile (".xml");
+        badFile.replaceWithText ("<localSnapshot version=\"1\"><show");
+        LocalSnapshot bad;
+        check (! loadLocalSnapshotFile (badFile, bad), "XML corrompido nao restaura");
+        badFile.deleteFile();
+        LocalSnapshot missing;
+        check (! loadLocalSnapshotFile (juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                            .getChildFile ("mr18-snapshot-inexistente-xyz.xml"), missing),
+               "arquivo inexistente nao restaura");
+    }
+
     if (failures == 0)
         std::cout << "PluginSceneTests: OK" << std::endl;
 

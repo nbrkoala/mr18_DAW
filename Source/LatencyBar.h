@@ -90,10 +90,15 @@ public:
     }
 
     // Valores já calculados pelo Main (ver LatencyTools::computeEstimate).
-    void update (const LatencyTools::LatencyEstimate& estimateIn, int xrunsIn)
+    // `healthIn` traz a telemetria não-bloqueante lida do DryRecorder (dropouts,
+    // lacunas de callback e silêncio na gravação); xrunsIn é o driver.
+    void update (const LatencyTools::LatencyEstimate& estimateIn, int xrunsIn,
+                 const LatencyTools::AudioHealth& healthIn = {})
     {
         est = estimateIn;
         xruns = juce::jmax (0, xrunsIn);
+        health = healthIn;
+        health.xruns = xruns;
 
         const double sr = est.valid && est.sampleRate > 0.0 ? est.sampleRate : 48000.0;
 
@@ -129,9 +134,10 @@ public:
             updating = false;
         }
 
-        resetButton.setEnabled (xruns > 0);
+        resetButton.setEnabled (xruns > 0 || health.dropouts > 0 || health.callbackXruns > 0
+                                || health.longestSilenceSeconds > 0.0);
         measureButton.setEnabled (est.valid);
-        setTooltip (LatencyTools::tooltipText (est));
+        setTooltip (LatencyTools::tooltipText (est) + LatencyTools::audioHealthTooltip (health));
         repaint();
     }
 
@@ -191,15 +197,16 @@ public:
         if (detail.getWidth() <= 8)
             return;
 
-        const auto warning = LatencyTools::xrunWarningText (xruns, est.bufferSize);
+        const auto warning = LatencyTools::audioWarningText (health, est.bufferSize);
 
         if (warning.isNotEmpty())
         {
+            const bool hardFail = health.effectiveXruns() > 0 || health.dropouts > 0;
             const juce::Font wf = MixerTheme::monoFont (10.5f, true);
             const int ww = juce::jmin (detail.getWidth() / 2,
                                        juce::roundToInt (wf.getStringWidthFloat (warning)) + 4);
             auto wArea = detail.removeFromRight (ww);
-            g.setColour (MixerTheme::amber);
+            g.setColour (hardFail ? MixerTheme::amber : MixerTheme::danger);
             g.setFont (wf);
             g.drawText (warning, wArea, juce::Justification::centredRight, false);
             detail.removeFromRight (10);
@@ -219,6 +226,7 @@ public:
 
 private:
     LatencyTools::LatencyEstimate est;
+    LatencyTools::AudioHealth health;
     int xruns = 0;
     double lastBoxRate = 0.0;
     bool updating = false;

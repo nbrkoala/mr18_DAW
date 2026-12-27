@@ -228,6 +228,98 @@ namespace LatencyTools
     }
 
     //==========================================================================
+    // Telemetria de áudio (não-bloqueante): xruns do driver, lacunas de
+    // callback detectadas pelo hostTime, dropouts de gravação e silêncio
+    // contínuo durante a gravação. Os contadores atômicos vivem no
+    // DryRecorder (thread de áudio); aqui ficam só os valores já lidos na
+    // message thread e o texto puro (testável).
+    //==========================================================================
+    constexpr double kSilenceWarnSeconds = 3.0;
+
+    struct AudioHealth
+    {
+        int xruns = 0;                   // xruns reportados pelo device (desde o reset)
+        juce::uint64 callbackXruns = 0;  // lacunas de callback (hostTime) desde o reset
+        juce::uint64 dropouts = 0;       // blocos perdidos na gravação (fila/lock/entrada)
+        bool recording = false;
+        double silenceSeconds = 0.0;          // silêncio contínuo atual (gravando)
+        double longestSilenceSeconds = 0.0;   // maior silêncio contínuo (gravando)
+        double totalSilentSeconds = 0.0;      // soma do silêncio (gravando)
+        double recordedSeconds = 0.0;         // tempo gravado neste take
+        bool hasTelemetry = false;
+
+        // Driver + callback podem relatar o mesmo evento; usa o maior para
+        // não contar em dobro. O contador de callback é limitado a int.
+        int effectiveXruns() const
+        {
+            const int cb = (int) juce::jmin<juce::uint64> ((juce::uint64) 1000000000, callbackXruns);
+            return juce::jmax (juce::jmax (0, xruns), cb);
+        }
+    };
+
+    inline juce::String audioWarningText (const AudioHealth& h, int bufferSize)
+    {
+        const int xruns = h.effectiveXruns();
+
+        if (xruns > 0 || h.dropouts > 0)
+        {
+            const int bigger = nextLargerBuffer (bufferSize);
+            juce::String s;
+            s << "Xruns: " << xruns;
+
+            if (h.dropouts > 0)
+                s << " | dropouts: " << juce::String ((juce::int64) h.dropouts);
+
+            s << " | ";
+
+            if (bigger > 0)
+                s << "considere buffer " << bigger;
+            else
+                s << juce::String::fromUTF8 ("feche apps pesados e verifique a USB");
+
+            return s;
+        }
+
+        if (h.recording && h.silenceSeconds >= kSilenceWarnSeconds)
+        {
+            juce::String s;
+            const int sec = juce::jmax (1, (int) std::floor (h.silenceSeconds));
+            s << juce::String::fromUTF8 ("Silêncio há ") << sec << " s";
+            s << juce::String::fromUTF8 (" | verifique o sinal e o armamento");
+
+            if (h.longestSilenceSeconds > h.silenceSeconds + 0.5)
+                s << juce::String::fromUTF8 (" (maior ") << juce::String (h.longestSilenceSeconds, 1) << " s)";
+
+            return s;
+        }
+
+        return {};
+    }
+
+    inline juce::String audioHealthTooltip (const AudioHealth& h)
+    {
+        if (! h.hasTelemetry && h.dropouts == 0 && h.callbackXruns == 0)
+            return {};
+
+        auto u = [] (const char* t) { return juce::String::fromUTF8 (t); };
+        juce::String s;
+        s << "\n" << u ("Telemetria (thread de áudio, sem bloqueio): ")
+          << u ("xruns driver ") << juce::jmax (0, h.xruns)
+          << u (" | lacunas de callback ") << juce::String ((juce::int64) h.callbackXruns)
+          << u (" | dropouts de gravação ") << juce::String ((juce::int64) h.dropouts)
+          << "\n" << u ("Gravação: ") << juce::String (juce::jmax (0.0, h.recordedSeconds), 1)
+          << u (" s | silêncio atual ") << juce::String (juce::jmax (0.0, h.silenceSeconds), 1)
+          << u (" s | maior ") << juce::String (juce::jmax (0.0, h.longestSilenceSeconds), 1)
+          << u (" s | total ") << juce::String (juce::jmax (0.0, h.totalSilentSeconds), 1)
+          << " s";
+
+        if (h.recording && h.silenceSeconds >= kSilenceWarnSeconds)
+            s << "\n" << u ("Aviso: silêncio contínuo durante a gravação.");
+
+        return s;
+    }
+
+    //==========================================================================
     // Teste de loopback: sinal de teste (PRBS curto + cauda de silêncio) e
     // correlação cruzada normalizada para achar o atraso real de ida e volta.
     //==========================================================================
