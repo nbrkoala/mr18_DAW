@@ -196,6 +196,26 @@ void AutoEqWindow::safeShutdown()
         onShutdownRestore();
 }
 
+void AutoEqWindow::resized()
+{
+    DocumentWindow::resized();   // posiciona os botões da janela (fechar etc.)
+
+    // O painel de conteúdo preenche a janela e os controles são posicionados
+    // com bounds absolutos relativos ao tamanho da janela: reconstruir a etapa
+    // atual reposiciona tudo (título, botões ancorados à direita/embaixo,
+    // faders e gráfico). Sem isto, o painel ficava 0x0 e a janela preta.
+    if (content_ == nullptr)
+        return;
+
+    switch (stage_)
+    {
+        case Stage::Stage1: showStage1(); break;
+        case Stage::Stage2: showStage2(); break;
+        case Stage::Stage3: showStage3(); break;
+        case Stage::Stage4: showStage4(); break;
+    }
+}
+
 void AutoEqWindow::timerCallback()
 {
     // Alimenta o motor RTA com a captura do canal RTA (fora da thread de
@@ -436,6 +456,7 @@ void AutoEqWindow::showStage1()
 
     content_ = panel;
     addAndMakeVisible (content_);
+    content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 }
 
 //==============================================================================
@@ -549,6 +570,7 @@ void AutoEqWindow::showStage2()
 
     content_ = panel;
     addAndMakeVisible (content_);
+    content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 
     startTimerHz (20);
 }
@@ -619,6 +641,7 @@ void AutoEqWindow::showStage3()
 
     content_ = panel;
     addAndMakeVisible (content_);
+    content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 }
 
 //==============================================================================
@@ -719,6 +742,7 @@ void AutoEqWindow::showStage4()
 
     content_ = panel;
     addAndMakeVisible (content_);
+    content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 }
 
 //==============================================================================

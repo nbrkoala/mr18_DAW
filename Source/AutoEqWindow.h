@@ -83,6 +83,7 @@ private:
     void safeShutdown();   // desliga ruído rosa (fade-out) e restaura snapshot
 
     void timerCallback() override;
+    void resized() override;
     void updateMeters();
 
     static AutoEqWindow* instance_;
