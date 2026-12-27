@@ -94,6 +94,30 @@ namespace XAirRouting
     constexpr int kBaseTaps[] = { TapAnalog, TapInput, TapPreEq, TapPostEq, TapPreFader, TapPostFader };
     constexpr int kNumBaseTaps = 6;
 
+    // IDs estáveis do ComboBox "Default Signal Tap". O JUCE rejeita item ID 0
+    // (reservado para "sem seleção"), então "keep active tap" usa 1 e os taps
+    // base usam 2..kNumBaseTaps+1. A conversão é SEMPRE por ID (nunca por
+    // getSelectedItemIndex(), que depende dos itens efetivamente montados).
+    constexpr int kDefaultTapKeepId = 1;
+
+    inline int defaultTapComboId (int tap)
+    {
+        if (tap < 0)
+            return kDefaultTapKeepId;
+
+        for (int i = 0; i < kNumBaseTaps; ++i)
+            if (kBaseTaps[i] == tap)
+                return i + 2;
+
+        return kDefaultTapKeepId;
+    }
+
+    inline int defaultTapFromComboId (int itemId)
+    {
+        const int i = itemId - 2;
+        return (i >= 0 && i < kNumBaseTaps) ? kBaseTaps[i] : -1;
+    }
+
     //--------------------------------------------------------------------------
     // Abas da tela In/Out (ordem = barra de abas do X AIR Edit).
     //--------------------------------------------------------------------------
@@ -424,9 +448,9 @@ namespace XAirRouting
             return;
         }
 
-        if (applyDefaultTap && s.defaultTap >= 0)
+        if (applyDefaultTap && isValidTap (s.defaultTap))
             cell.tap = s.defaultTap;
-        else if (cell.tap < 0)
+        else if (! isValidTap (cell.tap))
             cell.tap = factoryTapForTab (tab);
     }
 
@@ -506,7 +530,18 @@ namespace XAirRouting
             return false;
 
         auto next = makeDefaultState();
-        next.defaultTap = root->getIntAttribute ("defaultTap", TapPostFader);
+
+        // Default Signal Tap do XML: -1 = keep active tap; taps base (pares)
+        // são mantidos; variantes +Mute legadas normalizam para a base; valor
+        // corrompido volta ao padrão Post Fader.
+        const int rawDefaultTap = root->getIntAttribute ("defaultTap", TapPostFader);
+
+        if (rawDefaultTap == -1)
+            next.defaultTap = -1;
+        else if (isValidTap (rawDefaultTap))
+            next.defaultTap = baseTapOf (rawDefaultTap);
+        else
+            next.defaultTap = TapPostFader;
 
         for (auto* tabEl : root->getChildIterator())
         {

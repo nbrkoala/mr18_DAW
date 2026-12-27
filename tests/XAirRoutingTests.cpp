@@ -539,6 +539,159 @@ static void testTapLabels()
     check (juce::String::fromUTF8 (ar::tapLabel (ar::TapPreFaderMute)) == "Pre Fader + Mute", "label Pre Fader + Mute");
 }
 
+// Regressão do seletor "Default Signal Tap": o ComboBox do JUCE rejeita item
+// ID 0, então a conversão precisa ser por ID estável (keep = 1; bases 2..7) e
+// nunca por getSelectedItemIndex(). Post Fader (10) tem de continuar 10.
+static void testDefaultTapComboMapping()
+{
+    check (ar::kDefaultTapKeepId != 0, "combo: ID de keep nunca é 0 (JUCE rejeita)");
+    check (ar::defaultTapComboId (-1) == ar::kDefaultTapKeepId, "combo: keep -> ID de keep");
+    check (ar::defaultTapComboId (ar::TapAnalog) == 2, "combo: Analog -> ID 2");
+    check (ar::defaultTapComboId (ar::TapPreFader) == 6, "combo: Pre Fader -> ID 6");
+    check (ar::defaultTapComboId (ar::TapPostFader) == 7, "combo: Post Fader -> ID 7");
+
+    for (int i = 0; i < ar::kNumBaseTaps; ++i)
+    {
+        const int tap = ar::kBaseTaps[i];
+        const int id = ar::defaultTapComboId (tap);
+        check (id != 0, "combo: ID de tap base é não-zero");
+        check (ar::defaultTapFromComboId (id) == tap, "combo: ID -> tap base roundtrip");
+    }
+
+    check (ar::defaultTapFromComboId (ar::defaultTapComboId (ar::TapPostFader)) == ar::TapPostFader,
+           "combo: Post Fader -> Post Fader (não Pre Fader)");
+    check (ar::defaultTapFromComboId (ar::defaultTapComboId (ar::TapPreFader)) == ar::TapPreFader,
+           "combo: Pre Fader -> Pre Fader");
+    check (ar::defaultTapFromComboId (ar::defaultTapComboId (-1)) == -1, "combo: keep -> -1");
+    check (ar::defaultTapFromComboId (0) == -1 && ar::defaultTapFromComboId (99) == -1,
+           "combo: ID inválido -> keep (-1)");
+    check (ar::defaultTapComboId (ar::TapAnalogMute) == ar::kDefaultTapKeepId,
+           "combo: variante +Mute não tem item próprio (cai em keep)");
+}
+
+// Regressão do clique esquerdo: com Default Signal Tap = Post Fader, clicar em
+// Aux Out (Aux 1 -> 2R) aplica Post Fader (10), gera pos OSC 10 e mantém abas
+// sem pos com tap = -1. Antes, o off-by-one do ComboBox aplicava Pre Fader (8).
+static void testLeftClickDefaultPostFader()
+{
+    auto s = ar::makeDefaultState();
+
+    // Simula a seleção de "Post Fader" no ComboBox pelo ID (não pelo índice).
+    const int selectedId = ar::defaultTapComboId (ar::TapPostFader);
+    s.defaultTap = ar::defaultTapFromComboId (selectedId);
+    check (s.defaultTap == ar::TapPostFader, "clique: seleção Post Fader no combo -> defaultTap 10");
+
+    // Aux Out: "2R" é a coluna 21 (FX 2R, p16src = 21).
+    const auto& auxCols = ar::columnsForTab (ar::TabAuxOut);
+    const int col2R = ar::columnIndexForOsc (ar::TabAuxOut, 21);
+    check (col2R == 21 && col2R < (int) auxCols.size() && auxCols[(size_t) col2R].label == "2R",
+           "clique: Aux Out coluna 2R = índice/OSC 21");
+
+    ar::assignSource (s, ar::TabAuxOut, 0, col2R);   // onCellLeftClick (applyDefaultTap=true)
+
+    const auto& cell = s.tabs[ar::TabAuxOut].rows[0];
+    check (cell.column == col2R, "clique: Aux 1 -> 2R");
+    check (cell.tap == ar::TapPostFader, "clique: tap = Post Fader (10), não Pre Fader (8)");
+    check (! ar::isMuteVariant (cell.tap) && ar::baseTapOf (cell.tap) == ar::TapPostFader,
+           "clique: render = contorno ciano (Post Fader sem +Mute)");
+    check (ar::tapOscForCell (s, ar::TabAuxOut, 0) == ar::TapPostFader,
+           "clique: pos OSC = 10 (POST)");
+    check (ar::tapAddress (ar::TabAuxOut, 0) == "/routing/aux/01/pos", "clique: endereço pos aux 01");
+    check (ar::sourceOscForCell (s, ar::TabAuxOut, 0) == 21, "clique: src OSC = 21 (2R)");
+    check (ar::sourceAddress (ar::TabAuxOut, 0) == "/routing/aux/01/src", "clique: endereço src aux 01");
+    check (juce::String::fromUTF8 (ar::tapLabel (cell.tap)) == "Post Fader",
+           "clique: rótulo = Post Fader (legenda)");
+
+    // Mesmo com o mixer tendo lido Pre Fader antes (Synced), o clique com o
+    // Default Post Fader aplica Post Fader — não preserva o pos antigo.
+    s.tabs[ar::TabAuxOut].rows[0].tap = ar::TapPreFader;
+    ar::assignSource (s, ar::TabAuxOut, 0, col2R);
+    check (s.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPostFader,
+           "clique: Default Post Fader prevalece sobre pos antigo (Synced/Stale/Local-only)");
+
+    // Abas sem pos continuam em modo local/referência (tap = -1, sem OSC pos).
+    ar::assignSource (s, ar::TabInput, 0, 1);
+    ar::assignSource (s, ar::TabUsbReturns, 0, 1);
+    ar::assignSource (s, ar::TabMainOut, 0, 1);
+    check (s.tabs[ar::TabInput].rows[0].tap == -1
+               && s.tabs[ar::TabUsbReturns].rows[0].tap == -1
+               && s.tabs[ar::TabMainOut].rows[0].tap == -1,
+           "clique: abas sem pos mantêm tap -1");
+    check (ar::tapOscForCell (s, ar::TabInput, 0) == -1
+               && ar::tapOscForCell (s, ar::TabUsbReturns, 0) == -1
+               && ar::tapOscForCell (s, ar::TabMainOut, 0) == -1,
+           "clique: abas sem pos não geram pos OSC");
+}
+
+// Clique direito (troca de pos por célula) + round-trip XML/OSC do pos.
+static void testRightClickTapRoundtripXmlOsc()
+{
+    auto s = ar::makeDefaultState();
+    const int col2R = ar::columnIndexForOsc (ar::TabAuxOut, 21);
+    ar::assignSource (s, ar::TabAuxOut, 0, col2R);   // tap Post Fader pelo default
+    check (s.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPostFader, "roundtrip: tap inicial Post Fader");
+
+    // Clique direito escolhe "Pre Fader + Mute" (OSC pos = 9, base magenta).
+    ar::setCellTap (s, ar::TabAuxOut, 0, ar::TapPreFaderMute);
+    check (s.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPreFaderMute,
+           "clique direito: tap = Pre Fader + Mute (9)");
+    check (ar::tapOscForCell (s, ar::TabAuxOut, 0) == 9, "clique direito: pos OSC = 9");
+    check (ar::baseTapOf (ar::tapOscForCell (s, ar::TabAuxOut, 0)) == ar::TapPreFader
+               && ar::isMuteVariant (ar::tapOscForCell (s, ar::TabAuxOut, 0)),
+           "clique direito: render = Pre Fader +Mute (magenta cheio)");
+
+    // Round-trip XML: pos, coluna e defaultTap preservados.
+    ar::RoutingState back;
+    check (ar::stateFromXml (ar::stateToXml (s), back), "roundtrip XML: carrega estado");
+    check (back.tabs[ar::TabAuxOut].rows[0].column == col2R
+               && back.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPreFaderMute
+               && back.defaultTap == ar::TapPostFader,
+           "roundtrip XML: coluna/tap/defaultTap preservados");
+
+    // Round-trip OSC: endereço + valor do pos batem com o enviado à mesa; o
+    // valor lido de volta alimenta a mesma célula.
+    const auto posAddr = ar::tapAddress (ar::TabAuxOut, 0);
+    const int posVal = ar::tapOscForCell (s, ar::TabAuxOut, 0);
+    check (posAddr == "/routing/aux/01/pos" && posVal == 9, "roundtrip OSC: /routing/aux/01/pos = 9");
+
+    ar::RoutingState fromMixer = ar::makeDefaultState();
+    if (ar::isValidTap (posVal))
+        ar::setCellTap (fromMixer, ar::TabAuxOut, 0, posVal);   // readback aplicado à célula
+    check (ar::tapOscForCell (fromMixer, ar::TabAuxOut, 0) == 9
+               && ar::cellSummary (fromMixer, ar::TabAuxOut, 0).contains ("Pre Fader + Mute"),
+           "roundtrip OSC: readback de pos restaura Pre Fader + Mute");
+
+    // Troca de volta para Post Fader pelo clique direito e round-trip.
+    ar::setCellTap (s, ar::TabAuxOut, 0, ar::TapPostFader);
+    check (ar::stateFromXml (ar::stateToXml (s), back)
+               && back.tabs[ar::TabAuxOut].rows[0].tap == ar::TapPostFader
+               && ar::tapOscForCell (back, ar::TabAuxOut, 0) == 10,
+           "roundtrip: clique direito de volta para Post Fader (10) sobrevive ao XML");
+}
+
+// settings.xml legado/corrompido não contamina o Default Signal Tap do clique.
+static void testDefaultTapXmlSanitize()
+{
+    juce::XmlElement root ("routingState");
+    ar::RoutingState out;
+
+    root.setAttribute ("defaultTap", ar::TapPreFaderMute);   // variante +Mute legada
+    check (ar::stateFromXml (root.toString(), out) && out.defaultTap == ar::TapPreFader,
+           "XML legado: defaultTap +Mute normaliza para a base (Pre Fader)");
+
+    root.setAttribute ("defaultTap", 999);
+    check (ar::stateFromXml (root.toString(), out) && out.defaultTap == ar::TapPostFader,
+           "XML inválido: defaultTap volta para Post Fader");
+
+    root.setAttribute ("defaultTap", -1);
+    check (ar::stateFromXml (root.toString(), out) && out.defaultTap == -1,
+           "XML: keep active tap (-1) preservado");
+
+    root.setAttribute ("defaultTap", ar::TapPostFader);
+    check (ar::stateFromXml (root.toString(), out) && out.defaultTap == ar::TapPostFader,
+           "XML: Post Fader preservado");
+}
+
 int main()
 {
     testTabsAndColumns();
@@ -550,6 +703,10 @@ int main()
     testTapSwitching();
     testDefaultTapAppliedOnAssign();
     testApplyDefaultTapPolicy();
+    testDefaultTapComboMapping();
+    testLeftClickDefaultPostFader();
+    testRightClickTapRoundtripXmlOsc();
+    testDefaultTapXmlSanitize();
     testLoopbackBridge();
     testSerialization();
     testPresetBook();
