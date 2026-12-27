@@ -271,6 +271,25 @@ public:
 
     void changeListenerCallback (ChangeBroadcaster*) override
     {
+        // Oculto (aba Timeline/Gravação ativa): não repinta os strips/master/
+        // inspector agora. Durante o play com OSC ligado, o Session dispara a
+        // cada update (faders, varredura de solo/send levels) e isto saturava a
+        // thread de mensagens — travando a área das tracks, que fica atrás do
+        // mixer oculto. Marca pendência; ao abrir a aba Mixer (ou no primeiro
+        // timer já visível) refreshAll() atualiza tudo de uma vez.
+        if (! isShowing())
+        {
+            mixerRefreshPending = true;
+            return;
+        }
+
+        refreshAll();
+    }
+
+    void refreshAll()
+    {
+        mixerRefreshPending = false;
+
         for (auto* st : channelStrips)
         {
             st->setSelected (session.selected == st->getChannelIndex()
@@ -297,6 +316,14 @@ public:
         }
     }
 
+    // Ao voltar a ficar visível (usuário abriu a aba Mixer), repinta tudo de
+    // uma vez — compensa o skip do changeListenerCallback enquanto oculto.
+    void visibilityChanged() override
+    {
+        if (isShowing())
+            refreshAll();
+    }
+
     void timerCallback() override
     {
         const bool showing = isShowing();
@@ -304,6 +331,11 @@ public:
 
         if (! showing)
             return;
+
+        // Cobre também o caso em que o mixer já nasce visível/sendo exibido sem
+        // visibilityChanged() (ex.: janela aparece com a aba Mixer ativa).
+        if (mixerRefreshPending)
+            refreshAll();
 
         // Badges de latência dos plugins (~3 Hz): o slot pode ficar pronto
         // depois do refresh do Session; ler getLatencySamples é barato.
@@ -355,6 +387,7 @@ private:
     int activeTab = 0;
     int uiTick = 0;
     int lastInspectorSelected = -1;
+    bool mixerRefreshPending = true;   // atualização adiada enquanto a aba Mixer está oculta
     juce::String pendingIp;
 
     MixerTopBar topBar;

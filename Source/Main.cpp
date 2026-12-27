@@ -5243,6 +5243,31 @@ private:
         resized();
     }
 
+    // Animação do playhead a ~30 fps (independente da timer principal de 100 ms).
+    // Roda só durante play/gravação e só chama setPlayhead — que agora repinta
+    // apenas a régua (waveform só quando rola/muda de região), então é barato na
+    // thread de mensagens. Cadeia auto-gerenciada via callAfterDelay + SafePointer:
+    // para sozinha quando o play termina (playheadAnimActive=false) e nunca
+    // dispara duas em cima (guarda playheadAnimActive).
+    void schedulePlayheadAnim()
+    {
+        juce::Timer::callAfterDelay (33, [safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe == nullptr)
+                return;
+
+            if (safe->player.isPlaying() || safe->recorder.isRecording())
+            {
+                safe->arrange.setPlayhead (safe->player.getPositionSeconds());
+                safe->schedulePlayheadAnim();   // continua enquanto tocar
+            }
+            else
+            {
+                safe->playheadAnimActive = false;
+            }
+        });
+    }
+
     //==========================================================================
     void timerCallback() override
     {
@@ -5377,6 +5402,17 @@ private:
 
         atualizarTimelineSeMudou();
         arrange.setPlayhead (pos);   // cabeça de reprodução
+
+        // Animação suave do playhead (~30 fps) durante play/gravação: a timer
+        // principal é 100 ms (10 Hz) e deixa a cabeça "engasgada". O setPlayhead
+        // agora é leve (repinta só a régua — waveform só quando rola/muda de
+        // região), então um timer dedicado anima suave sem pesar na thread de
+        // mensagens. Auto-gerenciado: parte no play, para sozinho ao parar.
+        if ((player.isPlaying() || recorder.isRecording()) && ! playheadAnimActive)
+        {
+            playheadAnimActive = true;
+            schedulePlayheadAnim();
+        }
 
         if (! posSlider.isMouseButtonDown())
             posSlider.setValue (len > 0.0 ? pos / len : 0.0, dontSendNotification);
@@ -5832,6 +5868,7 @@ private:
     // e exibidos junto à latência na barra de status.
     double lastCpuSeconds = -1.0;
     juce::uint32 lastCpuSampleMs = 0;
+    bool playheadAnimActive = false;   // cadeia de animação ~30 fps do playhead ativa?
     String cachedCpuMemText;
     String lastCpuMemText;          // rodapé direito (só setText se mudou)
     String lastStatusText;          // evita setText repetido (repaint desnecessário)

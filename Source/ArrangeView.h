@@ -1115,6 +1115,17 @@ public:
     static constexpr double zoomStep = 1.15;   // zoom mais suave (botões e roda)
     double pixelsPerSecond = 16.0;
     double playheadSec = 0.0;
+
+    // Guard de assinatura do changeListenerCallback: pula o rebuild de
+    // cabeçalhos/compassos quando NADA que a ArrangeView desenha mudou (ex.:
+    // updates OSC de canais do mixer durante o play, que disparam
+    // sendChangeMessage mas não tocam em tracks/tempo). Sem isso, o rebuild
+    // pesado (3000+ compassos) a cada update saturava a thread de mensagens
+    // e a área das tracks travava.
+    juce::uint64 lastArrangeSig = 0;
+    bool haveArrangeSig = false;
+    juce::uint64 arrangeSignature() const;
+
     int selectedTrack = 0;
     int selectedClip = -1;
     std::set<int> selectedClips;   // multi-seleção de clipes/pedaços
@@ -2503,8 +2514,89 @@ inline void ArrangeView::refreshFromSession()
     headerCanvas.repaint();
 }
 
+// Assinatura (hash FNV-1a) de tudo que a ArrangeView desenha via
+// changeListenerCallback: cabeçalhos das faixas + grade de compassos. Estável
+// durante o play (o OSC mexe em canais do mixer, não em tracks/tempo); muda em
+// qualquer edição real de faixa ou de tempo.
+inline juce::uint64 ArrangeView::arrangeSignature() const
+{
+    juce::uint64 sig = 1469598103934665603ull;
+
+    auto mix = [&sig] (juce::uint64 v)
+    {
+        sig ^= v + 0x9e3779b97f4a7c15ull + (sig << 6) + (sig >> 2);
+    };
+
+    auto mixD = [&mix] (double v)
+    {
+        mix ((juce::uint64) (juce::int64) std::llround (v * 1000.0));   // precisão 1/1000
+    };
+
+    mix ((juce::uint64) session.trackDefs.size());
+
+    for (const auto& d : session.trackDefs)
+    {
+        mix ((juce::uint64) (juce::uint32) d.name.hashCode());
+        mix (d.armed ? 1ull : 0ull);
+        mix (d.muted ? 1ull : 0ull);
+        mix (d.solo ? 1ull : 0ull);
+        mix (d.isFolder ? 1ull : 0ull);
+        mix (d.folderCollapsed ? 1ull : 0ull);
+        mix ((juce::uint64) d.folderId);
+        mix ((juce::uint64) d.inputChannel);
+        mix ((juce::uint64) d.outputChannel);
+        mix (d.isMetronome ? 1ull : 0ull);
+        mix (d.inputMetronome ? 1ull : 0ull);
+        mix (d.isMidi ? 1ull : 0ull);
+        mixD (d.volumeDb);
+        mix ((juce::uint64) (juce::uint32) d.takeFile.getFullPathName().hashCode());
+        mix ((juce::uint64) d.midiOutput * 17ull + (juce::uint64) d.midiChannel);
+        mix ((juce::uint64) d.midiInputChannel * 19ull + (d.midiThru ? 1ull : 0ull));
+        mix (d.midiInputAllSources ? 1ull : 0ull);
+        mix ((juce::uint64) d.midiOutputId.hashCode());
+        mix ((juce::uint64) d.midiInputId.hashCode());
+        mix ((juce::uint64) d.midiSendMessages.size());
+        mix ((juce::uint64) d.sceneTriggers.size());
+
+        for (const auto& trig : d.sceneTriggers)
+        {
+            mixD (trig.timeSec);
+            mix ((juce::uint64) trig.scene);
+        }
+    }
+
+    mix ((juce::uint64) data.tempoMap.size());
+    mixD (data.bpm);
+    mix ((juce::uint64) data.numerator * 131ull + (juce::uint64) data.denominator);
+
+    for (const auto& p : data.tempoMap)
+    {
+        mixD (p.timeSec);
+        mixD (p.bpm);
+        mix ((juce::uint64) p.numerator * 31ull + (juce::uint64) p.denominator);
+    }
+
+    // totalSeconds()/rebuildBars() dependem da duração dos clipes+regiões.
+    mixD (data.lengthSeconds());
+
+    return sig;
+}
+
 inline void ArrangeView::changeListenerCallback (juce::ChangeBroadcaster*)
 {
+    // Só reconstrói se algo que ESTA view desenha mudou (faixas ou tempo).
+    // Durante o play, updates OSC dos canais do mixer disparam sendChangeMessage
+    // com frequência, mas não tocam em tracks/tempo — rebuildar cabeçalhos e a
+    // grade de ~3000 compassos a cada um deles saturava a thread de mensagens e
+    // a área das tracks travava. A assinatura pula o rebuild quando nada mudou.
+    const juce::uint64 sig = arrangeSignature();
+
+    if (haveArrangeSig && sig == lastArrangeSig)
+        return;
+
+    haveArrangeSig = true;
+    lastArrangeSig = sig;
+
     if (session.trackDefs.size() != widgets.size())
         rebuildHeaders();
     else
@@ -4106,11 +4198,14 @@ inline int ArrangeView::trackAtY (int y) const
 //==============================================================================
 inline void ArrangeView::setPlayhead (double sec)
 {
+    const double oldSec = playheadSec;
     const bool moved = std::abs (sec - playheadSec) > 1.0e-9;
     playheadSec = juce::jmax (0.0, sec);
 
     // Mantém o playhead visível durante a reprodução, sem impedir a rolagem
     // manual quando a posição não mudou.
+    bool scrolled = false;
+
     if (moved)
     {
         const double x = xForSec (playheadSec);
@@ -4118,15 +4213,39 @@ inline void ArrangeView::setPlayhead (double sec)
         const int vw = timelineViewport.getViewWidth();
 
         if (x > vx + vw - 40)
+        {
             timelineViewport.setViewPosition (juce::jmax (0, (int) x - 100), timelineViewport.getViewPositionY());
+            scrolled = true;
+        }
         else if (x < vx)
+        {
             timelineViewport.setViewPosition (juce::jmax (0, (int) x - 40), timelineViewport.getViewPositionY());
+            scrolled = true;
+        }
     }
 
-    regionSidebar.setCurrentRegion (regionIndexAtSec (playheadSec));
+    const int reg = regionIndexAtSec (playheadSec);
+    regionSidebar.setCurrentRegion (reg);   // early-return se a região não mudou
 
-    rulerCanvas.repaint();
-    timelineCanvas.repaint();
+    // O playhead também aparece como linha vertical na timeline (tracks), então
+    // durante o play a régua E uma faixa estreita da timeline precisam redesenhar.
+    // Repintar a timeline INTEIRA a cada tick (clipes + waveforms) é caro e
+    // saturava a thread de mensagens (engasgo). Quando ela rola, muda a região
+    // corrente ou está gravando ao vivo, repinta tudo; caso contrário repinta
+    // só as faixas de ~9 px em volta da posição antiga e da nova do playhead.
+    rulerCanvas.repaint ();
+
+    if (scrolled || reg != regionIndexAtSec (oldSec) || liveRecording)
+    {
+        timelineCanvas.repaint ();
+    }
+    else if (moved)
+    {
+        const int h = timelineCanvas.getHeight();
+
+        for (const double sx : { oldSec, playheadSec })
+            timelineCanvas.repaint ((int) xForSec (sx) - 4, 0, 9, h);
+    }
 }
 
 inline void ArrangeView::setZoom (double pps)
@@ -5248,10 +5367,25 @@ inline void ArrangeView::paintTimeline (juce::Graphics& g)
                     (void) clipTrackSel;
                     g.setColour (base.brighter (1.3f).withAlpha (0.95f));
 
-                    thumb->drawChannels (g, wave,
-                                         c.offsetSec,
-                                         c.offsetSec + juce::jmax (0.01, c.lengthSec * c.playRate),
-                                         0.85f);
+                    // Em repaint parcial (faixa estreita do playhead) desenha só a
+                    // parte visível da waveform: o drawChannels percorre a largura
+                    // da área recebida e mapeia o tempo nela, então recortamos a
+                    // área pelo clip do Graphics e ajustamos offset/duração na
+                    // mesma proporção.
+                    const auto fullWave = wave;
+                    const auto visibleWave = fullWave.getIntersection (g.getClipBounds());
+                    const double span = juce::jmax (0.01, c.lengthSec * c.playRate);
+
+                    if (! visibleWave.isEmpty() && fullWave.getWidth() > 0)
+                    {
+                        const double f0 = (double) (visibleWave.getX() - fullWave.getX()) / (double) fullWave.getWidth();
+                        const double f1 = (double) (visibleWave.getRight() - fullWave.getX()) / (double) fullWave.getWidth();
+
+                        thumb->drawChannels (g, visibleWave,
+                                             c.offsetSec + span * f0,
+                                             c.offsetSec + span * f1,
+                                             0.85f);
+                    }
                 }
             }
         }
