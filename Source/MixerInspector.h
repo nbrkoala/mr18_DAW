@@ -8,6 +8,7 @@
 #include "GatePresets.h"
 #include "CompPresets.h"
 #include "EqPresets.h"
+#include "AutoEqModel.h"   // autoEqModeStore(): seletor PEQ|GEQ|TEQ sincronizado com o AutoEQ
 
 #include <array>
 #include <cmath>
@@ -1141,8 +1142,9 @@ public:
         g.setColour (MixerTheme::focus);
         g.drawText (channelLabel(), headerRight, juce::Justification::centredRight, false);
 
-        // rótulos/cores das bandas do EQ (mesmas cores dos marcadores do gráfico)
-        if (activeTab == tabEq)
+        // rótulos/cores das bandas do EQ (mesmas cores dos marcadores do gráfico);
+        // no alvo MASTER (saída física) não há bandas de entrada para rotular.
+        if (activeTab == tabEq && ! masterTarget)
         {
             static const char* bandLabels[4] = { "LOW", "LOMID", "HIMID", "HIGH" };
 
@@ -1227,7 +1229,8 @@ private:
         tabEnabled[(size_t) tabPreamp] = ! masterTarget && target < 16;
         tabEnabled[(size_t) tabGate] = ! masterTarget;
         tabEnabled[(size_t) tabComp] = ! masterTarget;
-        tabEnabled[(size_t) tabEq] = ! masterTarget;
+        // EQ disponível para saída física (MASTER): seletor PEQ|GEQ|TEQ + nota.
+        tabEnabled[(size_t) tabEq] = true;
         tabEnabled[(size_t) tabBuses] = true;
 
         if (! tabEnabled[(size_t) activeTab])
@@ -1515,6 +1518,37 @@ private:
         eqPresetButton.onClick = [this] { showEqPresets(); };
         addChildComponent (eqPresetButton);
 
+        // Seletor compacto PEQ | GEQ | TEQ do painel de EQ das SAÍDAS FÍSICAS
+        // (alvo MASTER = Main LR; os Bus 1–6 são cobertos pela Etapa 1 do
+        // AutoEQ). Sincronizado com autoEqModeStore(). A MR18 não expõe EQ de
+        // saída por OSC confirmado — este seletor registra a escolha e o
+        // AutoEQ usa fallback manual para aplicá-la (nenhum endereço inventado).
+        outEqModeBox.addItemList ({ "PEQ", "GEQ", "TEQ" }, 1);
+        outEqModeBox.setColour (juce::ComboBox::backgroundColourId, MixerTheme::well);
+        outEqModeBox.setColour (juce::ComboBox::textColourId, MixerTheme::textPrimary);
+        outEqModeBox.setColour (juce::ComboBox::outlineColourId, MixerTheme::borderSubtle);
+        outEqModeBox.setColour (juce::ComboBox::arrowColourId, MixerTheme::textSecondary);
+        outEqModeBox.setColour (juce::PopupMenu::backgroundColourId, MixerTheme::panel);
+        outEqModeBox.setColour (juce::PopupMenu::textColourId, MixerTheme::textPrimary);
+        outEqModeBox.setColour (juce::PopupMenu::highlightedBackgroundColourId, MixerTheme::focus.withAlpha (0.35f));
+        outEqModeBox.setTooltip (juce::String::fromUTF8 (
+            "Tipo de EQ da saída física (Main LR). Sincronizado com a Etapa 1 do AutoEQ "
+            "(menu do app). A comutação não é exposta pela MR18 via OSC: use o fallback "
+            "manual do AutoEQ para aplicar na mesa."));
+        outEqModeBox.onChange = [this]
+        {
+            autoEqModeStore().setModeFor (-1, (AutoEqMode) (outEqModeBox.getSelectedId() - 1));
+        };
+        addChildComponent (outEqModeBox);
+
+        outEqNoteLabel.setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        outEqNoteLabel.setFont (MixerTheme::monoFont (9.5f, false));
+        outEqNoteLabel.setText (juce::String::fromUTF8 (
+            "EQ de saída não exposto via OSC — correção via AutoEQ (fallback manual)"),
+            juce::dontSendNotification);
+        outEqNoteLabel.setJustificationType (juce::Justification::centredLeft);
+        addChildComponent (outEqNoteLabel);
+
         eqGraph.onBandDragged = [this] (int band, double freq, double gain)
         {
             applyParam (eqParam (band, eqFreq), freq);
@@ -1566,6 +1600,13 @@ private:
         r.removeFromBottom (4);
 
         auto top = r.removeFromTop (22);
+        const auto eqTopRow = top;   // linha original: recebe o seletor de saída (MASTER)
+
+        // Seletor compacto PEQ | GEQ | TEQ da saída física (alvo MASTER = Main LR):
+        // fica na mesma linha dos botões EQ/RESET, à esquerda.
+        outEqModeBox.setBounds (eqTopRow.getX (), eqTopRow.getY (), 110, eqTopRow.getHeight ());
+        outEqNoteLabel.setBounds (r.getX (), r.getY () + 2, juce::jmin (560, r.getWidth ()), 18);
+
         eqOnToggle.setBounds (top.removeFromLeft (60).reduced (0, 1));
         top.removeFromLeft (4);
         eqResetButton.setBounds (top.removeFromLeft (56).reduced (0, 1));
@@ -1739,22 +1780,30 @@ private:
 
         for (auto* c : gateUnavailable) c->setVisible (activeTab == tabGate);
         for (auto* c : compUnavailable) c->setVisible (activeTab == tabComp);
-        for (auto* c : eqUnavailable) c->setVisible (activeTab == tabEq);
         for (auto* c : busUnavailable) c->setVisible (activeTab == tabBuses);
 
-        eqOnToggle.setVisible (activeTab == tabEq);
-        eqResetButton.setVisible (activeTab == tabEq);
-        eqRtaButton.setVisible (activeTab == tabEq);
-        eqPresetButton.setVisible (activeTab == tabEq);
-        eqGraph.setVisible (activeTab == tabEq);
-        lcSlider.setVisible (activeTab == tabEq);
+        // Alvo MASTER (saída física): só o seletor PEQ|GEQ|TEQ + nota; os
+        // controles de 4 bandas valem apenas para canais de entrada.
+        const bool eqForMaster = (activeTab == tabEq && masterTarget);
+        const bool eqForChannel = (activeTab == tabEq && ! masterTarget);
+
+        eqOnToggle.setVisible (eqForChannel);
+        eqResetButton.setVisible (eqForChannel);
+        eqRtaButton.setVisible (eqForChannel);
+        eqPresetButton.setVisible (eqForChannel);
+        eqGraph.setVisible (eqForChannel);
+        lcSlider.setVisible (eqForChannel);
+        outEqModeBox.setVisible (eqForMaster);
+        outEqNoteLabel.setVisible (eqForMaster);
+
+        for (auto* c : eqUnavailable) c->setVisible (eqForChannel);
 
         for (int b = 0; b < 4; ++b)
         {
-            eqTypeBox[(size_t) b].setVisible (activeTab == tabEq);
-            eqFreqSlider[(size_t) b].setVisible (activeTab == tabEq);
-            eqGainSlider[(size_t) b].setVisible (activeTab == tabEq);
-            eqQSlider[(size_t) b].setVisible (activeTab == tabEq);
+            eqTypeBox[(size_t) b].setVisible (eqForChannel);
+            eqFreqSlider[(size_t) b].setVisible (eqForChannel);
+            eqGainSlider[(size_t) b].setVisible (eqForChannel);
+            eqQSlider[(size_t) b].setVisible (eqForChannel);
         }
 
         for (int i = 0; i < numSendColumns; ++i)
@@ -1799,6 +1848,11 @@ private:
     {
         masterColumn.setCaption ("MASTER", "L-R");
         masterColumn.setInfo (osc.getMainFader(), ! osc.isMainMuted());
+
+        // Sincroniza o seletor PEQ|GEQ|TEQ com o store do AutoEQ (Main LR).
+        outEqModeBox.setSelectedId ((int) autoEqModeStore().modeFor (-1) + 1,
+                                    juce::dontSendNotification);
+
         refreshBusRows();
     }
 
@@ -2089,6 +2143,8 @@ private:
     // EQ
     InspectorToggle eqOnToggle;
     MixerButton eqResetButton { "RESET" }, eqRtaButton { "RTA" }, eqPresetButton { "PRESETS" };
+    juce::ComboBox outEqModeBox;      // PEQ | GEQ | TEQ da saída física (MASTER)
+    juce::Label outEqNoteLabel;       // nota: EQ de saída não exposto via OSC
     InspectorMiniSlider lcSlider;
     EqResponseGraph eqGraph;
     std::array<juce::ComboBox, 4> eqTypeBox;

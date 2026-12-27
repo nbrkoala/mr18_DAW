@@ -93,7 +93,15 @@ target_sources(MR18Daw PRIVATE
     Source/MidiCcCurveEditor.h
     Source/TimelinePanel.h
     Source/TimelineSource.h
-    Source/ArrangeView.h)
+    Source/ArrangeView.h
+    Source/AutoEqModel.h
+    Source/AutoEqModel.cpp
+    Source/PinkNoise.h
+    Source/PinkNoise.cpp
+    Source/AutoEqEngine.h
+    Source/AutoEqEngine.cpp
+    Source/AutoEqWindow.h
+    Source/AutoEqWindow.cpp)
 
 if (APPLE)
     target_sources(MR18Daw PRIVATE Source/MacAlias.mm Source/MacStatusItem.mm Source/LocalStems.cpp)
@@ -293,4 +301,9 @@ if (MR18_BUILD_TESTS)
     target_include_directories(WindowWiringTests PRIVATE Source)
     target_link_libraries(WindowWiringTests PRIVATE juce::juce_gui_basics)
     add_test(NAME WindowWiringTests COMMAND WindowWiringTests)
+
+    add_executable(AutoEqTests tests/AutoEqTests.cpp Source/AutoEqModel.cpp Source/PinkNoise.cpp Source/AutoEqEngine.cpp)
+    target_include_directories(AutoEqTests PRIVATE Source third_party/pocketfft)
+    target_link_libraries(AutoEqTests PRIVATE juce::juce_core juce::juce_events)
+    add_test(NAME AutoEqTests COMMAND AutoEqTests)
 endif()

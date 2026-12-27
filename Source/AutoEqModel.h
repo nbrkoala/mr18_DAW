@@ -1,0 +1,192 @@
+#pragma once
+
+#include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>   // ChangeBroadcaster
+#include "XAirParams.h"                // kNumChannels
+#include <array>
+#include <vector>
+
+// Frequências centrais padrão das 31 bandas de 1/3 de oitava (25 Hz .. 20 kHz).
+extern const double kGeqFreqs[31];
+
+// ============================================================================
+// Modelo puro do AutoEQ: saídas físicas, grupos, HPF/LPF, modo PEQ/GEQ/TEQ,
+// 31 ganhos GEQ, canal RTA, ativo/inativo. Sem GUI, sem OSC, sem socket.
+// Tudo determinístico e testável.
+// ============================================================================
+
+struct AutoEqOutput
+{
+    juce::String name;       // ex.: "Main LR", "Bus 1", "Bus 2"...
+    bool physical = true;    // sempre true (apenas saídas físicas reais)
+    int busIndex = -1;       // -1 = Main LR, 0..5 = Bus 1..6
+    bool enabled = true;     // saída na fila de medição
+
+    enum class Group { Sub, Grave, Medio, Agudo, FullRange };
+    Group group = Group::FullRange;
+
+    bool hpfOn = false;
+    double hpfFreq = 80.0;
+    bool lpfOn = false;
+    double lpfFreq = 16000.0;
+
+    // 31 ganhos GEQ (bandas padrão de 1/3 de oitava, 25 Hz .. 20 kHz).
+    std::array<double, 31> geqGains {};   // todos 0.0 por padrão
+};
+
+enum class AutoEqMode { PEQ, GEQ, TEQ };
+
+// ============================================================================
+// Store global do modo de EQ por saída física, sincronizado entre o painel de
+// EQ do mixer (seletor PEQ | GEQ | TEQ) e a Etapa 1 do AutoEQ.
+// Chave: busIndex (-1 = Main LR, 0..5 = Bus 1..6). Padrão: GEQ.
+// ============================================================================
+class AutoEqModeStore : public juce::ChangeBroadcaster
+{
+public:
+    static constexpr int kNumOutputs = 7;   // Main LR + Bus 1..6
+
+    AutoEqModeStore();   // padrão: GEQ em todas as saídas
+
+    AutoEqMode modeFor (int busIndex) const;
+    void setModeFor (int busIndex, AutoEqMode m);
+
+private:
+    std::array<AutoEqMode, kNumOutputs> modes_;
+};
+
+// Singleton do store (compartilhado entre inspector e AutoEqWindow).
+AutoEqModeStore& autoEqModeStore();
+
+// Rótulo do papel de um grupo (Sub/Grave/Médio/Agudo/Full Range).
+juce::String autoEqGroupLabel (AutoEqOutput::Group g);
+
+// ============================================================================
+// Menu da aplicação (macOS): itens extras registrados pelo app, na ordem.
+// O JUCE entrega esses itens abaixo de "Configurações" e acima de "Services"
+// (createStandardAppMenu: extras → separador → Services → Hide/Quit).
+// IDs: 104 = Configurações (existente), 169 = AutoEQ (novo; não colide com
+// os IDs 100..168 já usados nos menus Arquivo/Editar/Track/Plugin/Ajuda).
+// ============================================================================
+namespace AutoEqMenu
+{
+    constexpr int kIdSettings = 104;
+    constexpr int kIdAutoEq   = 169;
+
+    // Ordem dos itens extras (testável sem GUI).
+    inline juce::StringArray itemOrder()
+    {
+        return { juce::String::fromUTF8 ("Configurações"),
+                 juce::String::fromUTF8 ("AutoEQ") };
+    }
+}
+
+// ============================================================================
+// Fallback manual (diálogo de 3 botões). A MR18 não expõe comutação
+// PEQ|GEQ|TEQ nem EQ de saída por OSC confirmado: o app pede a troca manual.
+// Mapeia o índice do botão (AlertWindow: 1..3) para a ação.
+// ============================================================================
+enum class AutoEqFallbackAction { Cancel, Proceed, UseNativePeq };
+
+inline AutoEqFallbackAction autoEqFallbackAction (int buttonIndex)
+{
+    switch (buttonIndex)
+    {
+        case 1:  return AutoEqFallbackAction::Proceed;        // "Já mudei — Prosseguir"
+        case 2:  return AutoEqFallbackAction::UseNativePeq;   // "Usar PEQ nativo"
+        default: return AutoEqFallbackAction::Cancel;         // "Cancelar" (3 ou inválido)
+    }
+}
+
+// ============================================================================
+// Snapshot de mix/on dos canais físicos para o restore seguro ao fechar.
+// Regra: ao restaurar, o canal RTA NÃO é reativado (permanece mutado).
+// ============================================================================
+struct AutoEqMixSnapshot
+{
+    std::array<bool, kNumChannels> mixOn {};
+    int rtaChannel = 16;
+};
+
+inline AutoEqMixSnapshot autoEqCaptureMixOn (const std::array<bool, kNumChannels>& mixOn, int rtaChannel)
+{
+    AutoEqMixSnapshot s;
+    s.mixOn = mixOn;
+    s.rtaChannel = rtaChannel;
+    return s;
+}
+
+// Restaura mix/on de todos os canais físicos EXCETO o canal RTA.
+inline std::array<bool, kNumChannels> autoEqRestoreMixOnExcludingRta (const AutoEqMixSnapshot& snap)
+{
+    auto out = snap.mixOn;
+
+    if (snap.rtaChannel >= 0 && snap.rtaChannel < kNumChannels)
+        out[(size_t) snap.rtaChannel] = false;   // RTA permanece mutado
+
+    return out;
+}
+
+// Snapshot isolado de EQ de uma saída (para restaurar ao fechar).
+struct AutoEqEqSnapshot
+{
+    juce::String outputName;
+    int busIndex = -1;
+    bool eqOn = false;
+    std::array<double, 31> geqGains {};   // 31 bandas GEQ
+};
+
+// ============================================================================
+// Modelo do AutoEQ. ChangeBroadcaster para a janela reagir a mudanças.
+// ============================================================================
+
+class AutoEqModel : public juce::ChangeBroadcaster
+{
+public:
+    AutoEqModel();
+
+    // ---------- Saídas físicas ----------
+    int numOutputs() const { return (int) outputs_.size(); }
+    const AutoEqOutput& output (int i) const { return outputs_.getReference (juce::jlimit (0, (int) outputs_.size() - 1, i)); }
+    AutoEqOutput& outputRef (int i) { return outputs_.getReference (juce::jlimit (0, (int) outputs_.size() - 1, i)); }
+
+    // Índice da saída pelo busIndex (-1 = Main LR, 0..5 = Bus 1..6). -1 se não encontrado.
+    int indexOfBus (int busIndex) const;
+
+    // ---------- Canal RTA ----------
+    int rtaChannel() const { return rtaChannel_; }
+    void setRtaChannel (int ch);
+
+    // ---------- Modo ----------
+    AutoEqMode mode() const { return mode_; }
+    void setMode (AutoEqMode m);
+
+    // ---------- Ativo / medição ----------
+    bool active() const { return active_; }
+    void setActive (bool active);
+
+    // ---------- Fila multi-saída ----------
+    // Saídas na ordem da fila de medição (índices em outputs).
+    const juce::Array<int>& queue() const { return queue_; }
+    bool inQueue (int outputIndex) const;
+    void addToQueue (int outputIndex);
+    void removeFromQueue (int outputIndex);
+    void clearQueue();
+
+    // ---------- 31 bandas GEQ ----------
+    double geqGain (int band) const;
+    void setGeqGain (int band, double gainDb);
+
+    // ---------- Snapshot / restore ----------
+    AutoEqEqSnapshot snapshotEq (int outputIndex) const;
+    void restoreEq (int outputIndex, const AutoEqEqSnapshot& snap);
+
+private:
+    juce::Array<AutoEqOutput> outputs_;
+    int rtaChannel_ = 16;   // canal 17 (aux estéreo / candidato a RTA) por padrão
+    AutoEqMode mode_ = AutoEqMode::GEQ;
+    bool active_ = false;
+    juce::Array<int> queue_;   // índices de outputs_ na ordem da fila
+
+    void rebuildQueue();
+};

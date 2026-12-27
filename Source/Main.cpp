@@ -60,6 +60,7 @@
 #include "ShortcutsWindow.h"
 #include "RemoteConnectWindow.h"
 #include "CleanFolderWindow.h"
+#include "AutoEqWindow.h"
 
 #if JUCE_MAC
  #include <mach/mach_init.h>
@@ -3218,6 +3219,7 @@ public:
     void finalizeQuitWithoutSaving()
     {
         quitRequested = false;
+        AutoEqWindow::closeInstance();   // shutdown seguro: desliga ruído rosa e restaura snapshot
         stopRemoteShow();
         discardAutosave();   // usuário decidiu (salvar ou não): não perguntar de novo ao reabrir
         saveSessionOnExit();
@@ -3271,6 +3273,8 @@ public:
         if (auto* type = deviceManager.getCurrentDeviceTypeObject())
             type->removeListener (this);
 
+        player.setPinkNoise (nullptr);   // nunca deixa ponteiro pendente no Player
+        AutoEqWindow::closeInstance();   // garante shutdown seguro do AutoEQ ao destruir o MainComponent
         session.removeChangeListener (this);
         deviceManager.removeChangeListener (this);
         deviceManager.removeAudioCallback (&player);
@@ -4652,6 +4656,156 @@ private:
 
         settingsDialog = opts.launchAsync();
         settingsDialogOpen = true;
+    }
+
+    // AutoEQ (MR18 DAW -> AutoEQ): janela não-modal, redimensionável, singleton.
+    // O ruído rosa é injetado no Player (thread de áudio) via attach/detach.
+    void showAutoEqWindow()
+    {
+        auto* win = AutoEqWindow::getInstance();
+
+        if (win == nullptr)
+            return;
+
+        win->onPinkNoiseAttached = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                   (PinkNoiseGenerator& noise)
+        {
+            if (safe != nullptr)
+                safe->player.setPinkNoise (&noise);
+        };
+
+        win->onPinkNoiseDetached = [safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe != nullptr)
+                safe->player.setPinkNoise (nullptr);
+        };
+
+        win->onPrepare = [safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe != nullptr)
+                safe->prepareAutoEq();
+        };
+
+        win->onShutdownRestore = [safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe != nullptr)
+                safe->restoreAutoEqSnapshot();
+        };
+
+        // Captura do canal RTA: Player::copyRtaSamples lê só atomics do ring
+        // buffer (seguro na message thread; nada de lock/I/O na thread de áudio).
+        win->onFetchRtaSamples = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                 (float* dest, int n) -> int
+        {
+            if (safe == nullptr || dest == nullptr || n <= 0)
+                return 0;
+
+            safe->player.copyRtaSamples (safe->autoEqRtaChannel, dest, n);
+            return n;
+        };
+
+        win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)
+        win->toFront (true);
+    }
+
+    // ---- AutoEQ: snapshot / preparação / restore (somente OSC já existente) ----
+    // Snapshot ANTES de preparar: mix/on dos 16 canais físicos, parâmetros do
+    // canal RTA (EQ/HPF/+48V/Gate/Comp) e snapshot isolado de EQ por saída.
+    bool autoEqSnapshotTaken = false;
+    std::array<bool, kNumChannels> autoEqMixOnSnapshot {};
+    std::array<double, kNumParams> autoEqRtaParams {};
+    int autoEqRtaChannel = 16;
+
+    void takeAutoEqSnapshot()
+    {
+        if (autoEqSnapshotTaken)
+            return;
+
+        autoEqSnapshotTaken = true;
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            autoEqMixOnSnapshot[(size_t) ch] = ! session[ch].muted;
+
+        if (auto* win = AutoEqWindow::getInstance())
+        {
+            autoEqRtaChannel = win->getRtaChannel();
+
+            if (autoEqRtaChannel >= 0 && autoEqRtaChannel < kNumChannels)
+                autoEqRtaParams = session[autoEqRtaChannel].p;
+        }
+    }
+
+    // Preparação: mute de todos os canais físicos; EQ/HPF do canal RTA off;
+    // +48V on (apenas canais com pré, < 16). Aviso visível ao usuário.
+    void prepareAutoEq()
+    {
+        takeAutoEqSnapshot();
+
+        for (int ch = 0; ch < 16; ++ch)
+        {
+            session[ch].muted = true;
+            osc.sendMute (ch, true);
+        }
+
+        const int rta = autoEqRtaChannel;
+
+        if (rta >= 0 && rta < kNumChannels)
+        {
+            session[rta].p[(size_t) pEqOn] = 0.0;
+            session[rta].p[(size_t) pLcOn] = 0.0;
+            osc.sendParam (rta, pEqOn, 0.0);    // /ch/NN/eq/on
+            osc.sendParam (rta, pLcOn, 0.0);    // /ch/NN/preamp/hpon
+
+            if (rta < 16)
+            {
+                session[rta].p[(size_t) pPhantom] = 1.0;
+                osc.sendParam (rta, pPhantom, 1.0);   // /headamp/NN/phantom
+            }
+        }
+
+        session.sendChangeMessage();
+
+        setAlert (TRANS ("AutoEQ: canais físicos mutados, EQ/HPF do canal RTA desligados "
+                         "e +48V ativado. Verifique o microfone de medição."),
+                  Colour (0xff7a5a1f), 6000);
+    }
+
+    // Restore seguro ao fechar/quitar: mix/on de volta aos canais físicos,
+    // EXCLUINDO o canal RTA (permanece mutado por padrão); parâmetros do RTA
+    // (EQ/HPF/+48V/Gate/Comp) restaurados ao estado capturado.
+    void restoreAutoEqSnapshot()
+    {
+        if (! autoEqSnapshotTaken)
+            return;
+
+        autoEqSnapshotTaken = false;
+
+        const auto snap = autoEqCaptureMixOn (autoEqMixOnSnapshot, autoEqRtaChannel);
+        const auto restored = autoEqRestoreMixOnExcludingRta (snap);
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            const bool wantMuted = ! restored[(size_t) ch];
+
+            if (session[ch].muted != wantMuted)
+            {
+                session[ch].muted = wantMuted;
+                osc.sendMute (ch, wantMuted);
+            }
+        }
+
+        // Restaura EQ/HPF/+48V/Gate/Comp do canal RTA.
+        const int rta = autoEqRtaChannel;
+
+        if (rta >= 0 && rta < kNumChannels)
+        {
+            session[rta].p = autoEqRtaParams;
+
+            for (int id = 0; id < kNumParams; ++id)
+                osc.sendParam (rta, id, autoEqRtaParams[(size_t) id]);
+        }
+
+        session.sendChangeMessage();
     }
 
     //==========================================================================
@@ -12855,7 +13009,12 @@ private:
         static juce::PopupMenu appMenuExtras()
         {
             juce::PopupMenu m;
-            m.addItem (104, juce::String::fromUTF8 ("Configurações"));   // abre as Configurações
+            // Ordem: Configurações (104) → AutoEQ (169). O JUCE insere o
+            // separador + Services logo depois (abaixo de Configurações,
+            // acima de Services, conforme o macOS espera).
+            const auto items = AutoEqMenu::itemOrder();
+            m.addItem (AutoEqMenu::kIdSettings, items[0]);   // abre as Configurações
+            m.addItem (AutoEqMenu::kIdAutoEq,   items[1]);   // AutoEQ
             return m;
         }
 
@@ -12974,6 +13133,13 @@ private:
             }
             else if (topIndex == 4)   // Ajuda: atalhos (lista atual + personalização)
             {
+#if ! JUCE_MAC
+                // Equivalente funcional no desktop: no macOS o AutoEQ vive no
+                // menu da aplicação (appMenuExtras); nos demais o MenuBarModel
+                // é a barra de menus visível do app.
+                m.addItem (AutoEqMenu::kIdAutoEq, AutoEqMenu::itemOrder()[1]);
+                m.addSeparator();
+#endif
                 juce::PopupMenu atalhos;
 
                 for (const auto& d : owner.shortcutDefs)
@@ -13027,7 +13193,8 @@ private:
             case 101: escolherProjeto(); break;                    // abrir
             case 102: salvarProjeto(); break;                      // salvar: sobrescreve o projeto aberto
             case 103: salvarProjetoComo(); break;                  // salvar como...: escolhe pasta + copia arquivos
-            case 104: showSettingsDialog(); break;                  // Configurações (popup flutuante)
+            case 104: showSettingsDialog(); break;                          // Configurações (popup flutuante)
+            case AutoEqMenu::kIdAutoEq: showAutoEqWindow(); break;          // AutoEQ (janela não-modal, singleton)
             case 105: showProjectInfoDialog(); break;               // Informações do projeto (metadados)
             case 109: juce::JUCEApplication::getInstance()->systemRequestedQuit(); break;   // encerrar
             case 140: showCleanFolderDialog(); break;                   // MR18 DAW -> Limpar Pasta

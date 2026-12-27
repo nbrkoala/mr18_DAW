@@ -9,6 +9,7 @@
 #include "MidiRouter.h"
 #include "PluginScenes.h"
 #include "LatencyTools.h"
+#include "PinkNoise.h"
 #include <map>
 
 // Janela que mostra a interface original de um plugin.
@@ -1736,7 +1737,10 @@ public:
         const SpinLock::ScopedTryLockType sl (lock);
 
         if (! sl.isLocked() || numSamples > maxBlock)
+        {
+            injectPinkNoise (outputChannelData, numOutputChannels, numSamples);
             return;
+        }
 
         // ---- TESTE DE LOOPBACK: captura a entrada crua e injeta o sinal na saída ----
         int loopbackBlockPos = -1;
@@ -1921,6 +1925,7 @@ public:
         {
             applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
             finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
+            injectPinkNoise (outputChannelData, numOutputChannels, numSamples);
             return;
         }
 
@@ -1978,6 +1983,7 @@ public:
 
             applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
             finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
+            injectPinkNoise (outputChannelData, numOutputChannels, numSamples);
             return;
         }
 
@@ -2019,6 +2025,7 @@ public:
 
         applyMasterProcessing (outputChannelData, numOutputChannels, numSamples);
         finishLoopbackBlock (outputChannelData, numOutputChannels, numSamples);
+        injectPinkNoise (outputChannelData, numOutputChannels, numSamples);
     }
 
 private:
@@ -2374,6 +2381,17 @@ private:
     std::array<std::atomic<float>, kNumChannels> outLevelDb {};
     std::array<float, kNumChannels> outLevelState {};   // só a thread de áudio
 
+    // Injeção de ruído rosa do AutoEQ na thread de áudio (lock-free, zero-alloc).
+    // O ponteiro é definido na message thread e lido na audio thread.
+    std::atomic<PinkNoiseGenerator*> pinkNoise_ { nullptr };
+
+public:
+    // Define (ou limpa) o gerador de ruído rosa injetado na saída principal.
+    // Thread-safe: atomic store; a thread de áudio só lê.
+    void setPinkNoise (PinkNoiseGenerator* noise) { pinkNoise_.store (noise, std::memory_order_relaxed); }
+
+private:
+
     // Master do DAW (medidor/LUFS/mono): atomics lidos pela UI; estado fixo
     // tocado só pela thread de áudio.
     std::atomic<bool> masterMeterEnabled { false };
@@ -2433,6 +2451,30 @@ private:
 
     juce::File metronomeSoundFile;          // WAV do clique (vazio = sintetizado)
     double metronomeLengthSec = 0.0;        // duração do clique (M-/M+)
+
+    // Injeta ruído rosa na saída `outCh` do bloco de áudio. Chamado dentro da
+    // callback (audio thread) antes de cada return. Sem alocação, sem lock.
+    inline void injectPinkNoise (float* const* outputs, int nOut, int n)
+    {
+        if (outputs == nullptr || n <= 0)
+            return;
+
+        auto* noise = pinkNoise_.load (std::memory_order_relaxed);
+
+        if (noise == nullptr)
+            return;
+
+        // Injeta na primeira saída disponível (ex.: Main LR / canal de monitoração).
+        const int outCh = 0;
+
+        if (outCh < 0 || outCh >= nOut || outputs[outCh] == nullptr)
+            return;
+
+        float* out = outputs[outCh];
+
+        for (int i = 0; i < n; ++i)
+            out[i] += noise->nextSample();
+    }
 
     std::unique_ptr<PluginEditorWindow> editorWindow;
 };
