@@ -2,13 +2,19 @@
 
 #include "ConsoleProfile.h"
 #include <juce_osc/juce_osc.h>
+#include <algorithm>
 #include <functional>
 #include <utility>
 #include <vector>
 
 // Descobre consoles digitais na rede local: envia "/xinfo" por broadcast nas
-// portas conhecidas (X-Air 10024, X32 10023) e escuta as respostas. Cada
-// resposta é casada com um ConsoleProfile pelo modelo reportado pela mesa.
+// portas conhecidas (X-Air 10024, X32 10023, WING 2222) e escuta as respostas.
+// Cada resposta é casada com um ConsoleProfile pelo modelo reportado pela mesa.
+//
+// Perfis experimentais/somente-leitura (X32/M32, WING, Soundcraft) são apenas
+// identificados: a descoberta nunca envia escrita de controle para eles.
+// Perfis sem porta OSC mapeada (Soundcraft Ui via HTTP/WebSocket, udpPort 0)
+// não entram na varredura /xinfo, mas continuam casando por modelo.
 //
 // O parse/casa do perfil (parseFound) e a deduplicação (addUniqueFound) são
 // funções puras: testáveis sem rede (tests/ConsoleDiscoveryTests.cpp). O
@@ -19,17 +25,27 @@ class ConsoleDiscovery : private juce::OSCReceiver::Listener<juce::OSCReceiver::
 public:
     struct Found
     {
-        juce::String ip, name, model;
+        juce::String ip, name, model, firmware;
         int port = 0;
         const ConsoleProfile* profile = nullptr;   // nullptr = console desconhecido
+
+        bool controlSupported() const { return profile != nullptr && profile->canControl(); }
+        bool isExperimental() const { return profile != nullptr && profile->isExperimental(); }
+        bool isReadOnly() const { return profile != nullptr && profile->isReadOnly(); }
+        int busCount() const { return profile != nullptr ? profile->busCount : 0; }
+        int usbRouteCount() const { return profile != nullptr ? profile->usbRouteCount : 0; }
+        bool supportsPosTap() const { return profile != nullptr && profile->supportsPosTap(); }
     };
 
     std::function<void (const Found&)> onFound;
 
-    explicit ConsoleDiscovery (int bindPortIn = 0) : bindPort (bindPortIn)
+    // includeExperimental = true mantém o comportamento histórico de sondar
+    // também as portas de perfis ainda não validados (ex.: 10023 do X32);
+    // false restringe a varredura às portas dos perfis estáveis.
+    explicit ConsoleDiscovery (int bindPortIn = 0, bool includeExperimental = true)
+        : bindPort (bindPortIn),
+          probePorts (probePortsForProfiles (includeExperimental))
     {
-        for (const auto& p : knownConsoleProfiles())
-            probePorts.push_back (p.udpPort);
     }
 
     ~ConsoleDiscovery() override
@@ -39,6 +55,35 @@ public:
     }
 
     bool isRunning() const { return running; }
+    const std::vector<int>& getProbePorts() const { return probePorts; }
+
+    // Portas únicas (> 0) dos perfis conhecidos, na ordem do registry. Puro.
+    static std::vector<int> probePortsForProfiles (bool includeExperimental = true)
+    {
+        std::vector<int> ports;
+
+        for (const auto& p : knownConsoleProfiles())
+        {
+            if (p.udpPort <= 0)
+                continue;
+
+            if (p.experimental && ! includeExperimental)
+                continue;
+
+            if (std::find (ports.begin(), ports.end(), p.udpPort) == ports.end())
+                ports.push_back (p.udpPort);
+        }
+
+        return ports;
+    }
+
+    // Resumo das capacidades do console encontrado (perfil) ou aviso de
+    // console desconhecido. Puro, para UI e testes.
+    static juce::String capabilitySummary (const Found& f)
+    {
+        return f.profile != nullptr ? f.profile->capabilitySummary()
+                                    : juce::String::fromUTF8 ("Console desconhecido (sem perfil)");
+    }
 
     // Alvos unicast adicionais (ex.: o último IP salvo nas configurações).
     void addProbeTarget (const juce::String& ip, int port)
@@ -84,7 +129,8 @@ public:
     }
 
     // Casa uma resposta /xinfo com um perfil. Puro: testável sem soquete.
-    // Layout da resposta X-Air: m[0]=ip, m[1]=nome, m[2]=modelo.
+    // Layout da resposta X-Air: m[0]=ip, m[1]=nome, m[2]=modelo,
+    // m[3]=firmware (opcional; alguns firmwares omitem o 4º argumento).
     static Found parseFound (const juce::OSCMessage& m)
     {
         Found f;
@@ -99,6 +145,9 @@ public:
 
         if (m.size() > 2 && m[2].isString())
             f.model = m[2].getString();
+
+        if (m.size() > 3 && m[3].isString())
+            f.firmware = m[3].getString();
 
         f.profile = profileForModel (f.model);
         f.port = f.profile != nullptr ? f.profile->udpPort : 0;
@@ -154,7 +203,8 @@ private:
 
         for (auto& t : targets)
             for (int port : probePorts)
-                socket->write (t, port, probe, 12);
+                if (port > 0)
+                    socket->write (t, port, probe, 12);
 
         for (auto& tgt : probeTargets)
             socket->write (tgt.first, tgt.second, probe, 12);

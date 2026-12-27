@@ -71,6 +71,10 @@ target_sources(MR18Daw PRIVATE
     Source/MacStatusItem.h
     Source/UpdateChecker.h
     Source/RemoteShowServer.h
+    Source/WindowWiring.h
+    Source/ShortcutsWindow.h
+    Source/RemoteConnectWindow.h
+    Source/CleanFolderWindow.h
     Source/Utf8Trans.h
     Source/MuteGroup.h
     Source/XAirProtocol.h
@@ -284,4 +288,9 @@ if (MR18_BUILD_TESTS)
     target_include_directories(RemoteShowServerTests PRIVATE Source)
     target_link_libraries(RemoteShowServerTests PRIVATE juce::juce_core juce::juce_events)
     add_test(NAME RemoteShowServerTests COMMAND RemoteShowServerTests)
+
+    add_executable(WindowWiringTests tests/WindowWiringTests.cpp)
+    target_include_directories(WindowWiringTests PRIVATE Source)
+    target_link_libraries(WindowWiringTests PRIVATE juce::juce_gui_basics)
+    add_test(NAME WindowWiringTests COMMAND WindowWiringTests)
 endif()

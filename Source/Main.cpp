@@ -56,7 +56,10 @@
 #include "UpdateChecker.h"
 #include "RemoteShowServer.h"
 #include "MacStatusItem.h"
-#include <qrcodegen.hpp>
+#include "WindowWiring.h"
+#include "ShortcutsWindow.h"
+#include "RemoteConnectWindow.h"
+#include "CleanFolderWindow.h"
 
 #if JUCE_MAC
  #include <mach/mach_init.h>
@@ -91,453 +94,6 @@ enum ShortcutId
     scFocusArrange,    // aba Gravação/arranjo (F6)
     scImportAudio,     // importar áudio
     scProjectInfo      // informações do projeto
-};
-
-struct ShortcutDef
-{
-    int id = 0;
-    juce::String name;
-    juce::KeyPress defaultKey;
-};
-
-// Janela modal que captura a próxima combinação de teclas.
-class KeyCaptureWindow : public juce::AlertWindow
-{
-public:
-    KeyCaptureWindow (const juce::String& actionName,
-                      std::function<void (const juce::KeyPress&)> callback)
-        : juce::AlertWindow (juce::String::fromUTF8 ("Definir atalho"),
-                             juce::String::fromUTF8 ("Pressione a combinação para: ") + actionName,
-                             juce::AlertWindow::QuestionIcon),
-          onKey (std::move (callback))
-    {
-        addButton (juce::String::fromUTF8 ("Cancelar"), 0,
-                   juce::KeyPress (juce::KeyPress::escapeKey));
-        setWantsKeyboardFocus (true);
-    }
-
-    bool keyPressed (const juce::KeyPress& key) override
-    {
-        if (key.getKeyCode() == juce::KeyPress::escapeKey)
-        {
-            exitModalState (0);
-            return true;
-        }
-
-        // Só modificador: continua esperando a tecla principal.
-        if (key.getKeyCode() == 0)
-            return true;
-
-        if (onKey)
-            onKey (key);
-
-        exitModalState (1);
-        return true;
-    }
-
-    void visibilityChanged() override
-    {
-        if (isVisible())
-            grabKeyboardFocus();
-    }
-
-private:
-    std::function<void (const juce::KeyPress&)> onKey;
-};
-
-// Lista de atalhos: nome + tecla atual; definir / restaurar padrão.
-class ShortcutsComponent : public juce::Component, public juce::ListBoxModel
-{
-public:
-    ShortcutsComponent (const std::vector<ShortcutDef>& definitions,
-                        std::map<int, juce::KeyPress>& keys,
-                        std::function<void()> changed)
-        : defs (definitions), shortcuts (keys), onChanged (std::move (changed))
-    {
-        addAndMakeVisible (list);
-        list.setModel (this);
-        list.setRowHeight (26);
-
-        addAndMakeVisible (setButton);
-        setButton.setButtonText (juce::String::fromUTF8 ("Definir atalho..."));
-        setButton.onClick = [this] { captureSelected(); };
-
-        addAndMakeVisible (resetButton);
-        resetButton.setButtonText (juce::String::fromUTF8 ("Restaurar padrão"));
-        resetButton.onClick = [this] { resetSelected(); };
-
-        addAndMakeVisible (closeButton);
-        closeButton.setButtonText (juce::String::fromUTF8 ("Fechar"));
-        closeButton.onClick = [this]
-        {
-            if (auto* w = findParentComponentOfClass<juce::DialogWindow>())
-                w->exitModalState (0);
-        };
-    }
-
-    int getNumRows() override { return (int) defs.size(); }
-
-    void paintListBoxItem (int row, juce::Graphics& g, int width, int height, bool selected) override
-    {
-        if (row < 0 || row >= (int) defs.size())
-            return;
-
-        const auto& d = defs[(size_t) row];
-
-        g.fillAll (selected ? juce::Colour (0xff2d4150)
-                            : ((row % 2 == 0) ? juce::Colour (0xff1f262b) : juce::Colour (0xff232b31)));
-
-        g.setColour (juce::Colours::white);
-        g.setFont (juce::Font (12.0f));
-        g.drawText (d.name, 8, 0, width - 190, height, juce::Justification::centredLeft, true);
-
-        const auto it = shortcuts.find (d.id);
-        const juce::String keyText = (it != shortcuts.end() && it->second.isValid())
-                                        ? it->second.getTextDescription() : juce::String ("-");
-
-        g.setColour (juce::Colour (0xff7fc4ff));
-        g.drawText (keyText, width - 178, 0, 170, height, juce::Justification::centredRight, true);
-    }
-
-    void resized() override
-    {
-        auto r = getLocalBounds().reduced (8);
-        auto buttons = r.removeFromBottom (32);
-        r.removeFromBottom (6);
-        list.setBounds (r);
-
-        const int w = (buttons.getWidth() - 16) / 3;
-        setButton.setBounds (buttons.removeFromLeft (w)); buttons.removeFromLeft (8);
-        resetButton.setBounds (buttons.removeFromLeft (w)); buttons.removeFromLeft (8);
-        closeButton.setBounds (buttons);
-    }
-
-private:
-    void captureSelected()
-    {
-        const int row = list.getSelectedRow();
-        if (row < 0 || row >= (int) defs.size())
-            return;
-
-        const auto def = defs[(size_t) row];
-
-        juce::Component::SafePointer<ShortcutsComponent> safeThis (this);
-
-        auto* capture = new KeyCaptureWindow (def.name, [safeThis, def] (const juce::KeyPress& key)
-        {
-            if (safeThis == nullptr)
-                return;
-
-            // Conflito: a mesma combinação já está em outra ação.
-            int conflictId = 0;
-            juce::String conflictName;
-
-            for (const auto& d : safeThis->defs)
-            {
-                if (d.id == def.id) continue;
-
-                const auto it = safeThis->shortcuts.find (d.id);
-
-                if (it != safeThis->shortcuts.end() && it->second.isValid() && it->second == key)
-                {
-                    conflictId = d.id;
-                    conflictName = d.name;
-                    break;
-                }
-            }
-
-            if (conflictId == 0)
-            {
-                safeThis->shortcuts[def.id] = key;
-                safeThis->list.updateContent();
-                safeThis->list.repaint();
-
-                if (safeThis->onChanged)
-                    safeThis->onChanged();
-
-                return;
-            }
-
-            juce::AlertWindow::showOkCancelBox (juce::AlertWindow::WarningIcon,
-                                                juce::String::fromUTF8 ("Atalho em uso"),
-                                                juce::String::fromUTF8 ("\"") + key.getTextDescription()
-                                                    + juce::String::fromUTF8 ("\" já está em: ") + conflictName
-                                                    + juce::String::fromUTF8 ("\nSubstituir?"),
-                                                juce::String::fromUTF8 ("Substituir"),
-                                                juce::String::fromUTF8 ("Cancelar"),
-                                                nullptr,
-                juce::ModalCallbackFunction::create ([safeThis, def, key, conflictId] (int result)
-                {
-                    if (result != 1 || safeThis == nullptr)
-                        return;
-
-                    safeThis->shortcuts[conflictId] = juce::KeyPress();   // remove do outro
-                    safeThis->shortcuts[def.id] = key;
-                    safeThis->list.updateContent();
-                    safeThis->list.repaint();
-
-                    if (safeThis->onChanged)
-                        safeThis->onChanged();
-                }));
-        });
-
-        capture->enterModalState (true,
-            juce::ModalCallbackFunction::create ([capture] (int) { delete capture; }),
-            false);
-    }
-
-    void resetSelected()
-    {
-        const int row = list.getSelectedRow();
-        if (row < 0 || row >= (int) defs.size())
-            return;
-
-        const auto& def = defs[(size_t) row];
-        shortcuts[def.id] = def.defaultKey;
-
-        list.updateContent();
-        list.repaint();
-
-        if (onChanged)
-            onChanged();
-    }
-
-    const std::vector<ShortcutDef>& defs;
-    std::map<int, juce::KeyPress>& shortcuts;
-    std::function<void()> onChanged;
-    juce::ListBox list;
-    juce::TextButton setButton, resetButton, closeButton;
-};
-
-//==============================================================================
-// QR Code automático para `http://<ip>/show`.
-class QrCodeComponent : public juce::Component
-{
-public:
-    explicit QrCodeComponent (juce::String textToEncode) { setUrl (std::move (textToEncode)); }
-
-    void setUrl (const juce::String& textToEncode)
-    {
-        qr = std::make_unique<qrcodegen::QrCode> (
-            qrcodegen::QrCode::encodeText (textToEncode.toRawUTF8(), qrcodegen::QrCode::Ecc::MEDIUM));
-        repaint();
-    }
-
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (juce::Colours::white);
-
-        if (qr == nullptr) return;
-
-        const int modules = qr->getSize();
-        const int quietZone = 4;
-        const int total = modules + quietZone * 2;
-        const float scale = (float) juce::jmin (getWidth(), getHeight()) / (float) total;
-        const float ox = ((float) getWidth() - scale * (float) modules) / 2.0f;
-        const float oy = ((float) getHeight() - scale * (float) modules) / 2.0f;
-
-        g.setColour (juce::Colours::black);
-
-        for (int y = 0; y < modules; ++y)
-            for (int x = 0; x < modules; ++x)
-                if (qr->getModule (x, y))
-                    g.fillRect (ox + (float) x * scale, oy + (float) y * scale, scale + 0.5f, scale + 0.5f);
-    }
-
-private:
-    std::unique_ptr<qrcodegen::QrCode> qr;
-};
-
-//==============================================================================
-class RemoteConnectComponent : public juce::Component
-{
-public:
-    explicit RemoteConnectComponent (const juce::String& urlIn)
-        : qr (urlIn), url (urlIn)
-    {
-        title.setFont (juce::Font (15.0f, juce::Font::bold));
-        title.setText (juce::String::fromUTF8 ("Conectar no navegador"), juce::dontSendNotification);
-        title.setColour (juce::Label::textColourId, juce::Colours::white);
-        addAndMakeVisible (title);
-
-        urlLabel.setText (url, juce::dontSendNotification);
-        urlLabel.setFont (juce::Font (18.0f, juce::Font::bold));
-        urlLabel.setColour (juce::Label::textColourId, juce::Colour (0xffffc540));
-        urlLabel.setJustificationType (juce::Justification::centredLeft);
-        urlLabel.setMinimumHorizontalScale (0.65f);
-        urlLabel.setTooltip (url);
-        addAndMakeVisible (urlLabel);
-
-        hint.setText (juce::String::fromUTF8 ("Mesma rede • mesma Wi-Fi • abra no navegador"), juce::dontSendNotification);
-        hint.setFont (juce::Font (12.0f));
-        hint.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.68f));
-        addAndMakeVisible (hint);
-
-        copyButton.setButtonText (juce::String::fromUTF8 ("Copiar URL"));
-        copyButton.onClick = [this] { juce::SystemClipboard::copyTextToClipboard (url); };
-        addAndMakeVisible (copyButton);
-
-        addAndMakeVisible (qr);
-    }
-
-    void resized() override
-    {
-        auto r = getLocalBounds().reduced (12);
-        title.setBounds (r.removeFromTop (28));
-        r.removeFromTop (6);
-        hint.setBounds (r.removeFromTop (20));
-        r.removeFromTop (8);
-
-        auto row = r.removeFromTop (36);
-        copyButton.setBounds (row.removeFromRight (120).reduced (0, 4));
-        row.removeFromRight (8);
-        urlLabel.setBounds (row);
-        r.removeFromTop (8);
-
-        const int qrSize = juce::jmin (r.getWidth(), r.getHeight());
-        qr.setBounds (r.removeFromTop (qrSize).withSizeKeepingCentre (qrSize, qrSize));
-    }
-
-private:
-    QrCodeComponent qr;
-    juce::String url;
-    juce::Label title, urlLabel, hint;
-    juce::TextButton copyButton;
-};
-
-//==============================================================================
-// Limpar Pasta: lista arquivos não usados na timeline; todos selecionados por padrão.
-class CleanFolderComponent : public juce::Component, public juce::ListBoxModel
-{
-public:
-    CleanFolderComponent (juce::File projectRoot, juce::Array<juce::File> unusedFiles)
-        : root (std::move (projectRoot)), files (std::move (unusedFiles))
-    {
-        addAndMakeVisible (list);
-        list.setModel (this);
-        list.setRowHeight (24);
-        list.setMultipleSelectionEnabled (true);
-        list.setOutlineThickness (1);
-
-        addAndMakeVisible (cancelButton);
-        cancelButton.setButtonText (juce::String::fromUTF8 ("Cancelar"));
-        cancelButton.onClick = [this] { closeDialog(); };
-
-        addAndMakeVisible (deleteButton);
-        deleteButton.setButtonText (juce::String::fromUTF8 ("Apagar"));
-        deleteButton.onClick = [this] { deleteSelectedToTrash(); };
-
-        addAndMakeVisible (statusLabel);
-        statusLabel.setFont (juce::Font (11.0f));
-        statusLabel.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.75f));
-        statusLabel.setText (juce::String ((int) files.size()) + juce::String::fromUTF8 (" item(ns) não usado(s) na timeline"),
-                             juce::dontSendNotification);
-
-        list.updateContent();
-
-        // Todos selecionados por padrão.
-        for (int i = 0; i < getNumRows(); ++i)
-            list.selectRow (i, false, false);
-    }
-
-    int getNumRows() override { return files.size(); }
-
-    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override
-    {
-        if (rowNumber < 0 || rowNumber >= files.size()) return;
-
-        const auto& f = files[rowNumber];
-        juce::String display = root.isDirectory() ? f.getRelativePathFrom (root) : f.getFullPathName();
-        if (f.isDirectory())
-            display << "/";   // pasta órfã (não pertence a nenhuma região)
-
-        g.fillAll (rowIsSelected ? juce::Colour (0xff2d4150)
-                                 : ((rowNumber % 2 == 0) ? juce::Colour (0xff1f262b) : juce::Colour (0xff232b31)));
-        g.setColour (juce::Colours::white);
-        g.setFont (juce::Font (12.0f));
-        g.drawText (display, 6, 0, width - 12, height, juce::Justification::centredLeft, true);
-    }
-
-    void listBoxItemClicked (int, const juce::MouseEvent&) override { list.repaint(); }
-    void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { list.repaint(); }
-
-    void resized() override
-    {
-        auto r = getLocalBounds().reduced (8);
-        statusLabel.setBounds (r.removeFromBottom (18));
-        auto buttons = r.removeFromBottom (34);
-        r.removeFromBottom (6);
-        list.setBounds (r);
-
-        const int w = (buttons.getWidth() - 8) / 2;
-        cancelButton.setBounds (buttons.removeFromLeft (w));
-        buttons.removeFromLeft (8);
-        deleteButton.setBounds (buttons.removeFromLeft (w));
-    }
-
-    std::function<void()> onMovedToTrash;
-
-private:
-    void closeDialog()
-    {
-        if (auto* window = findParentComponentOfClass<juce::DialogWindow>())
-            window->exitModalState (0);
-        else if (auto* parent = getParentComponent())
-            parent->removeChildComponent (this);
-    }
-
-    void deleteSelectedToTrash()
-    {
-        int moved = 0, failed = 0;
-        juce::Array<juce::File> remaining;
-
-        // root válido: nunca apaga a própria pasta do projeto.
-        auto allowed = [this] (const juce::File& f)
-        {
-            if (f == root) return false;
-            return ! root.isDirectory() || f.isAChildOf (root);
-        };
-
-        for (int i = 0; i < files.size(); ++i)
-        {
-            if (! list.isRowSelected (i))
-            {
-                remaining.add (files[i]);
-                continue;
-            }
-
-            if (allowed (files[i]) && files[i].moveToTrash())   // Lixeira do macOS, não apaga definitivo
-                ++moved;
-            else
-            {
-                ++failed;
-                remaining.add (files[i]);
-            }
-        }
-
-        files = remaining;
-
-        if (moved > 0 && onMovedToTrash)
-            onMovedToTrash();
-
-        statusLabel.setText (juce::String (moved) + juce::String::fromUTF8 (" movido(s) para a Lixeira")
-                                 + (failed > 0 ? juce::String::fromUTF8 ("; ") + juce::String (failed)
-                                                     + juce::String::fromUTF8 (" falhou(aram)")
-                                              : juce::String()),
-                             juce::dontSendNotification);
-
-        list.updateContent();
-
-        // Mantém todos os restantes selecionados por padrão.
-        for (int i = 0; i < getNumRows(); ++i)
-            list.selectRow (i, false, false);
-    }
-
-    juce::File root;
-    juce::Array<juce::File> files;
-    juce::ListBox list;
-    juce::Label statusLabel;
-    juce::TextButton cancelButton, deleteButton;
 };
 
 //==============================================================================
@@ -3937,14 +3493,10 @@ public:
         content->setSize (560, 460);
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("Atalhos");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = juce::Colour (0xff2a343a);
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
-        extraDialogs.push_back (opts.launchAsync());   // fechado no destrutor
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("Atalhos"), juce::Colour (0xff2a343a), true },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);   // fechado no destrutor
     }
 
     void resized() override
@@ -4947,7 +4499,9 @@ private:
             const auto& f = discoveredConsoles[(size_t) i];
             auto label = (f.model.isEmpty() ? TRANS ("Console") : f.model) + "  —  " + f.ip;
 
-            if (f.profile == nullptr || ! f.profile->controlSupported)
+            if (f.profile != nullptr && f.profile->isExperimental())
+                label += "  (" + juce::String::fromUTF8 ("experimental, somente leitura") + ")";
+            else if (f.profile == nullptr || ! f.profile->controlSupported)
                 label += TRANS ("  (controle em breve)");
 
             menu.addItem (label, [this, i]
@@ -5092,13 +4646,9 @@ private:
         settingsPanel->setSize (820, 620);
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = TRANS ("Configurações");
-        opts.content.setNonOwned (settingsPanel.get());
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = juce::Colour (0xff22282e);
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
+        WindowWiring::configureNonOwnedDialog (opts,
+                                               { TRANS ("Configurações"), juce::Colour (0xff22282e), true },
+                                               settingsPanel.get(), this);
 
         settingsDialog = opts.launchAsync();
         settingsDialogOpen = true;
@@ -6112,14 +5662,10 @@ private:
         content->setSize (820, 760);   // + caixa do resumo da rota ativa (In/Out)
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("Medir latência (loopback)");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = MixerTheme::panel;
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = false;
-        extraDialogs.push_back (opts.launchAsync());
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("Medir latência (loopback)"), MixerTheme::panel, false },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);
     }
 
     // Painel de roteamento In/Out (estilo X AIR Edit): janela própria, não
@@ -6131,14 +5677,10 @@ private:
         content->setSize (960, 640);
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("In/Out Routing");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = MixerTheme::bg;
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
-        extraDialogs.push_back (opts.launchAsync());
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("In/Out Routing"), MixerTheme::bg, true },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);
     }
 
     // CPU (% do processo) + memória (app e Mac), amostrados no timer (~1 s)
@@ -10305,14 +9847,10 @@ private:
         };
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("Limpar Pasta");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = juce::Colour (0xff2a343a);
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
-        extraDialogs.push_back (opts.launchAsync());   // fechado no destrutor
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("Limpar Pasta"), juce::Colour (0xff2a343a), true },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);   // fechado no destrutor
     }
 
     // Modo Show ordenável sincronizado com Project::setlist e com acesso remoto.
@@ -11303,14 +10841,10 @@ private:
         content->setSize (420, 430);
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("Conectar - Modo Show");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = juce::Colours::white;
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
-        extraDialogs.push_back (opts.launchAsync());   // fechado no destrutor
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("Conectar - Modo Show"), juce::Colours::white, true },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);   // fechado no destrutor
 
         if (remoteModoShow != nullptr)
             remoteModoShow->setRemoteStatus (url);
@@ -11586,15 +11120,15 @@ private:
         // de título/margens — a partir daí a lista rola internamente.
         {
             const int nRegions = (int) content->getOrder().size();
-            const int minH = ModoShowComponent::kChromeHeight + 3 * ModoShowComponent::kRowHeight;
-            const int desiredH = ModoShowComponent::kChromeHeight
-                               + juce::jmax (1, nRegions) * ModoShowComponent::kRowHeight;
-
-            int maxH = minH;
+            int availableH = 0;
             if (auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
-                maxH = juce::jmax (minH, disp->userArea.getHeight() - 90);
+                availableH = disp->userArea.getHeight();
 
-            content->setSize (560, juce::jlimit (minH, maxH, desiredH));
+            const int h = WindowWiring::adaptiveListDialogHeight (
+                ModoShowComponent::kChromeHeight, ModoShowComponent::kRowHeight, 3, nRegions,
+                availableH > 0 ? availableH : 1000000, 90);
+
+            content->setSize (560, h);
         }
 
         content->onToggleRemote = [this]
@@ -11634,14 +11168,10 @@ private:
             remoteModoShow->setRemoteStatus (remoteShowServer->getNetworkUrls().joinIntoString ("  "));
 
         juce::DialogWindow::LaunchOptions opts;
-        opts.dialogTitle = juce::String::fromUTF8 ("Modo Show");
-        opts.content.setOwned (content);
-        opts.componentToCentreAround = this;
-        opts.dialogBackgroundColour = juce::Colour (0xff2a343a);
-        opts.escapeKeyTriggersCloseButton = true;
-        opts.useNativeTitleBar = false;
-        opts.resizable = true;
-        extraDialogs.push_back (opts.launchAsync());   // fechado no destrutor
+        WindowWiring::configureOwnedDialog (opts,
+                                            { juce::String::fromUTF8 ("Modo Show"), juce::Colour (0xff2a343a), true },
+                                            content, this);
+        WindowWiring::launchTracked (extraDialogs, opts);   // fechado no destrutor
 
         // Ao abrir Modo Show, mostra no rodapé o caminho de rede para celular/browser.
         startRemoteShow();   // http://<ip>/show ou http://<ip>:8080/show no fallback
