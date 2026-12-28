@@ -211,9 +211,18 @@ static void testSnapshotRestore()
 static void testPinkNoise()
 {
     PinkNoiseGenerator noise;
-
-    // Determinístico com seed fixo: duas instâncias geram a mesma sequência.
     PinkNoiseGenerator noise2;
+
+    // Gerador começa desligado: não gera nada até ser habilitado.
+    check (! noise.isEnabled() && ! noise.isActive(), "ruído rosa começa desligado");
+    check (noise.nextSample() == 0.0f, "ruído rosa desligado devolve silêncio exato");
+
+    // Determinístico com seed fixo: duas instâncias habilitadas geram a mesma sequência.
+    noise.setLevel (1.0f);
+    noise2.setLevel (1.0f);
+    noise.setEnabled (true, 0.0);
+    noise2.setEnabled (true, 0.0);
+
     bool same = true;
     for (int i = 0; i < 1000; ++i)
         if (noise.nextSample() != noise2.nextSample())
@@ -239,6 +248,164 @@ static void testPinkNoise()
     for (int i = 0; i < 1000; ++i)
         maxPanic = std::max (maxPanic, std::abs (noise.nextSample()));
     check (maxPanic == 0.0f, "panic mute = silêncio");
+}
+
+// ============================================================================
+// Teste 7b: stop()/setEnabled(false) — fade-out curto (20-50 ms) determinístico
+// por amostra; ao atingir silêncio (<= 1e-5f) força ganho 0.0f e para de gerar.
+// ============================================================================
+static void testPinkNoiseStopFadeOut()
+{
+    // Duas instâncias idênticas: o fade-out deve ser bit-a-bit determinístico.
+    PinkNoiseGenerator a, b;
+    a.setLevel (0.5f);
+    b.setLevel (0.5f);
+    a.setEnabled (true, 0.0);
+    b.setEnabled (true, 0.0);
+    check (a.isEnabled() && a.isActive(), "habilitado apos setEnabled(true)");
+    check (near (a.currentGain(), 1.0), "ganho 1 apos habilitar sem fade");
+
+    // Aquece o filtro para ambos.
+    for (int i = 0; i < 200; ++i)
+    {
+        a.nextSample();
+        b.nextSample();
+    }
+
+    // stop() padrão: fade-out de 30 ms @ 48 kHz = 1440 amostras.
+    a.stop();
+    b.stop();
+
+    check (! a.isEnabled(), "stop() desabilita imediatamente");
+    check (a.isFading(), "stop() dispara fade-out");
+
+    int steps = 0;
+    bool same = true;
+
+    while (a.isActive() && steps < 20000)
+    {
+        const float sa = a.nextSample();
+        const float sb = b.nextSample();
+
+        if (sa != sb)
+            same = false;
+
+        ++steps;
+    }
+
+    check (same, "fade-out determinístico por amostra (duas instâncias iguais)");
+    check (! a.isActive(), "fade-out termina e desativa o gerador");
+    check (! a.isFading(), "fade-out concluído (isFading false)");
+    check (a.currentGain() == 0.0f, "ganho forçado a 0.0f ao atingir silêncio");
+    check (steps >= 1000 && steps <= 2400, "fade-out curto (20-50 ms a 48 kHz)");
+
+    // Depois de zerar, não volta a gerar nunca mais (mesmo com nível alto).
+    a.setLevel (1.0f);
+    b.setLevel (1.0f);
+    bool stayedZero = true;
+
+    for (int i = 0; i < 20000; ++i)
+    {
+        if (a.nextSample() != 0.0f)
+            stayedZero = false;
+    }
+
+    check (stayedZero, "após o fade-out o sinal fica exatamente zero (não volta a gerar)");
+    check (a.currentGain() == 0.0f, "ganho permanece 0.0f depois do fade-out");
+
+    // setEnabled(false) é equivalente a stop() (alias).
+    PinkNoiseGenerator c;
+    c.setLevel (0.5f);
+    c.setEnabled (true, 0.0);
+    c.setEnabled (false, 0.03);
+
+    int stepsC = 0;
+
+    while (c.isActive() && stepsC < 20000)
+    {
+        c.nextSample();
+        ++stepsC;
+    }
+
+    check (! c.isActive() && c.currentGain() == 0.0f, "setEnabled(false) leva a zero");
+    check (stepsC >= 1000 && stepsC <= 2400, "setEnabled(false) usa fade-out curto");
+
+    bool zeroC = true;
+
+    for (int i = 0; i < 10000; ++i)
+        if (c.nextSample() != 0.0f)
+            zeroC = false;
+
+    check (zeroC, "setEnabled(false) para completamente a geração");
+}
+
+// ============================================================================
+// Teste 7c: panicMute() zera no mesmo bloco.
+// ============================================================================
+static void testPinkNoisePanicMute()
+{
+    PinkNoiseGenerator noise;
+    noise.setLevel (0.8f);
+    noise.setEnabled (true, 0.0);
+
+    float peak = 0.0f;
+    for (int i = 0; i < 200; ++i)
+        peak = std::max (peak, std::abs (noise.nextSample()));
+    check (peak > 0.0f, "sinal ativo antes do panicMute");
+
+    noise.panicMute();
+
+    // No mesmo bloco (primeira amostra após panicMute) já é silêncio exato.
+    check (noise.nextSample() == 0.0f, "panicMute zera na primeira amostra (mesmo bloco)");
+    check (! noise.isActive(), "panicMute deixa o gerador inativo");
+    check (! noise.isEnabled(), "panicMute desabilita o gerador");
+    check (! noise.isFading(), "panicMute cancela fade em andamento");
+    check (noise.currentGain() == 0.0f, "panicMute zera o ganho corrente");
+    check (noise.level() == 0.0f, "panicMute zera o nível");
+
+    bool allZero = true;
+    for (int i = 0; i < 10000; ++i)
+        if (noise.nextSample() != 0.0f)
+            allZero = false;
+    check (allZero, "panicMute mantém silêncio total depois");
+
+    // panicMute também interrompe um fade-out em andamento.
+    PinkNoiseGenerator f;
+    f.setLevel (0.8f);
+    f.setEnabled (true, 0.0);
+    f.nextSample();
+    f.stop (0.05);          // fade-out de 50 ms
+    f.nextSample();         // no meio do fade
+    f.panicMute();
+    check (f.nextSample() == 0.0f, "panicMute no meio do fade zera imediatamente");
+    check (! f.isActive() && f.currentGain() == 0.0f, "panicMute no meio do fade para tudo");
+}
+
+// ============================================================================
+// Teste 7d: rotina usada por AutoEqWindow::closeButtonPressed() — o botão X
+// nunca deixa o ruído rosa ativo.
+// ============================================================================
+static void testCloseButtonSilencesPinkNoise()
+{
+    PinkNoiseGenerator noise;
+    noise.setLevel (0.7f);
+    noise.setEnabled (true, 0.0);
+    noise.nextSample();
+    check (noise.isActive(), "ruído ativo antes de fechar");
+
+    const bool silent = autoEqCloseButtonSilence (noise);
+
+    check (silent, "closeButtonPressed garante ruído inativo");
+    check (! noise.isActive(), "closeButtonPressed: ruído NÃO fica ativo");
+    check (! noise.isEnabled() && ! noise.isFading(), "closeButtonPressed: desligado sem fade");
+    check (noise.currentGain() == 0.0f, "closeButtonPressed: ganho 0");
+    check (noise.nextSample() == 0.0f, "closeButtonPressed: silêncio no mesmo bloco");
+
+    bool allZero = true;
+    for (int i = 0; i < 4096; ++i)
+        if (noise.nextSample() != 0.0f)
+            allZero = false;
+    check (allZero, "closeButtonPressed: silêncio persiste após fechar");
 }
 
 // ============================================================================
@@ -398,6 +565,9 @@ static int runTests()
     testQueue();
     testSnapshotRestore();
     testPinkNoise();
+    testPinkNoiseStopFadeOut();
+    testPinkNoisePanicMute();
+    testCloseButtonSilencesPinkNoise();
     testEngine();
     testModeStoreSync();
     testManualFallback();

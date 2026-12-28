@@ -2461,7 +2461,8 @@ private:
 
         auto* noise = pinkNoise_.load (std::memory_order_relaxed);
 
-        if (noise == nullptr)
+        // Desligado (após o fade-out ou panic mute): não toca no buffer.
+        if (noise == nullptr || ! noise->isActive())
             return;
 
         // Injeta na primeira saída disponível (ex.: Main LR / canal de monitoração).
@@ -2473,7 +2474,13 @@ private:
         float* out = outputs[outCh];
 
         for (int i = 0; i < n; ++i)
-            out[i] += noise->nextSample();
+        {
+            const float s = noise->nextSample();
+
+            // O fade pode terminar no meio do bloco: não escreve mais nada.
+            if (s != 0.0f)
+                out[i] += s;
+        }
     }
 
     std::unique_ptr<PluginEditorWindow> editorWindow;

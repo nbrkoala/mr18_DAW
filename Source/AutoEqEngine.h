@@ -51,6 +51,10 @@ public:
         bool clipped = false;
     };
 
+    // Prepara o Auto-Gain na message thread (stopRequested=false, measuring=true)
+    // ANTES de lançar a thread, para um cancelamento imediato não ser perdido.
+    void beginAutoGain();
+
     // Sobe o nível do ruído rosa em passos curtos até ~5 s ou clip; aborta em clip.
     AutoGainResult runAutoGain (double sampleRate, double seconds = 5.0);
 
@@ -82,6 +86,7 @@ private:
 
     std::atomic<bool> measuring_ { false };
     std::atomic<bool> stopRequested_ { false };
+    std::atomic<bool> autoGainPrepared_ { false };
 
     std::array<AutoEqBiquad, 31> bandFilters_ {};
     std::array<std::array<float, 2>, 31> bandState_ {};   // z1, z2 por banda

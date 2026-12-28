@@ -141,6 +141,14 @@ void AutoEqEngine::updateRmsAndClip (const float* samples, int n)
     snrDb_ = rmsDb_ - (-90.0f);
 }
 
+void AutoEqEngine::beginAutoGain()
+{
+    stopRequested_.store (false, std::memory_order_release);
+    clip_.store (false, std::memory_order_relaxed);
+    autoGainPrepared_.store (true, std::memory_order_release);
+    measuring_.store (true, std::memory_order_release);
+}
+
 AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, double seconds)
 {
     (void) sampleRate;   // o nível do ruído é absoluto (0..1); a taxa só afeta o fade
@@ -150,9 +158,15 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
     result.recommendedLevel = 0.0f;
     result.clipped = false;
 
-    stopRequested_.store (false, std::memory_order_release);
-    measuring_.store (true, std::memory_order_release);
-    clip_.store (false, std::memory_order_relaxed);
+    // Chamada direta (testes / sem beginAutoGain): inicializa o estado aqui.
+    // Quando a janela chamou beginAutoGain() antes de lançar a thread, preserva
+    // o stopRequested_ (um cancelamento imediato não pode ser sobrescrito).
+    if (! autoGainPrepared_.exchange (false, std::memory_order_acq_rel))
+    {
+        stopRequested_.store (false, std::memory_order_release);
+        measuring_.store (true, std::memory_order_release);
+        clip_.store (false, std::memory_order_relaxed);
+    }
 
     const int steps = 20;
     const double stepMs = juce::jmax (1.0, seconds * 1000.0 / (double) steps);
@@ -175,7 +189,19 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
         level = juce::jmin (1.0f, level + 0.045f);
         noise_.setLevel (level);
 
-        juce::Thread::sleep ((int) stepMs);
+        // Dorme em fatias curtas (5 ms) para que stop()/cancelar interrompa
+        // o ciclo quase imediatamente, sem esperar o passo inteiro (~250 ms).
+        int remainingMs = (int) stepMs;
+
+        while (remainingMs > 0 && ! stopRequested_.load (std::memory_order_acquire))
+        {
+            const int slice = juce::jmin (remainingMs, 5);
+            juce::Thread::sleep (slice);
+            remainingMs -= slice;
+        }
+
+        if (stopRequested_.load (std::memory_order_acquire))
+            break;
 
         if (onProgress)
             onProgress (2, (double) (s + 1) / (double) steps,
@@ -183,10 +209,14 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
                             + juce::String (linearToDbfs (level, -90.0f), 1) + " dB");
     }
 
-    result.ok = ! stopRequested_.load (std::memory_order_acquire);
+    const bool stopped = stopRequested_.load (std::memory_order_acquire);
+    result.ok = ! stopped;
     result.recommendedLevel = level;
     result.clipped = result.clipped || clip_.load (std::memory_order_relaxed);
-    noise_.setLevel (result.clipped ? juce::jmax (0.0f, level - 0.05f) : level);
+
+    // Cancelado: não sobrescreve o nível do ruído (o desligamento já foi pedido).
+    if (! stopped)
+        noise_.setLevel (result.clipped ? juce::jmax (0.0f, level - 0.05f) : level);
 
     measuring_.store (false, std::memory_order_release);
     return result;

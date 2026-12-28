@@ -6,6 +6,7 @@
 #include "MixerTheme.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <thread>
 #include <vector>
 
 // ============================================================================
@@ -80,7 +81,13 @@ private:
     void onReset();
     void onReMeasure();
 
-    void safeShutdown();   // desliga ruído rosa (fade-out) e restaura snapshot
+    void safeShutdown();   // silencia ruído rosa (panic mute), desanexa e restaura snapshot
+
+    // Cancela o Auto-Gain em andamento e junta a thread (o loop interno dorme
+    // em fatias de 5 ms, então retorna quase imediatamente).
+    void cancelAutoGain();
+    // Desliga o ruído rosa de verdade (fade-out curto) e atualiza slider/label.
+    void stopPinkNoiseAndUpdateUi (const juce::String& statusText);
 
     void timerCallback() override;
     void resized() override;
@@ -95,7 +102,10 @@ private:
     Stage stage_ = Stage::Stage1;
     int currentOutputIndex_ = 0;
     bool pinkNoiseActive_ = false;
+    bool noiseAttached_ = false;       // Player está apontando para pinkNoise_
+    bool shutdownDone_ = false;        // shutdown/restore já executado (idempotente)
     bool autoGainRunning_ = false;
+    std::thread autoGainThread_;       // thread do Auto-Gain (join no cancelar/fechar)
     bool keepCorrection_ = true;
     bool bypass_ = false;
     bool fallbackConfirmed_ = false;   // "Já mudei — Prosseguir" confirmado p/ a saída atual
@@ -107,6 +117,7 @@ private:
     juce::Label* clipLabel_ = nullptr;
     juce::Label* snrLabel_ = nullptr;
     juce::Label* xrunLabel_ = nullptr;
+    juce::Label* levelLabel_ = nullptr;          // estado/nível do ruído rosa
     juce::TextButton* measureBtn_ = nullptr;
     juce::Slider* noiseLevelSlider_ = nullptr;   // ajuste manual liberado após o Auto-Gain
 

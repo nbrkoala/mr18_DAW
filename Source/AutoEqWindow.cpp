@@ -109,9 +109,10 @@ void AutoEqWindow::closeInstance()
 {
     if (instance_ != nullptr)
     {
-        instance_->requestShutdown();
-        delete instance_;
-        instance_ = nullptr;
+        auto* dying = instance_;
+        instance_ = nullptr;   // getInstance() nunca devolve a instância morrendo
+        dying->safeShutdown();
+        delete dying;
     }
 }
 
@@ -126,11 +127,15 @@ AutoEqWindow::AutoEqWindow()
     setResizeLimits (760, 560, 1400, 900);
     centreWithSize (940, 720);
 
-    engine_.onProgress = [safe = juce::Component::SafePointer<AutoEqWindow> (this)]
-                         (int, double, const juce::String& status)
+    // O progresso chega da thread do Auto-Gain: reenvia para a message thread
+    // antes de tocar em qualquer estado/UI (nunca acessa o Component de lá).
+    engine_.onProgress = [] (int, double, const juce::String& status)
     {
-        if (safe != nullptr && safe->onStatus)
-            safe->onStatus (status);
+        juce::MessageManager::callAsync ([status]
+        {
+            if (instance_ != nullptr && instance_->onStatus)
+                instance_->onStatus (status);
+        });
     };
 
     stage_ = Stage::Stage1;
@@ -142,14 +147,29 @@ AutoEqWindow::~AutoEqWindow()
 {
     stopTimer();
     safeShutdown();
-    instance_ = nullptr;
+
+    if (autoGainThread_.joinable())
+        autoGainThread_.join();
+
+    if (instance_ == this)
+        instance_ = nullptr;
 }
 
 void AutoEqWindow::closeButtonPressed()
 {
-    // Fecha a janela: shutdown seguro (ruído rosa fora, snapshot restaurado).
-    requestShutdown();
+    // Nunca bloqueia a UI (nada de sleep): para o timer e o Auto-Gain, faz
+    // panic mute no ruído rosa, solta o Player, restaura o snapshot (canal
+    // RTA excluído da reativação de mix/on, permanece mutado) e destrói a
+    // janela na próxima volta da message loop.
+    safeShutdown();
     setVisible (false);
+
+    auto* dying = this;
+
+    if (instance_ == this)
+        instance_ = nullptr;   // uma nova abertura já cria instância limpa
+
+    juce::MessageManager::callAsync ([dying] { delete dying; });
 }
 
 void AutoEqWindow::requestShutdown()
@@ -160,6 +180,7 @@ void AutoEqWindow::requestShutdown()
 void AutoEqWindow::reopen()
 {
     // Estado limpo: volta à Etapa 1 (o modelo preserva saídas/modo escolhidos).
+    shutdownDone_ = false;
     pinkNoiseActive_ = false;
     autoGainRunning_ = false;
     currentOutputIndex_ = 0;
@@ -169,27 +190,66 @@ void AutoEqWindow::reopen()
     setVisible (true);
 }
 
+void AutoEqWindow::cancelAutoGain()
+{
+    engine_.stop();
+
+    if (autoGainThread_.joinable())
+        autoGainThread_.join();
+
+    autoGainRunning_ = false;
+}
+
+void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
+{
+    // Para o Auto-Gain (se ativo), já juntando a thread, e desliga o ruído
+    // rosa de verdade: fade-out curto de 30 ms, determinístico por amostra.
+    cancelAutoGain();
+    pinkNoise_.stop (0.03);
+    pinkNoiseActive_ = false;
+
+    // Reflete o desligamento no slider/label. O Timer não religa nem
+    // sobrescreve esses controles (updateMeters só sincroniza com ruído ativo).
+    if (noiseLevelSlider_ != nullptr)
+    {
+        noiseLevelSlider_->setValue (0.0, juce::dontSendNotification);
+        noiseLevelSlider_->setEnabled (false);
+    }
+
+    if (levelLabel_ != nullptr)
+        levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído: desligado"),
+                              juce::dontSendNotification);
+
+    if (measureBtn_ != nullptr)
+        measureBtn_->setEnabled (false);
+
+    if (onStatus)
+        onStatus (statusText);
+}
+
 void AutoEqWindow::safeShutdown()
 {
-    stopTimer();
+    if (shutdownDone_)
+        return;
 
-    // 1) Desliga o ruído rosa com fade-out curto (audível, o Player ainda
-    //    está injetando) e panic mute como garantia final antes do detach.
-    if (pinkNoiseActive_)
+    shutdownDone_ = true;
+    stopTimer();
+    cancelAutoGain();   // engine_.stop() + join da thread (loop responsivo)
+
+    // 1) Silencia o ruído rosa imediatamente (panic mute, sem sleep na UI) e
+    //    solta o ponteiro do Player antes de qualquer destruição.
+    autoEqCloseButtonSilence (pinkNoise_);
+    pinkNoiseActive_ = false;
+
+    if (noiseAttached_)
     {
-        pinkNoise_.startFadeOut (0.4);
-        juce::Thread::sleep (450);   // deixa o fade tocar (shutdown: bloquear a UI é aceitável)
-        pinkNoise_.panicMute();
-        pinkNoiseActive_ = false;
+        noiseAttached_ = false;
 
         if (onPinkNoiseDetached)
             onPinkNoiseDetached();
     }
 
-    // 2) Cancela medições em andamento.
-    engine_.stop();
-
-    // 3) Restauração do snapshot (mix/on dos canais físicos EXCLUINDO o canal
+    // 2) Restauração do snapshot (mix/on dos canais físicos EXCLUINDO o canal
     //    RTA, que permanece mutado; EQ/HPF/+48V do RTA) é feita pelo
     //    MainComponent, que conhece o estado OSC real da mesa.
     if (onShutdownRestore)
@@ -255,22 +315,30 @@ void AutoEqWindow::updateMeters()
                              juce::dontSendNotification);
 
     // Auto-Gain terminou: libera o ajuste manual do nível e o botão "Medir".
+    // Só vale se o ruído ainda estiver ligado — Desligar/Cancelar zera
+    // autoGainRunning_ e pinkNoiseActive_, então o Timer não religa nada.
     if (autoGainRunning_ && ! engine_.isMeasuring())
     {
         autoGainRunning_ = false;
 
-        if (measureBtn_ != nullptr)
-            measureBtn_->setEnabled (true);
-
-        if (noiseLevelSlider_ != nullptr)
+        if (pinkNoiseActive_)
         {
-            noiseLevelSlider_->setEnabled (true);
-            noiseLevelSlider_->setValue (pinkNoise_.level(), juce::dontSendNotification);
+            if (measureBtn_ != nullptr)
+                measureBtn_->setEnabled (true);
+
+            if (noiseLevelSlider_ != nullptr)
+            {
+                noiseLevelSlider_->setEnabled (true);
+                noiseLevelSlider_->setValue (pinkNoise_.level(), juce::dontSendNotification);
+            }
         }
     }
 
-    // Sincroniza o slider com o nível corrente (Auto-Gain muda o nível).
-    if (noiseLevelSlider_ != nullptr && noiseLevelSlider_->isEnabled()
+    // Sincroniza o slider com o nível corrente (Auto-Gain muda o nível), mas
+    // NUNCA quando o ruído está desligado: Desligar/Cancelar manda no ganho e
+    // o Timer não pode sobrescrever o 0 nem reabilitar o controle.
+    if (noiseLevelSlider_ != nullptr && pinkNoiseActive_ && ! autoGainRunning_
+        && noiseLevelSlider_->isEnabled()
         && ! noiseLevelSlider_->isMouseButtonDown())
     {
         noiseLevelSlider_->setValue (pinkNoise_.level(), juce::dontSendNotification);
@@ -292,6 +360,7 @@ void AutoEqWindow::showStage1()
         graph_ = nullptr;
         rmsLabel_ = nullptr;  clipLabel_ = nullptr;
         snrLabel_ = nullptr;  xrunLabel_ = nullptr;
+        levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
     }
@@ -474,6 +543,7 @@ void AutoEqWindow::showStage2()
         graph_ = nullptr;
         rmsLabel_ = nullptr;  clipLabel_ = nullptr;
         snrLabel_ = nullptr;  xrunLabel_ = nullptr;
+        levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
     }
@@ -541,12 +611,12 @@ void AutoEqWindow::showStage2()
     info->setBounds (20, 150, 690, 36);
 
     // Ajuste manual do nível do ruído rosa: liberado após o Auto-Gain.
-    auto* levelLabel = new juce::Label();
-    levelLabel->setText (juce::String::fromUTF8 ("Nível do ruído (ajuste manual):"),
-                         juce::dontSendNotification);
-    levelLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    panel->addAndMakeVisible (levelLabel);
-    levelLabel->setBounds (20, 196, 220, 24);
+    levelLabel_ = new juce::Label();
+    levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído (ajuste manual):"),
+                          juce::dontSendNotification);
+    levelLabel_->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (levelLabel_);
+    levelLabel_->setBounds (20, 196, 220, 24);
 
     noiseLevelSlider_ = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
     noiseLevelSlider_->setRange (0.0, 1.0, 0.001);
@@ -590,6 +660,7 @@ void AutoEqWindow::showStage3()
         graph_ = nullptr;
         rmsLabel_ = nullptr;  clipLabel_ = nullptr;
         snrLabel_ = nullptr;  xrunLabel_ = nullptr;
+        levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
     }
@@ -659,6 +730,7 @@ void AutoEqWindow::showStage4()
         graph_ = nullptr;
         rmsLabel_ = nullptr;  clipLabel_ = nullptr;
         snrLabel_ = nullptr;  xrunLabel_ = nullptr;
+        levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
     }
@@ -758,12 +830,26 @@ void AutoEqWindow::onSelectOutput (int outputIndex)
 
 void AutoEqWindow::onStartPinkNoise()
 {
+    // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
+    if (autoGainRunning_)
+        cancelAutoGain();
+
     pinkNoise_.setLevel (0.25f);
-    pinkNoise_.startFadeIn (0.4);
+    pinkNoise_.start (0.4);   // habilita + fade-in de 0,4 s
     pinkNoiseActive_ = true;
 
     if (onPinkNoiseAttached)
+    {
         onPinkNoiseAttached (pinkNoise_);
+        noiseAttached_ = true;
+    }
+
+    if (noiseLevelSlider_ != nullptr)
+        noiseLevelSlider_->setValue (0.25, juce::dontSendNotification);
+
+    if (levelLabel_ != nullptr)
+        levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído: ligado (fade-in 0,4 s)"),
+                              juce::dontSendNotification);
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Ruído rosa ligado (fade-in 0,4 s)."));
@@ -771,42 +857,43 @@ void AutoEqWindow::onStartPinkNoise()
 
 void AutoEqWindow::onStopPinkNoise()
 {
-    // Fade-out de 0,4 s: o nível continua e o multiplicador de fade vai a 0,
-    // então o silêncio é gradual (nada de clique). Após o fade, a saída é 0.
-    pinkNoise_.startFadeOut (0.4);
-    pinkNoiseActive_ = false;
-
-    if (onStatus)
-        onStatus (juce::String::fromUTF8 ("Ruído rosa desligado (fade-out)."));
+    // Para o Auto-Gain (se ativo), desliga o PinkNoise com fade-out de 30 ms
+    // (determinístico por amostra) e atualiza slider/label. O Timer continua
+    // rodando para os medidores, mas não religa nem sobrescreve o ganho.
+    stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Ruído rosa desligado (fade-out 30 ms)."));
 }
 
 void AutoEqWindow::onAutoGain()
 {
+    if (autoGainRunning_)
+        return;
+
+    // Junta uma thread anterior já finalizada, se houver.
+    if (autoGainThread_.joinable())
+        autoGainThread_.join();
+
     autoGainRunning_ = true;
 
     if (measureBtn_ != nullptr)
         measureBtn_->setEnabled (false);
 
-    // Roda em thread separada para não travar a UI (o Auto-Gain dorme entre passos).
-    juce::Thread::launch ([safe = juce::Component::SafePointer<AutoEqWindow> (this)]
-    {
-        if (safe == nullptr)
-            return;
+    // Prepara o estado ANTES de lançar a thread: um Cancelar logo em seguida
+    // não é sobrescrito pelo início do runAutoGain().
+    engine_.beginAutoGain();
 
-        safe->engine_.runAutoGain (48000.0, 5.0);
+    // Roda em thread separada para não travar a UI (o Auto-Gain dorme em
+    // fatias de 5 ms e o cancelamento faz join quase imediato).
+    autoGainThread_ = std::thread ([this]
+    {
+        engine_.runAutoGain (48000.0, 5.0);
     });
 }
 
 void AutoEqWindow::onCancelAutoGain()
 {
-    engine_.stop();
-    autoGainRunning_ = false;
-
-    if (measureBtn_ != nullptr)
-        measureBtn_->setEnabled (pinkNoiseActive_);
-
-    if (onStatus)
-        onStatus (juce::String::fromUTF8 ("Auto-Gain cancelado."));
+    // Cancela o Auto-Gain e desliga o ruído rosa DE VERDADE (fade-out 30 ms),
+    // atualizando slider/label sem o Timer religar nada.
+    stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Auto-Gain cancelado; ruído rosa desligado."));
 }
 
 void AutoEqWindow::onMeasureNext()
