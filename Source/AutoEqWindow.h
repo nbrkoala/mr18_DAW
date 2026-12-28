@@ -48,7 +48,8 @@ public:
     std::function<void ()> onPinkNoiseDetached;
     std::function<void (const juce::String&)> onStatus;
     // Preparação (Etapa 1 → 2): snapshot + mute dos canais físicos + EQ/HPF do
-    // RTA off + +48V com aviso. Implementado pelo MainComponent (OSC real).
+    // RTA off. +48V NÃO é acionado aqui (controle manual pelo botão 48V).
+    // Implementado pelo MainComponent (OSC real).
     std::function<void ()> onPrepare;
     // Restore seguro ao fechar/quitar: mix/on dos canais físicos de volta,
     // EXCLUINDO o canal RTA (permanece mutado). Implementado pelo MainComponent.
@@ -59,6 +60,10 @@ public:
     // Referência do ruído rosa enviado (Player::copyPinkNoiseReferenceSamples,
     // ring buffer lock-free). Devolve o nº de amostras copiadas.
     std::function<int (float* dest, int n)> onFetchReferenceSamples;
+    // +48V manual do canal RTA (único endereço auditado /headamp/NN/phantom,
+    // canal físico 0..15). O AutoEQ nunca aciona +48V automaticamente.
+    std::function<bool (int ch)> onGetPhantom;
+    std::function<bool (int ch, bool on)> onSetPhantom;
 
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
@@ -108,6 +113,13 @@ private:
     void stopPinkNoiseAndUpdateUi (const juce::String& statusText);
     void applyNoiseStoppedUi();
 
+    // +48V manual (botão 48V da Etapa 1/2): envia só /headamp/NN/phantom no
+    // canal físico com pré; sem suporte/confirmação exibe aviso manual.
+    bool phantomStateForChannel (int ch) const;
+    void handlePhantomToggle (bool on);
+    void showPhantomStatus (const juce::String& text, bool warn);
+    void refreshPhantomToggle();
+
     void timerCallback() override;
     void resized() override;
     void updateMeters();
@@ -148,6 +160,12 @@ private:
 
     // Gráfico comparativo (Etapa 2/3: enviado x captado; Etapa 4: 3 curvas).
     juce::Component* graph_ = nullptr;
+
+    // +48V manual (Etapa 1/2).
+    juce::ToggleButton* phantomToggle_ = nullptr;
+    juce::Label* phantomStatusLabel_ = nullptr;
+    std::array<bool, 16> phantomOn_ {};     // fallback local se onGetPhantom não estiver ligado
+    juce::String phantomStatus_;
 
     // Buffers de captura (canal RTA) e referência (ruído rosa enviado), 4096.
     static constexpr int kCaptureSize = 4096;

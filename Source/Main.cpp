@@ -4723,13 +4723,39 @@ private:
             return n;
         };
 
+        // +48V manual do canal RTA (botão 48V na Etapa 1/2): lê o estado da
+        // sessão e, no clique, envia SOMENTE /headamp/NN/phantom (pPhantom,
+        // Conv::Int 0/1) para canal físico 1..16 (índice 0..15). Aux estéreo
+        // não tem pré-amplificador → não envia nada; a janela mostra o aviso.
+        win->onGetPhantom = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                            (int ch) -> bool
+        {
+            if (safe == nullptr || ch < 0 || ch >= 16)
+                return false;
+
+            return safe->session[ch].p[(size_t) pPhantom] > 0.5;
+        };
+
+        win->onSetPhantom = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                            (int ch, bool on) -> bool
+        {
+            if (safe == nullptr || ch < 0 || ch >= 16)
+                return false;
+
+            safe->session[ch].p[(size_t) pPhantom] = on ? 1.0 : 0.0;
+            safe->osc.sendParam (ch, pPhantom, on ? 1.0 : 0.0);   // /headamp/NN/phantom
+            safe->session.sendChangeMessage();
+            return true;
+        };
+
         win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)
         win->toFront (true);
     }
 
     // ---- AutoEQ: snapshot / preparação / restore (somente OSC já existente) ----
     // Snapshot ANTES de preparar: mix/on dos 16 canais físicos, parâmetros do
-    // canal RTA (EQ/HPF/+48V/Gate/Comp) e snapshot isolado de EQ por saída.
+    // canal RTA (EQ/HPF/Gate/Comp; +48V NÃO é tocado automaticamente) e
+    // snapshot isolado de EQ por saída.
     bool autoEqSnapshotTaken = false;
     std::array<bool, kNumChannels> autoEqMixOnSnapshot {};
     std::array<double, kNumParams> autoEqRtaParams {};
@@ -4754,8 +4780,9 @@ private:
         }
     }
 
-    // Preparação: mute de todos os canais físicos; EQ/HPF do canal RTA off;
-    // +48V on (apenas canais com pré, < 16). Aviso visível ao usuário.
+    // Preparação: mute de todos os canais físicos e EQ/HPF do canal RTA off.
+    // +48V NUNCA é acionado automaticamente: é controle manual (botão 48V na
+    // Etapa 1/2), via único endereço OSC auditado /headamp/NN/phantom.
     void prepareAutoEq()
     {
         takeAutoEqSnapshot();
@@ -4774,24 +4801,20 @@ private:
             session[rta].p[(size_t) pLcOn] = 0.0;
             osc.sendParam (rta, pEqOn, 0.0);    // /ch/NN/eq/on
             osc.sendParam (rta, pLcOn, 0.0);    // /ch/NN/preamp/hpon
-
-            if (rta < 16)
-            {
-                session[rta].p[(size_t) pPhantom] = 1.0;
-                osc.sendParam (rta, pPhantom, 1.0);   // /headamp/NN/phantom
-            }
         }
 
         session.sendChangeMessage();
 
-        setAlert (TRANS ("AutoEQ: canais físicos mutados, EQ/HPF do canal RTA desligados "
-                         "e +48V ativado. Verifique o microfone de medição."),
+        setAlert (TRANS ("AutoEQ: canais físicos mutados e EQ/HPF do canal RTA desligados. "
+                         "Verifique o microfone de medição e acione o 48V manualmente "
+                         "(botão 48V ou na mesa/app oficial)."),
                   Colour (0xff7a5a1f), 6000);
     }
 
     // Restore seguro ao fechar/quitar: mix/on de volta aos canais físicos,
     // EXCLUINDO o canal RTA (permanece mutado por padrão); parâmetros do RTA
-    // (EQ/HPF/+48V/Gate/Comp) restaurados ao estado capturado.
+    // (EQ/HPF/Gate/Comp) restaurados ao estado capturado. +48V fica FORA do
+    // restore automático (controle manual do usuário; firmware não confirma).
     void restoreAutoEqSnapshot()
     {
         if (! autoEqSnapshotTaken)
@@ -4813,15 +4836,19 @@ private:
             }
         }
 
-        // Restaura EQ/HPF/+48V/Gate/Comp do canal RTA.
+        // Restaura EQ/HPF/Gate/Comp do canal RTA — nunca reenvia pPhantom:
+        // o estado manual do 48V (botão da Etapa 1/2) é preservado.
         const int rta = autoEqRtaChannel;
 
         if (rta >= 0 && rta < kNumChannels)
         {
+            const double manualPhantom = session[rta].p[(size_t) pPhantom];
             session[rta].p = autoEqRtaParams;
+            session[rta].p[(size_t) pPhantom] = manualPhantom;
 
             for (int id = 0; id < kNumParams; ++id)
-                osc.sendParam (rta, id, autoEqRtaParams[(size_t) id]);
+                if (autoEqRestoreSendsParam (id))
+                    osc.sendParam (rta, id, autoEqRtaParams[(size_t) id]);
         }
 
         session.sendChangeMessage();

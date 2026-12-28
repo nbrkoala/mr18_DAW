@@ -848,6 +848,105 @@ static void testBandLabelsNoCollision()
 }
 
 // ============================================================================
+// Teste 15: +48V é SOMENTE manual (botão 48V). Único endereço OSC auditado:
+// /headamp/NN/phantom (pPhantom em XAirParams.h) para canal físico 1..16;
+// Aux estéreo/inválido não envia e pede ativação manual; restore nunca
+// reenvia pPhantom; prepareAutoEq não contém chamada automática de +48V.
+// ============================================================================
+static juce::String readRepoSource (const juce::String& relPath)
+{
+    for (const char* prefix : { "", "../", "../../" })
+    {
+        const auto f = juce::File::getCurrentWorkingDirectory()
+                           .getChildFile (juce::String (prefix) + relPath);
+        if (f.existsAsFile())
+            return f.loadFileAsString();
+    }
+
+    return {};
+}
+
+static void testPhantomManualOnly()
+{
+    // Endereço auditado em XAirParams.h / usado por MR18Osc::sendParam.
+    check (paramDef (pPhantom).headamp, "pPhantom é parâmetro /headamp/NN/...");
+    check (juce::String (paramDef (pPhantom).tail) == "phantom", "pPhantom tail = phantom");
+    check (paramDef (pPhantom).conv == Conv::Int, "pPhantom é Int 0/1");
+    check (paramAddress (0, pPhantom) == "/headamp/01/phantom", "endereço auditado canal 01");
+    check (paramAddress (15, pPhantom) == "/headamp/16/phantom", "endereço auditado canal 16");
+
+    // Canal físico com pré: clique manual liga → envia OSC + aviso de confirmação manual.
+    const auto on1 = autoEqPlanPhantom (0, true);
+    check (on1.sendOsc, "canal físico: clique ligar envia OSC");
+    check (! on1.unsupported, "canal físico: suportado");
+    check (on1.channel == 0 && near (on1.value, 1.0), "canal físico: canal 0 / valor 1");
+    check (on1.address == "/headamp/01/phantom", "canal físico 1: /headamp/01/phantom");
+    check (on1.warning && on1.message.isNotEmpty(), "canal físico: aviso presente");
+    check (on1.message.containsIgnoreCase ("manual"), "aviso pede conferência/atuação manual");
+
+    const auto off16 = autoEqPlanPhantom (15, false);
+    check (off16.sendOsc && off16.address == "/headamp/16/phantom",
+           "canal físico 16: endereço auditado");
+    check (near (off16.value, 0.0), "clique desligar envia valor 0");
+
+    // Aux estéreo (índice 16) e inválidos: NENHUM OSC; aviso claro de ativação manual.
+    for (int ch : { 16, 17, -1 })
+    {
+        const auto plan = autoEqPlanPhantom (ch, true);
+        check (! plan.sendOsc, "canal sem pré: NÃO envia OSC");
+        check (plan.unsupported, "canal sem pré: marcado como não suportado");
+        check (plan.address.isEmpty(), "canal sem pré: endereço vazio");
+        check (plan.warning && plan.message.isNotEmpty(), "canal sem pré: aviso presente");
+        check (plan.message.containsIgnoreCase ("manual"), "canal sem pré: aviso pede ativação manual");
+    }
+
+    check (! autoEqRtaChannelHasPreamp (16), "Aux estéreo sem pré-amplificador");
+    check (autoEqRtaChannelHasPreamp (15), "canal físico 16 tem pré-amplificador");
+    check (! autoEqRtaChannelHasPreamp (-1), "canal inválido sem pré-amplificador");
+
+    // +48V nunca entra no restore automático.
+    check (! autoEqRestoreSendsParam ((int) pPhantom), "restore NÃO reenvia pPhantom");
+    check (autoEqRestoreSendsParam ((int) pEqOn), "restore reenvia eq/on");
+    check (autoEqRestoreSendsParam ((int) pLcOn), "restore reenvia preamp/hpon");
+    check (autoEqRestoreSendsParam ((int) pGain), "restore reenvia gain");
+    check (! autoEqRestoreSendsParam (-1) && ! autoEqRestoreSendsParam (kNumParams),
+           "restore ignora id inválido");
+
+    // Regressão textual no Main.cpp: prepareAutoEq não toca em +48V; restore
+    // usa o filtro (nunca sendParam de pPhantom); único envio de pPhantom é o
+    // callback manual onSetPhantom.
+    const auto mainSrc = readRepoSource ("Source/Main.cpp");
+    check (mainSrc.isNotEmpty(), "Source/Main.cpp acessível para a regressão de +48V");
+
+    const int prepPos = mainSrc.indexOf ("void prepareAutoEq()");
+    const int restorePos = mainSrc.indexOf ("void restoreAutoEqSnapshot()");
+    const int afterRestorePos = mainSrc.indexOf ("// Atualização pelo próprio app");
+
+    check (prepPos >= 0 && restorePos > prepPos, "prepare/restore encontrados no Main.cpp");
+
+    if (prepPos >= 0 && restorePos > prepPos)
+    {
+        const auto prepBody = mainSrc.substring (prepPos, restorePos);
+        check (! prepBody.contains ("pPhantom") && ! prepBody.contains ("phantom"),
+               "prepareAutoEq NÃO aciona +48V automaticamente");
+
+        if (afterRestorePos > restorePos)
+        {
+            const auto restoreBody = mainSrc.substring (restorePos, afterRestorePos);
+            check (! restoreBody.contains ("sendParam (rta, pPhantom"),
+                   "restoreAutoEqSnapshot NÃO reenvia pPhantom");
+            check (restoreBody.contains ("autoEqRestoreSendsParam"),
+                   "restoreAutoEqSnapshot usa o filtro de parâmetros (sem pPhantom)");
+        }
+    }
+
+    const int manualPos = mainSrc.indexOf ("win->onSetPhantom");
+    check (manualPos >= 0, "callback manual onSetPhantom existe");
+    check (mainSrc.indexOf ("osc.sendParam (ch, pPhantom") > manualPos,
+           "único envio de pPhantom é no callback manual onSetPhantom");
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -867,6 +966,7 @@ static int runTests()
     testLifecycleStage2ToStage4StopAndClose();
     testThirdOctaveBandsAndClamp();
     testBandLabelsNoCollision();
+    testPhantomManualOnly();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

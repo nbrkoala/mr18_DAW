@@ -345,6 +345,75 @@ void AutoEqWindow::stopPinkNoise()
     stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Ruído rosa parado (kill-switch imediato)."));
 }
 
+bool AutoEqWindow::phantomStateForChannel (int ch) const
+{
+    if (ch < 0 || ch >= 16)
+        return false;
+
+    if (onGetPhantom)
+        return onGetPhantom (ch);
+
+    return phantomOn_[(size_t) ch];
+}
+
+void AutoEqWindow::showPhantomStatus (const juce::String& text, bool warn)
+{
+    phantomStatus_ = text;
+
+    if (phantomStatusLabel_ != nullptr)
+    {
+        phantomStatusLabel_->setText (phantomStatus_, juce::dontSendNotification);
+        phantomStatusLabel_->setColour (juce::Label::textColourId,
+                                        warn ? MixerTheme::amber : MixerTheme::textSecondary);
+    }
+}
+
+void AutoEqWindow::refreshPhantomToggle()
+{
+    if (phantomToggle_ != nullptr)
+        phantomToggle_->setToggleState (phantomStateForChannel (model_.rtaChannel()),
+                                        juce::dontSendNotification);
+}
+
+void AutoEqWindow::handlePhantomToggle (bool on)
+{
+    const int ch = model_.rtaChannel();
+    const bool prev = phantomStateForChannel (ch);
+    const auto plan = autoEqPlanPhantom (ch, on);
+    bool applied = false;
+
+    if (plan.sendOsc)
+    {
+        const bool sent = onSetPhantom ? onSetPhantom (plan.channel, on) : false;
+
+        if (sent)
+        {
+            if (plan.channel >= 0 && plan.channel < 16)
+                phantomOn_[(size_t) plan.channel] = on;
+
+            applied = true;
+            showPhantomStatus (plan.message, plan.warning);
+        }
+        else
+        {
+            showPhantomStatus (juce::String::fromUTF8 (
+                "Não foi possível enviar 48V por OSC (sem conexão ou canal sem pré-amplificador).\n"
+                "Ative/desative o 48V manualmente na mesa ou no app oficial."), true);
+        }
+    }
+    else
+    {
+        // Aux estéreo (sem pré) ou firmware sem suporte: nada é enviado.
+        showPhantomStatus (plan.message, true);
+    }
+
+    if (phantomToggle_ != nullptr)
+        phantomToggle_->setToggleState (applied ? on : prev, juce::dontSendNotification);
+
+    if (onStatus && phantomStatus_.isNotEmpty())
+        onStatus (phantomStatus_);
+}
+
 void AutoEqWindow::startPinkNoise()
 {
     // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
@@ -528,6 +597,8 @@ void AutoEqWindow::showStage1()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        phantomToggle_ = nullptr;
+        phantomStatusLabel_ = nullptr;
     }
 
     auto* panel = new juce::Component();
@@ -668,18 +739,48 @@ void AutoEqWindow::showStage1()
     rtaBox->onChange = [this, rtaBox]
     {
         model_.setRtaChannel (rtaBox->getSelectedId() - 1);
+        phantomStatus_.clear();
+        refreshPhantomToggle();
+        showPhantomStatus (juce::String(), false);
     };
     panel->addAndMakeVisible (rtaBox);
     rtaBox->setBounds (190, 230, 140, 26);
 
+    // +48V MANUAL ao lado do seletor de canal RTA (Etapa 1): nunca é acionado
+    // pelo AutoEQ. Só envia /headamp/NN/phantom (canal físico 1..16) no clique.
+    auto* phantomBtn = new juce::ToggleButton ("48V");
+    phantomBtn->setTooltip (juce::String::fromUTF8 (
+        "Liga/desliga +48V manualmente no canal RTA via /headamp/NN/phantom (canal físico 1–16). "
+        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
+    phantomBtn->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
+    phantomBtn->onClick = [this, phantomBtn]
+    {
+        handlePhantomToggle (phantomBtn->getToggleState());
+    };
+    phantomToggle_ = phantomBtn;
+    panel->addAndMakeVisible (phantomBtn);
+    phantomBtn->setBounds (340, 230, 80, 26);
+
+    auto* phantomStatus = new juce::Label();
+    phantomStatus->setFont (juce::Font (11.0f));
+    phantomStatus->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    phantomStatus->setMinimumHorizontalScale (0.55f);
+    phantomStatus->setJustificationType (juce::Justification::topLeft);
+    phantomStatus->setText (phantomStatus_, juce::dontSendNotification);
+    phantomStatusLabel_ = phantomStatus;
+    panel->addAndMakeVisible (phantomStatus);
+    phantomStatus->setBounds (20, 262, juce::jmax (200, getWidth() - 40), 36);
+
     auto* nextBtn = new juce::TextButton (juce::String::fromUTF8 ("Preparar e avançar →"));
     nextBtn->setTooltip (juce::String::fromUTF8 (
-        "Snapshot do estado atual (mix/on dos 16 canais, EQ/HPF/+48V/Gate/Comp do canal "
-        "RTA e EQ por saída) antes de mutar os canais e preparar a medição."));
+        "Snapshot do estado atual (mix/on dos 16 canais, EQ/HPF/Gate/Comp do canal "
+        "RTA e EQ por saída) antes de mutar os canais e preparar a medição. "
+        "+48V não é alterado automaticamente."));
     nextBtn->onClick = [this]
     {
-        // Snapshot + preparação (mute dos canais, EQ/HPF do RTA off, +48V com
-        // aviso) — implementado pelo MainComponent via OSC real.
+        // Snapshot + preparação (mute dos canais e EQ/HPF do RTA off) —
+        // implementado pelo MainComponent via OSC real. +48V só é alterado
+        // pelo botão manual 48V (nunca aqui).
         if (onPrepare)
             onPrepare();
 
@@ -711,6 +812,8 @@ void AutoEqWindow::showStage2()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        phantomToggle_ = nullptr;
+        phantomStatusLabel_ = nullptr;
     }
 
     auto* panel = new juce::Component();
@@ -771,10 +874,52 @@ void AutoEqWindow::showStage2()
         "O Auto-Gain sobe o nível em passos curtos e aborta em clip. Após o Auto-Gain, "
         "o ajuste manual fica liberado e o botão \"Medir\" é exibido."),
         juce::dontSendNotification);
+    info->setFont (juce::Font (11.0f));
     info->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    info->setMinimumHorizontalScale (0.8f);
+    info->setMinimumHorizontalScale (0.7f);
     panel->addAndMakeVisible (info);
-    info->setBounds (20, 150, 690, 36);
+    info->setBounds (20, 148, juce::jmax (200, getWidth() - 40), 30);
+
+    // Canal RTA + botão 48V MANUAL também na Etapa 2. O canal é definido na
+    // Etapa 1 (snapshot/preparação usam o mesmo canal); aqui fica só visível.
+    auto* rta2Label = new juce::Label();
+    rta2Label->setText (juce::String::fromUTF8 ("Canal RTA:"), juce::dontSendNotification);
+    rta2Label->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (rta2Label);
+    rta2Label->setBounds (20, 186, 90, 24);
+
+    auto* rta2Box = new juce::ComboBox();
+    for (int ch = 0; ch < 16; ++ch)
+        rta2Box->addItem ("Canal " + juce::String (ch + 1).paddedLeft ('0', 2), ch + 1);
+    rta2Box->addItem (juce::String::fromUTF8 ("Aux estéreo"), 17);
+    rta2Box->setSelectedId (model_.rtaChannel() >= 16 ? 17 : model_.rtaChannel() + 1,
+                            juce::dontSendNotification);
+    rta2Box->setEnabled (false);   // alterado só na Etapa 1 (antes do snapshot)
+    panel->addAndMakeVisible (rta2Box);
+    rta2Box->setBounds (115, 186, 150, 26);
+
+    auto* phantomBtn2 = new juce::ToggleButton ("48V");
+    phantomBtn2->setTooltip (juce::String::fromUTF8 (
+        "Liga/desliga +48V manualmente no canal RTA via /headamp/NN/phantom (canal físico 1–16). "
+        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
+    phantomBtn2->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
+    phantomBtn2->onClick = [this, phantomBtn2]
+    {
+        handlePhantomToggle (phantomBtn2->getToggleState());
+    };
+    phantomToggle_ = phantomBtn2;
+    panel->addAndMakeVisible (phantomBtn2);
+    phantomBtn2->setBounds (280, 186, 80, 26);
+
+    auto* phantomStatus2 = new juce::Label();
+    phantomStatus2->setFont (juce::Font (11.0f));
+    phantomStatus2->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    phantomStatus2->setMinimumHorizontalScale (0.55f);
+    phantomStatus2->setJustificationType (juce::Justification::topLeft);
+    phantomStatus2->setText (phantomStatus_, juce::dontSendNotification);
+    phantomStatusLabel_ = phantomStatus2;
+    panel->addAndMakeVisible (phantomStatus2);
+    phantomStatus2->setBounds (20, 216, juce::jmax (200, getWidth() - 40), 34);
 
     // Ajuste manual do nível do ruído rosa: liberado após o Auto-Gain.
     levelLabel_ = new juce::Label();
@@ -782,7 +927,7 @@ void AutoEqWindow::showStage2()
                           juce::dontSendNotification);
     levelLabel_->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (levelLabel_);
-    levelLabel_->setBounds (20, 196, 220, 24);
+    levelLabel_->setBounds (20, 254, 220, 24);
 
     noiseLevelSlider_ = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
     noiseLevelSlider_->setRange (0.0, 1.0, 0.001);
@@ -796,7 +941,7 @@ void AutoEqWindow::showStage2()
             safeLevel->lifecycle_.noise().setLevel ((float) safeLevel->noiseLevelSlider_->getValue());
     };
     panel->addAndMakeVisible (noiseLevelSlider_);
-    noiseLevelSlider_->setBounds (250, 196, 300, 26);
+    noiseLevelSlider_->setBounds (250, 254, 300, 26);
 
     // Gráfico ao vivo: enviado (ruído rosa de referência) x captado (microfone),
     // 1/3 de oitava via pocketfft. Atualizado pelo timer a partir dos ring
@@ -808,12 +953,12 @@ void AutoEqWindow::showStage2()
     graphHint->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     graphHint->setMinimumHorizontalScale (0.8f);
     panel->addAndMakeVisible (graphHint);
-    graphHint->setBounds (20, 232, 690, 18);
+    graphHint->setBounds (20, 288, 690, 18);
 
     graph_ = new AutoEqGraphComponent();
     panel->addAndMakeVisible (graph_);
-    graph_->setBounds (20, 254, juce::jmax (200, getWidth() - 40),
-                       juce::jmax (150, getHeight() - 324));
+    graph_->setBounds (20, 308, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (120, getHeight() - 372));
 
     measureBtn_ = new juce::TextButton (juce::String::fromUTF8 ("Medir →"));
     measureBtn_->setEnabled (false);
@@ -846,6 +991,8 @@ void AutoEqWindow::showStage3()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        phantomToggle_ = nullptr;
+        phantomStatusLabel_ = nullptr;
     }
 
     auto* panel = new juce::Component();
@@ -919,6 +1066,8 @@ void AutoEqWindow::showStage4()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        phantomToggle_ = nullptr;
+        phantomStatusLabel_ = nullptr;
     }
 
     auto* panel = new juce::Component();
@@ -1034,7 +1183,14 @@ void AutoEqWindow::showStage4()
     keepBtn->setToggleState (keepCorrection_, juce::dontSendNotification);
     keepBtn->onClick = [this, keepBtn] { keepCorrection_ = keepBtn->getToggleState(); };
     panel->addAndMakeVisible (keepBtn);
-    keepBtn->setBounds (380, getHeight() - 60, 190, 28);
+    keepBtn->setBounds (380, getHeight() - 60, 175, 28);
+
+    // Voltar à Etapa 3 (medição), preservando a última medição/curvas.
+    auto* backBtn = new juce::TextButton (juce::String::fromUTF8 ("Voltar"));
+    backBtn->setTooltip (juce::String::fromUTF8 ("Voltar à Etapa 3 (medição sequencial)."));
+    backBtn->onClick = [this] { showStage3(); };
+    panel->addAndMakeVisible (backBtn);
+    backBtn->setBounds (565, getHeight() - 60, 70, 28);
 
     // Kill-switch visível também na Etapa 4: para o ruído rosa na hora.
     auto* stopNoiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar ruído"));
@@ -1042,7 +1198,7 @@ void AutoEqWindow::showStage4()
         "Kill-switch: zera o ruído rosa e cancela o Auto-Gain imediatamente."));
     stopNoiseBtn->onClick = [this] { stopPinkNoise(); };
     panel->addAndMakeVisible (stopNoiseBtn);
-    stopNoiseBtn->setBounds (getWidth() - 140, getHeight() - 60, 120, 28);
+    stopNoiseBtn->setBounds (getWidth() - 120, getHeight() - 60, 120, 28);
 
     content_ = panel;
     addAndMakeVisible (content_);

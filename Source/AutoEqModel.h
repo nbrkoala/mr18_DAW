@@ -128,6 +128,66 @@ inline std::array<bool, kNumChannels> autoEqRestoreMixOnExcludingRta (const Auto
     return out;
 }
 
+// ============================================================================
+// +48V do canal RTA — SOMENTE manual (botão 48V). O AutoEQ nunca liga/desliga
+// +48V sozinho na preparação, na medição nem no restore.
+// Único endereço OSC auditado: paramAddress(ch, pPhantom) = "/headamp/NN/phantom"
+// (XAirParams.h; Conv::Int 0/1), e apenas para canais físicos 1..16 (índice
+// interno 0..15). O Aux estéreo (índice 16) não tem pré-amplificador.
+// ============================================================================
+inline bool autoEqRtaChannelHasPreamp (int rtaChannel)
+{
+    return rtaChannel >= 0 && rtaChannel < 16;
+}
+
+// O restore do AutoEQ nunca reenvia pPhantom por OSC.
+inline bool autoEqRestoreSendsParam (int paramId)
+{
+    return paramId >= 0 && paramId < kNumParams && paramId != (int) pPhantom;
+}
+
+struct AutoEqPhantomPlan
+{
+    bool sendOsc = false;     // true: envia o endereço auditado no canal escolhido
+    int channel = -1;         // índice interno do canal (0..15)
+    double value = 0.0;       // 1.0 = ligar, 0.0 = desligar
+    bool unsupported = false; // firmware/canal sem suporte a +48V por OSC
+    bool warning = true;      // sempre orientar conferência/manual (sem confirmação do firmware)
+    juce::String address;     // vazio quando não envia
+    juce::String message;     // aviso claro para a UI/status
+};
+
+// Plano do clique manual no botão 48V: decide se envia OSC (só canal com pré)
+// e qual aviso exibir. Não executa I/O — o MainComponent envia via sendParam.
+inline AutoEqPhantomPlan autoEqPlanPhantom (int rtaChannel, bool on)
+{
+    AutoEqPhantomPlan p;
+    p.channel = rtaChannel;
+    p.value = on ? 1.0 : 0.0;
+
+    if (! autoEqRtaChannelHasPreamp (rtaChannel))
+    {
+        p.sendOsc = false;
+        p.unsupported = true;
+        p.warning = true;
+        p.message = juce::String::fromUTF8 (
+            "Canal RTA Aux estéreo (sem pré-amplificador): o firmware não suporta 48V por OSC.\n"
+            "Ative o 48V manualmente na mesa ou no app oficial (canal físico 1–16).");
+        return p;
+    }
+
+    p.sendOsc = true;
+    p.address = paramAddress (rtaChannel, pPhantom);   // "/headamp/NN/phantom"
+    p.warning = true;
+    p.message = juce::String::fromUTF8 ("48V ")
+                    + (on ? "enviado (" : "desligado (")
+                    + p.address + (on ? " = 1)" : " = 0)")
+                    + juce::String::fromUTF8 (
+                        " — o firmware não confirma o estado; se o 48V não mudar, "
+                        "ative/desative manualmente na mesa ou no app oficial.");
+    return p;
+}
+
 // Snapshot isolado de EQ de uma saída (para restaurar ao fechar).
 struct AutoEqEqSnapshot
 {
