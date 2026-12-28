@@ -564,6 +564,19 @@ void AutoEqWindow::reopen()
     vuClipNotified_ = false;
     engine_.resetVu();          // pico/clip do VU zerados na reabertura
     phantomShownValid_ = false; // ressync do +48V na reabertura
+
+    // Slot FX: correções/medição/snapshot/verificação zerados (a seleção de
+    // slot/modo é preferência do usuário e é mantida).
+    fxCorrL_.fill (0.0f);
+    fxCorrR_.fill (0.0f);
+    dualMeasuredL_ = false;
+    dualMeasuredR_ = false;
+    dualGraphSideR_ = false;
+    fxSnapshotTaken_ = false;
+    fxVerifyPending_ = false;
+    fxBadgeDetail_.clear();
+    fxCachedSnapshot_ = AutoEqFxSnapshot {};
+
     model_.reset();
     showStage1();
 
@@ -1063,6 +1076,21 @@ void AutoEqWindow::timerCallback()
     if (stage_ == Stage::Stage1)
         refreshPhantomReadbackUi();
 
+    // Slot FX: confirma a aplicação por readback e captura o snapshot de
+    // Restore assim que o readback do tipo chegar.
+    verifyFxApplyReadback();
+
+    if (! fxSnapshotTaken_ && onGetFxValue)
+    {
+        float typeV = 0.0f;
+
+        if (onGetFxValue (autoEqFxTypeAddress (fxSlot_), typeV))
+        {
+            refreshFxReadbackSnapshot();
+            fxSnapshotTaken_ = true;
+        }
+    }
+
     updateMeters();
 }
 
@@ -1329,6 +1357,77 @@ void AutoEqWindow::showStage1()
     };
     panel->addAndMakeVisible (modeBox);
     modeBox->setBounds (140, 184, 120, 26);
+
+    // Slot FX (FX 1..FX 4) + modo de aplicação direta na Midas MR18:
+    //  Stereo (L+R)         → Stereo Graphic EQ (31 bandas, /fx/N/type = 28);
+    //  Dual (L e R separados) → Dual Graphic EQ (L/R independentes, type = 27,
+    //                            medição com isolamento USB L/R na Etapa 3).
+    // A aplicação usa insert automático na saída selecionada (Main LR ou Bus
+    // 1–6) via /lr|/bus/insert/{sel,on} — endereços verificados no catálogo
+    // OSC X-Air/MR18; falhas de envio são registradas no badge com o endereço
+    // exato (nunca fingir sucesso).
+    auto* fxSlotLabel = new juce::Label();
+    fxSlotLabel->setText (juce::String::fromUTF8 ("Slot FX:"), juce::dontSendNotification);
+    fxSlotLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (fxSlotLabel);
+    fxSlotLabel->setBounds (270, 184, 60, 24);
+
+    auto* fxSlotBox = new juce::ComboBox();
+    for (int i = 1; i <= kAutoEqFxSlots; ++i)
+        fxSlotBox->addItem ("FX " + juce::String (i), i);
+    fxSlotBox->setSelectedId (juce::jlimit (1, kAutoEqFxSlots, fxSlot_), juce::dontSendNotification);
+    fxSlotBox->setTooltip (juce::String::fromUTF8 (
+        "Slot de FX da MR18 usado na aplicação direta (Stereo/Dual Graphic EQ). "
+        "Trocar o slot invalida o snapshot de Restore até novo readback."));
+    fxSlotBox->onChange = [this, fxSlotBox]
+    {
+        fxSlot_ = juce::jlimit (1, kAutoEqFxSlots, fxSlotBox->getSelectedId());
+        fxSnapshotTaken_ = false;
+        fxCachedSnapshot_ = AutoEqFxSnapshot {};
+
+        if (onRequestFxState)
+            onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+    };
+    panel->addAndMakeVisible (fxSlotBox);
+    fxSlotBox->setBounds (335, 184, 80, 26);
+
+    auto* fxModeLabel = new juce::Label();
+    fxModeLabel->setText (juce::String::fromUTF8 ("Modo FX:"), juce::dontSendNotification);
+    fxModeLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (fxModeLabel);
+    fxModeLabel->setBounds (425, 184, 70, 24);
+
+    auto* fxModeBox = new juce::ComboBox();
+    fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Stereo), 1);
+    fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Dual), 2);
+    fxModeBox->setSelectedId (fxMode_ == AutoEqFxMode::Stereo ? 1 : 2, juce::dontSendNotification);
+    fxModeBox->setTooltip (juce::String::fromUTF8 (
+        "Stereo (L+R): um Graphic EQ de 31 bandas para o par. "
+        "Dual (L e R separados): Dual Graphic EQ com curvas/faders independentes "
+        "e medição com isolamento L/R (Etapa 3 exige as duas capturas)."));
+    fxModeBox->onChange = [this, fxModeBox]
+    {
+        const auto newMode = fxModeBox->getSelectedId() == 2 ? AutoEqFxMode::Dual
+                                                             : AutoEqFxMode::Stereo;
+
+        if (newMode != fxMode_)
+        {
+            fxMode_ = newMode;
+            // Trocar o modo invalida a medição (Dual exige L e R; Stereo
+            // re-mede a curva única).
+            dualMeasuredL_ = false;
+            dualMeasuredR_ = false;
+            hasMeasurement_ = false;
+            fxCorrL_.fill (0.0f);
+            fxCorrR_.fill (0.0f);
+            fxVerifyPending_ = false;
+        }
+
+        if (onRequestFxState)
+            onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+    };
+    panel->addAndMakeVisible (fxModeBox);
+    fxModeBox->setBounds (500, 184, 200, 26);
 
     // Input (microfone): canal físico do microfone de medição.
     auto* rtaLabel = new juce::Label();
@@ -1639,11 +1738,20 @@ void AutoEqWindow::showStage3()
 
     // Botão explícito: mede SOMENTE a saída já selecionada na Etapa 1. A
     // validação de divergência de EQ ocorre apenas no clique deste botão.
-    auto* measureBtn = new juce::TextButton (autoEqMeasureSelectedButtonLabel (out.name));
+    // Modo Dual: duas capturas (L com R mudo; R com L mudo) via isolamento
+    // do par USB de reprodução — a Etapa 4 só libera com L e R medidos.
+    const bool dualMeasure = (fxMode_ == AutoEqFxMode::Dual);
+
+    auto* measureBtn = new juce::TextButton (dualMeasure
+                                                 ? juce::String::fromUTF8 ("Medir L e R: ") + out.name
+                                                 : autoEqMeasureSelectedButtonLabel (out.name));
     measureBtn->setTooltip (juce::String::fromUTF8 (
-        "Mede apenas a saída selecionada na Etapa 1. A verificação do tipo de EQ "
-        "(PEQ/GEQ/TEQ) ocorre somente aqui, no clique."));
-    measureBtn->onClick = [this] { onMeasureSelectedOutput(); };
+        dualMeasure
+            ? "Modo Dual: mede L e R separadamente (isola o par USB de reprodução "
+              "por captura). A verificação do tipo de EQ ocorre somente aqui."
+            : "Mede apenas a saída selecionada na Etapa 1. A verificação do tipo de EQ "
+              "(PEQ/GEQ/TEQ) ocorre somente aqui, no clique."));
+    measureBtn->onClick = [this] { startMeasurementForCurrentMode (currentOutputIndex_); };
     stage3MeasureBtn_ = measureBtn;
     panel->addAndMakeVisible (measureBtn);
     measureBtn->setBounds (20, 84, 320, 34);
@@ -1796,6 +1904,11 @@ void AutoEqWindow::showStage4()
     lifecycle_.panicStopPinkNoise();
     cancelAutoGain();
 
+    // Prime o readback do slot FX (snapshot de Restore + confirmação após
+    // Aplicar). Só requisita uma vez enquanto o snapshot não foi capturado.
+    if (onRequestFxState && ! fxSnapshotTaken_)
+        onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+
     destroyContent();
 
     const auto contentArea = contentBounds();
@@ -1806,16 +1919,36 @@ void AutoEqWindow::showStage4()
 
     auto* panel = new juce::Component();
 
+    // Modo Dual: duas colunas de 31 faders (L e R independentes) + seletor de
+    // curva no gráfico. Stereo: coluna única (curva vale para L+R).
+    const bool dual = (fxMode_ == AutoEqFxMode::Dual);
+
     auto* title = new juce::Label();
     title->setText (juce::String::fromUTF8 ("AutoEQ — Etapa 4: Antes / Correção aplicada / Depois"),
                     juce::dontSendNotification);
     title->setFont (juce::Font (16.0f, juce::Font::bold));
     title->setColour (juce::Label::textColourId, MixerTheme::textPrimary);
     panel->addAndMakeVisible (title);
-    title->setBounds (20, 16, 650, 28);
+    title->setBounds (20, 16, dual ? 470 : 650, 28);
 
     const int areaX = 20;
     const int areaW = juce::jmax (200, W - 40);
+
+    // Seletor de curva do gráfico (só Dual): L ou R.
+    if (dual)
+    {
+        auto* curveL = new juce::TextButton (juce::String::fromUTF8 ("Curva L"));
+        curveL->setTooltip (juce::String::fromUTF8 ("Mostra a curva Antes/Correção/Depois do lado esquerdo."));
+        curveL->onClick = [this] { dualGraphSideR_ = false; updateStage4GraphCorrection(); };
+        panel->addAndMakeVisible (curveL);
+        curveL->setBounds (W - 190, 18, 85, 24);
+
+        auto* curveR = new juce::TextButton (juce::String::fromUTF8 ("Curva R"));
+        curveR->setTooltip (juce::String::fromUTF8 ("Mostra a curva Antes/Correção/Depois do lado direito."));
+        curveR->onClick = [this] { dualGraphSideR_ = true; updateStage4GraphCorrection(); };
+        panel->addAndMakeVisible (curveR);
+        curveR->setBounds (W - 100, 18, 80, 24);
+    }
 
     // Gráfico sobreposto Antes (captado) / Correção aplicada / Depois (estimada).
     const int graphY = 50;
@@ -1824,51 +1957,87 @@ void AutoEqWindow::showStage4()
     panel->addAndMakeVisible (graph_);
     graph_->setBounds (areaX, graphY, areaW, graphH);
 
-    if (hasMeasurement_)
-        if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
-            graph->setCorrection (beforeErrorDb_, correctionDb_, afterErrorDb_);
+    if (hasMeasurement_ || dualMeasuredL_ || dualMeasuredR_)
+        updateStage4GraphCorrection();
 
-    // 31 faders editáveis (correção por banda, -15..+3 dB).
+    // Faders editáveis (correção por banda, -15..+3 dB). Dual: duas colunas.
+    const int colGap = dual ? 24 : 0;
+    const int colW = dual ? juce::jmax (200, (areaW - colGap) / 2) : areaW;
     const int faderH = 110;
     const int rowY = graphY + graphH + 10;
-    const int spacing = areaW / 31;
-    const int faderW = juce::jmax (10, juce::jmin (16, spacing - 6));
-
-    for (int b = 0; b < 31; ++b)
-    {
-        auto* slider = new juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox);
-        slider->setRange (-15.0, 3.0, 0.5);   // corte até -15 dB; reforço máx. +3 dB
-        slider->setValue (model_.geqGain (b));
-        slider->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        slider->setColour (juce::Slider::trackColourId, MixerTheme::focus);
-        slider->setColour (juce::Slider::thumbColourId, MixerTheme::textPrimary);
-        slider->onValueChange = [this, b, slider] { model_.setGeqGain (b, slider->getValue()); };
-        slider->setTooltip (autoEqFormatBandLabel (b)
-                                + juce::String::fromUTF8 (" Hz — ")
-                                + juce::String (model_.geqGain (b), 1) + " dB");
-        panel->addAndMakeVisible (slider);
-
-        const int centerX = areaX + (int) std::lround ((double) spacing * ((double) b + 0.5));
-        slider->setBounds (centerX - faderW / 2, rowY, faderW, faderH);
-    }
+    const int spacing = colW / 31;
+    const int faderW = juce::jmax (6, juce::jmin (16, spacing - 4));
 
     // Rótulos das 31 bandas em DUAS fileiras alternadas (zero sobreposição de
     // largura mesmo na largura mínima de 760 px): a célula de cada fileira tem
     // o dobro do espaçamento entre bandas.
     const int labelsY = rowY + faderH + 4;
     const int labelRowH = 14;
-    const auto labelRects = autoEqLayoutBandLabels (areaX, labelsY, areaW, labelRowH, 2);
 
-    for (const auto& r : labelRects)
+    for (int side = 0; side < (dual ? 2 : 1); ++side)
     {
-        auto* freqLabel = new juce::Label();
-        freqLabel->setText (r.text, juce::dontSendNotification);
-        freqLabel->setFont (MixerTheme::monoFont (9.0f, false));
-        freqLabel->setJustificationType (juce::Justification::centred);
-        freqLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-        freqLabel->setInterceptsMouseClicks (false, false);
-        panel->addAndMakeVisible (freqLabel);
-        freqLabel->setBounds (r.x, r.y, r.w, r.h);
+        const int colX = areaX + side * (colW + colGap);
+
+        if (dual)
+        {
+            auto* sideLabel = new juce::Label();
+            sideLabel->setText (side == 0 ? juce::String::fromUTF8 ("L (esquerdo)")
+                                          : juce::String::fromUTF8 ("R (direito)"),
+                                juce::dontSendNotification);
+            sideLabel->setFont (juce::Font (12.0f, juce::Font::bold));
+            sideLabel->setJustificationType (juce::Justification::centred);
+            sideLabel->setColour (juce::Label::textColourId,
+                                  side == 0 ? MixerTheme::focus : MixerTheme::meterGreen);
+            panel->addAndMakeVisible (sideLabel);
+            sideLabel->setBounds (colX, rowY - 18, colW, 16);
+        }
+
+        for (int b = 0; b < 31; ++b)
+        {
+            auto* slider = new juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox);
+            slider->setRange (-15.0, 3.0, 0.5);   // corte até -15 dB; reforço máx. +3 dB
+            slider->setValue (side == 0 ? (double) fxCorrL_[(size_t) b]
+                                        : (double) fxCorrR_[(size_t) b]);
+            slider->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+            slider->setColour (juce::Slider::trackColourId, MixerTheme::focus);
+            slider->setColour (juce::Slider::thumbColourId, MixerTheme::textPrimary);
+            slider->onValueChange = [this, side, b, slider]
+            {
+                if (side == 0)
+                {
+                    fxCorrL_[(size_t) b] = (float) slider->getValue();
+                    model_.setGeqGain (b, slider->getValue());   // compat. com o store GEQ
+                }
+                else
+                {
+                    fxCorrR_[(size_t) b] = (float) slider->getValue();
+                }
+
+                updateStage4GraphCorrection();
+            };
+            slider->setTooltip (juce::String (side == 0 ? "L · " : "R · ")
+                                    + autoEqFormatBandLabel (b)
+                                    + juce::String::fromUTF8 (" Hz — ")
+                                    + juce::String (slider->getValue(), 1) + " dB");
+            panel->addAndMakeVisible (slider);
+
+            const int centerX = colX + (int) std::lround ((double) spacing * ((double) b + 0.5));
+            slider->setBounds (centerX - faderW / 2, rowY, faderW, faderH);
+        }
+
+        const auto labelRects = autoEqLayoutBandLabels (colX, labelsY, colW, labelRowH, 2);
+
+        for (const auto& r : labelRects)
+        {
+            auto* freqLabel = new juce::Label();
+            freqLabel->setText (r.text, juce::dontSendNotification);
+            freqLabel->setFont (MixerTheme::monoFont (9.0f, false));
+            freqLabel->setJustificationType (juce::Justification::centred);
+            freqLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+            freqLabel->setInterceptsMouseClicks (false, false);
+            panel->addAndMakeVisible (freqLabel);
+            freqLabel->setBounds (r.x, r.y, r.w, r.h);
+        }
     }
 
     // Rótulos claros das três curvas + estado do ruído.
@@ -2071,6 +2240,147 @@ void AutoEqWindow::onCancelAutoGain()
     stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Auto-Gain cancelado; ruído rosa desligado."));
 }
 
+void AutoEqWindow::startMeasurementForCurrentMode (int outputIndex)
+{
+    // A medição usa sempre a saída selecionada na Etapa 1 (currentOutputIndex_);
+    // o parâmetro mantém o dispatcher explícito para o fallback manual.
+    (void) outputIndex;
+
+    if (fxMode_ == AutoEqFxMode::Dual)
+        onMeasureDual();
+    else
+        onMeasureSelectedOutput();
+}
+
+void AutoEqWindow::onMeasureDual()
+{
+    const int outIdx = currentOutputIndex_;
+
+    if (outIdx < 0 || outIdx >= model_.numOutputs())
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("Saída inválida para medição."));
+        return;
+    }
+
+    const auto& out = model_.output (outIdx);
+    const auto chosen = model_.mode();
+    const auto actual = autoEqModeStore().modeFor (out.busIndex);
+
+    // Validação de divergência de EQ: SOMENTE aqui, no clique (mesma regra do
+    // modo Stereo). Divergente → fallback manual; correto → sequências Dual.
+    switch (autoEqEvaluateMeasureGate (outIdx, model_.numOutputs(), chosen, actual))
+    {
+        case AutoEqMeasureGate::InvalidOutput:
+            if (onStatus)
+                onStatus (juce::String::fromUTF8 ("Saída inválida para medição."));
+            return;
+
+        case AutoEqMeasureGate::ModeDiverged:
+            onShowManualFallback (out.name, outIdx, chosen, actual);
+            return;
+
+        case AutoEqMeasureGate::Ready:
+        default:
+            startDualMeasurement();
+            return;
+    }
+}
+
+// Sequência Dual: captura L (USB R mudo) → captura R (USB L mudo) → repõe o
+// par USB. Esperas curtas via Timer::callAfterDelay (message thread; nada de
+// sleep) para o paridade de nível se estabilizar antes de cada captura.
+void AutoEqWindow::startDualMeasurement()
+{
+    // Captura L: muta o lado direito do par USB de reprodução (canal físico 18,
+    // índice 17). O par USB estéreo são os canais físicos 17/18 (índices
+    // 16/17) — fonte do ruído rosa do AutoEQ.
+    muteUsbSides (false, true);
+
+    juce::Timer::callAfterDelay (450, [safe = juce::Component::SafePointer<AutoEqWindow> (this)]
+    {
+        if (safe == nullptr)
+            return;
+
+        safe->measureDualSide (false);
+
+        // Captura R: repõe o lado direito e muta o esquerdo (canal físico 17).
+        safe->muteUsbSides (true, false);
+
+        juce::Timer::callAfterDelay (450, [safe2 = safe]
+        {
+            if (safe2 == nullptr)
+                return;
+
+            safe2->measureDualSide (true);
+            safe2->muteUsbSides (false, false);   // repõe ambos os lados
+            safe2->showStage3Result();
+        });
+    });
+}
+
+void AutoEqWindow::measureDualSide (bool rightSide)
+{
+    const int outIdx = currentOutputIndex_;
+
+    if (outIdx < 0 || outIdx >= model_.numOutputs())
+        return;
+
+    auto m = engine_.measureOutput (outIdx, 8.0);
+
+    if (! m.ok)
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("Falha ao medir a saída selecionada."));
+        return;
+    }
+
+    lastMeasuredOutputIndex_ = outIdx;
+    stage3BlockedHint_ = false;
+
+    if (rightSide)
+    {
+        fxCorrR_ = m.correctionDb;
+        dualBeforeR_ = m.beforeErrorDb;
+        dualAfterR_ = m.afterErrorDb;
+        dualMeasuredR_ = true;
+    }
+    else
+    {
+        fxCorrL_ = m.correctionDb;
+        dualBeforeL_ = m.beforeErrorDb;
+        dualAfterL_ = m.afterErrorDb;
+        dualMeasuredL_ = true;
+    }
+
+    // Tela de resultado mostra a última captura; a curva única (gráfico de
+    // resultado) reflete o lado medido por último.
+    beforeErrorDb_ = rightSide ? dualBeforeR_ : dualBeforeL_;
+    correctionDb_  = rightSide ? fxCorrR_     : fxCorrL_;
+    afterErrorDb_  = rightSide ? dualAfterR_  : dualAfterL_;
+
+    // Gate da Etapa 3 em Dual: só libera com L E R medidos da saída atual.
+    hasMeasurement_ = autoEqDualMeasurementComplete (dualMeasuredL_, dualMeasuredR_)
+                      && lastMeasuredOutputIndex_ == currentOutputIndex_;
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("Medição Dual ")
+                  + (rightSide ? "R" : "L")
+                  + juce::String::fromUTF8 (hasMeasurement_
+                                                ? " concluída (L e R prontos)."
+                                                : " concluída — falta o outro lado."));
+}
+
+void AutoEqWindow::muteUsbSides (bool muteLeft, bool muteRight)
+{
+    // Par USB estéreo de reprodução: canais físicos 17/18 (índices 16/17).
+    if (onSetChannelMute)
+    {
+        onSetChannelMute (16, muteLeft);
+        onSetChannelMute (17, muteRight);
+    }
+}
+
 void AutoEqWindow::onMeasureSelectedOutput()
 {
     const int outIdx = currentOutputIndex_;
@@ -2141,6 +2451,16 @@ void AutoEqWindow::applyMeasurement (const AutoEqEngine::Measurement& m, int out
     correctionDb_ = m.correctionDb;
     afterErrorDb_ = m.afterErrorDb;
 
+    // Correção do slot FX (Stereo: curva única vale para L e R).
+    fxCorrL_ = m.correctionDb;
+    fxCorrR_ = m.correctionDb;
+    dualBeforeL_ = m.beforeErrorDb;
+    dualAfterL_ = m.afterErrorDb;
+    dualBeforeR_ = m.beforeErrorDb;
+    dualAfterR_ = m.afterErrorDb;
+    dualMeasuredL_ = true;
+    dualMeasuredR_ = true;
+
     if (graph_ != nullptr && ! stage3ShowingResult_)
         if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
             graph->setSpectrum (m.sentDb, m.capturedDb);
@@ -2184,11 +2504,12 @@ void AutoEqWindow::onShowManualFallback (const juce::String& outputName, int out
         {
             case AutoEqFallbackAction::Proceed:      // "Já mudei — Medir"
                 // Usuário confirmou a troca manual: sincroniza a saída alvo com
-                // o modo escolhido na Etapa 1 e mede a saída selecionada.
+                // o modo escolhido na Etapa 1 e mede a saída selecionada
+                // (Stereo: curva única; Dual: sequências L e R).
                 if (autoEqModeStore().modeFor (safe->model_.output (outputIndex).busIndex) != chosenMode)
                     autoEqModeStore().setModeFor (safe->model_.output (outputIndex).busIndex, chosenMode);
 
-                safe->performMeasurement (outputIndex);
+                safe->startMeasurementForCurrentMode (outputIndex);
                 break;
 
             case AutoEqFallbackAction::UseNativePeq: // "Usar PEQ nativo"
@@ -2199,7 +2520,7 @@ void AutoEqWindow::onShowManualFallback (const juce::String& outputName, int out
                 if (safe->onStatus)
                     safe->onStatus (juce::String::fromUTF8 ("Modo PEQ nativo selecionado."));
 
-                safe->performMeasurement (outputIndex);
+                safe->startMeasurementForCurrentMode (outputIndex);
                 break;
 
             case AutoEqFallbackAction::Cancel:       // "Voltar" — volta à Etapa 2 sem medir.
@@ -2234,6 +2555,16 @@ void AutoEqWindow::onReset()
     // Reset padrão: 31 bandas zeradas + todas as saídas de volta a Full Range
     // (HPF/LPF desligados), mantendo o canal de Input e o modo.
     model_.reset();
+
+    // Zerar também zera as correções do slot FX e RESTAURA a mesa (snapshot
+    // do slot ou GEQ flat + insert desligado — honesto, sem estado inventado).
+    fxCorrL_.fill (0.0f);
+    fxCorrR_.fill (0.0f);
+    dualMeasuredL_ = false;
+    dualMeasuredR_ = false;
+
+    if (onSendFxStep && fxSnapshotTaken_)
+        applyFxToDesk (true);
 
     // Badge persistente: se havia correção aplicada/enviada, o Zerar deixa a
     // mesa pendente de restauração; caso contrário segue apenas local.
@@ -2367,6 +2698,208 @@ void AutoEqWindow::refreshAbUi()
 //==============================================================================
 // Etapa 4: Aplicar / Aplicar e fechar + badge persistente do status da mesa.
 //==============================================================================
+int AutoEqWindow::fxTargetBusIndex() const
+{
+    const int idx = juce::jlimit (0, model_.numOutputs() - 1, currentOutputIndex_);
+    return model_.output (idx).busIndex;   // -1 = Main LR; 0..5 = Bus 1..6
+}
+
+int AutoEqWindow::fxBandParCount() const
+{
+    return fxMode_ == AutoEqFxMode::Dual ? 64 : 32;
+}
+
+void AutoEqWindow::updateStage4GraphCorrection()
+{
+    if (graph_ == nullptr)
+        return;
+
+    auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_);
+
+    if (graph == nullptr)
+        return;
+
+    // Dual: curva do lado selecionado (toggle Curva L/R); Stereo: curva única.
+    const bool showR = (fxMode_ == AutoEqFxMode::Dual) && dualGraphSideR_;
+
+    graph->setCorrection (showR ? dualBeforeR_ : dualBeforeL_,
+                          showR ? fxCorrR_     : fxCorrL_,
+                          showR ? dualAfterR_  : dualAfterL_);
+}
+
+std::vector<juce::String> AutoEqWindow::sendFxSteps (const std::vector<AutoEqFxApplyStep>& steps,
+                                                     int& sentCount)
+{
+    sentCount = 0;
+    std::vector<juce::String> failed;
+
+    for (const auto& s : steps)
+    {
+        const bool ok = onSendFxStep && onSendFxStep (s.address, s.value, s.asInt);
+
+        if (ok)
+            ++sentCount;
+        else
+            failed.push_back (s.address);   // endereço EXATO que falhou (OSC inativo/rejeitado)
+    }
+
+    return failed;
+}
+
+// Snapshot de Restore a partir do readback em cache do slot FX (tipo, bandas
+// e insert). Sem readback da mesa, o snapshot fica vazio e o restore cai em
+// GEQ flat + insert desligado (honesto — nunca inventa estado anterior).
+void AutoEqWindow::refreshFxReadbackSnapshot()
+{
+    if (! onGetFxValue)
+        return;
+
+    AutoEqFxSnapshot snap;
+    snap.slot = fxSlot_;
+    snap.mode = fxMode_;
+
+    float v = 0.0f;
+
+    if (onGetFxValue (autoEqFxTypeAddress (fxSlot_), v))
+    {
+        snap.hasType = true;
+        snap.typeValue = (int) std::lround (v);
+    }
+
+    const int bus = fxTargetBusIndex();
+    const auto selAddr = bus < 0 ? autoEqLrInsertSelAddress() : autoEqBusInsertSelAddress (bus + 1);
+    const auto onAddr  = bus < 0 ? autoEqLrInsertOnAddress()  : autoEqBusInsertOnAddress (bus + 1);
+    float sel = 0.0f, on = 0.0f;
+    const bool hasSel = onGetFxValue (selAddr, sel);
+    const bool hasOn = onGetFxValue (onAddr, on);
+
+    if (hasSel || hasOn)
+    {
+        snap.hasInsert = true;
+        snap.insertSel = (int) std::lround (sel);
+        snap.insertOn = on > 0.5f;
+    }
+
+    bool anyBand = false;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        if (onGetFxValue (autoEqFxParAddress (fxSlot_, autoEqFxBandParIndex (fxMode_, b, false)), v))
+        {
+            snap.gainsL[(size_t) b] = autoEqGeqOsc01ToDb (v);
+            anyBand = true;
+        }
+
+        if (fxMode_ == AutoEqFxMode::Dual
+            && onGetFxValue (autoEqFxParAddress (fxSlot_, autoEqFxBandParIndex (fxMode_, b, true)), v))
+        {
+            snap.gainsR[(size_t) b] = autoEqGeqOsc01ToDb (v);
+            anyBand = true;
+        }
+    }
+
+    snap.hasSnapshot = snap.hasType || snap.hasInsert || anyBand;
+    fxCachedSnapshot_ = snap;
+}
+
+// Sequência completa de aplicação direta no slot FX: tipo do engine → bandas
+// (clamp +3/-15 dB) → masters flat → insert sel → insert on na saída
+// selecionada. Badge honesto: contagem de comandos enviados ou endereço EXATO
+// falho; confirmação por readback (tipo + insert on) dentro de 3 s.
+void AutoEqWindow::applyFxToDesk (bool restoring)
+{
+    const int bus = fxTargetBusIndex();
+    const int parCount = fxBandParCount();
+
+    // Snapshot para Restore ANTES de alterar (readback da mesa, se houver).
+    if (! restoring && ! fxSnapshotTaken_)
+    {
+        refreshFxReadbackSnapshot();
+        fxSnapshotTaken_ = true;
+    }
+
+    const auto steps = restoring
+        ? autoEqBuildFxRestoreSteps (fxCachedSnapshot_, fxSlot_, bus)
+        : autoEqBuildFxApplySteps (fxSlot_, fxMode_, fxCorrL_, fxCorrR_, bus);
+
+    int sentCount = 0;
+    const auto failed = sendFxSteps (steps, sentCount);
+
+    fxBadgeDetail_ = autoEqDeskStatusFxDetail (sentCount, (int) steps.size(), failed);
+
+    if (sentCount == 0)
+    {
+        // OSC inativo/rejeitado: badge honesto com os endereços exatos falhos
+        // (nunca fingir sucesso).
+        deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+        fxVerifyPending_ = false;
+    }
+    else if (restoring)
+    {
+        deskStatus_ = AutoEqDeskStatus::RestoredPending;
+        lastAppliedStatus_ = AutoEqDeskStatus::RestoredPending;
+        fxVerifyPending_ = false;
+    }
+    else
+    {
+        deskStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+        lastAppliedStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+
+        // Confirmação por readback: tipo esperado + insert on em até 3 s.
+        fxVerifyPending_ = true;
+        fxVerifyDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + 3000.0;
+
+        if (onRequestFxState)
+            onRequestFxState (fxSlot_, parCount, bus);
+    }
+
+    updateDeskStatusUi();
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 (restoring ? "Restore FX slot: " : "Aplicar FX slot: ")
+                  + autoEqDeskStatusLabel (deskStatus_)
+                  + juce::String::fromUTF8 (" · ") + fxBadgeDetail_);
+}
+
+// Confirmação assíncrona via readback (/fx/N/type + insert on): upgrade para
+// "Mesa: aplicado" quando a mesa confirma; senão, permanece "enviado sem
+// confirmação" (honesto) após o prazo de 3 s.
+void AutoEqWindow::verifyFxApplyReadback()
+{
+    if (! fxVerifyPending_ || ! onGetFxValue)
+        return;
+
+    const int bus = fxTargetBusIndex();
+    const auto onAddr = bus < 0 ? autoEqLrInsertOnAddress() : autoEqBusInsertOnAddress (bus + 1);
+
+    float typeV = 0.0f, onV = 0.0f;
+    const bool hasType = onGetFxValue (autoEqFxTypeAddress (fxSlot_), typeV);
+    const bool hasOn = onGetFxValue (onAddr, onV);
+
+    if (hasType && hasOn
+        && (int) std::lround (typeV) == autoEqFxTypeForMode (fxMode_)
+        && onV > 0.5f)
+    {
+        fxVerifyPending_ = false;
+        deskStatus_ = AutoEqDeskStatus::Applied;
+        lastAppliedStatus_ = AutoEqDeskStatus::Applied;
+        fxBadgeDetail_ += juce::String::fromUTF8 (" · tipo+insert confirmados via readback");
+        updateDeskStatusUi();
+
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "AutoEQ: correção CONFIRMADA na mesa (readback /fx/type + insert on)."));
+        return;
+    }
+
+    if (juce::Time::getMillisecondCounterHiRes() > fxVerifyDeadlineMs_)
+    {
+        fxVerifyPending_ = false;   // permanece SentUnconfirmed (sem confirmação)
+        fxBadgeDetail_ += juce::String::fromUTF8 (" · sem confirmação de readback");
+        updateDeskStatusUi();
+    }
+}
+
 void AutoEqWindow::applyCorrectionNow()
 {
     // Aplicar executa SEMPRE o kill-switch incondicional antes de concluir
@@ -2376,8 +2909,20 @@ void AutoEqWindow::applyCorrectionNow()
     std::array<float, 31> gains {};
 
     for (int b = 0; b < 31; ++b)
-        gains[(size_t) b] = (float) model_.geqGain (b);
+        gains[(size_t) b] = fxCorrL_[(size_t) b];
 
+    // Caminho DIRETO obrigatório: slot de FX da MR18 (Stereo/Dual Graphic EQ
+    // com insert automático na saída selecionada) — endereços OSC verificados
+    // na família X-Air/MR18. Falhas de envio são registradas com o endereço
+    // exato no badge (nunca fingir sucesso).
+    if (onSendFxStep)
+    {
+        applyFxToDesk (false);
+        return;
+    }
+
+    // Sem callback FX ligado: mantém o diagnóstico honesto anterior (EQ de
+    // saída nativo não existe via OSC) + caminhos manuais (PEQ nativo/CSV).
     AutoEqApplyReport report {};
 
     if (onApplyCorrection)
@@ -2467,8 +3012,18 @@ void AutoEqWindow::onApplyAndClose()
         for (int b = 0; b < 31; ++b)
             model_.setGeqGain (b, 0.0);
 
-        deskStatus_ = AutoEqDeskStatus::RestoredPending;
-        updateDeskStatusUi();
+        fxCorrL_.fill (0.0f);
+        fxCorrR_.fill (0.0f);
+
+        // "Manter correção ao sair" desmarcado: restaura o slot FX da mesa
+        // (snapshot do readback ou GEQ flat + insert desligado).
+        if (onSendFxStep && fxSnapshotTaken_)
+            applyFxToDesk (true);
+        else
+        {
+            deskStatus_ = AutoEqDeskStatus::RestoredPending;
+            updateDeskStatusUi();
+        }
 
         if (onStatus)
             onStatus (autoEqDeskStatusLabel (deskStatus_));
@@ -2484,7 +3039,13 @@ void AutoEqWindow::updateDeskStatusUi()
     if (deskStatusLabel_ == nullptr)
         return;
 
-    deskStatusLabel_->setText (autoEqDeskStatusLabel (deskStatus_), juce::dontSendNotification);
+    // Badge persistente + detalhe honesto da sequência FX (contagem de
+    // comandos enviados ou endereço EXATO que falhou).
+    deskStatusLabel_->setText (autoEqDeskStatusLabel (deskStatus_)
+                                   + (fxBadgeDetail_.isEmpty()
+                                          ? juce::String ()
+                                          : juce::String::fromUTF8 (" · ") + fxBadgeDetail_),
+                               juce::dontSendNotification);
 
     juce::Colour bg = juce::Colour (0xff26303C);
     juce::Colour fg = MixerTheme::textPrimary;

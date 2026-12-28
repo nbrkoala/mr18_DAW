@@ -4764,6 +4764,56 @@ private:
             safe->osc.requestPhantomState (ch);
         };
 
+        // ---- Slot de FX: aplicação DIRETA na Midas MR18 (Stereo/Dual
+        // Graphic EQ com insert automático na saída selecionada). Endereços
+        // OSC verificados na família X-Air/MR18: /fx/N/type, /fx/N/par/NN e
+        // /lr|/bus/insert/{sel,on}. UDP fire-and-forget: sendFxSet devolve
+        // false com OSC inativo e a janela registra o endereço EXATO falho no
+        // badge (nunca finge sucesso). ----
+        win->onSendFxStep = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                            (const juce::String& address, float value, bool asInt) -> bool
+        {
+            if (safe == nullptr)
+                return false;
+
+            return safe->osc.sendFxSet (address, value, asInt);
+        };
+
+        // Readback do slot FX (tipo + bandas + insert): snapshot de Restore e
+        // confirmação após Aplicar. Fila dedicada drenada no timer do OSC.
+        win->onRequestFxState = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                (int fxSlot, int bandParCount, int targetBusIndex)
+        {
+            if (safe == nullptr)
+                return;
+
+            safe->osc.requestFxState (fxSlot, bandParCount, targetBusIndex);
+        };
+
+        // Valor de readback em cache (true somente quando a mesa respondeu).
+        win->onGetFxValue = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                            (const juce::String& address, float& value) -> bool
+        {
+            if (safe == nullptr)
+                return false;
+
+            return safe->osc.getFxValue (address, value);
+        };
+
+        // Mute/de-mute de canal físico: isolamento do par USB estéreo de
+        // reprodução (canais 17/18) na medição Dual (L e R separados).
+        win->onSetChannelMute = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                (int ch, bool muted) -> bool
+        {
+            if (safe == nullptr || ch < 0 || ch >= kNumChannels)
+                return false;
+
+            safe->session[ch].muted = muted;
+            safe->osc.sendMute (ch, muted);
+            safe->session.sendChangeMessage();
+            return true;
+        };
+
         win->onSetPhantom = [safe = juce::Component::SafePointer<MainComponent> (this)]
                             (int ch, bool on) -> bool
         {

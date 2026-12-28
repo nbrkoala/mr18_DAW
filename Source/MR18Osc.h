@@ -603,6 +603,66 @@ public:
         return true;
     }
 
+    // -----------------------------------------------------------------------
+    // Slot de FX — aplicação DIRETA do AutoEQ na MR18 (catálogo OSC X-Air
+    // verificado em hardware XR18 fw 1.26, mesma família X-Air/MR18):
+    //   /fx/N/type · /fx/N/par/NN · /lr/insert/{sel,on} · /bus/N/insert/{sel,on}
+    // UDP é fire-and-forget (sem ACK por pacote): sendFxSet devolve false
+    // quando o OSC está inativo — a janela registra o endereço EXATO falho no
+    // badge de status (nunca finge sucesso).
+    // -----------------------------------------------------------------------
+    bool sendFxSet (const String& address, float value, bool asInt)
+    {
+        if (! active)
+            return false;
+
+        OSCMessage m { OSCAddressPattern (address) };
+
+        if (asInt)
+            m.addInt32 ((int) std::lround (value));
+        else
+            m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));   // par GEQ 0..1 (flat 0.5)
+
+        send (m);
+        return true;
+    }
+
+    // Pede o readback do estado do slot FX (tipo + N pars + insert do alvo):
+    // alimenta o snapshot de Restore e a confirmação do tipo após Aplicar.
+    void requestFxState (int fxSlotOneBased, int bandParCount, int targetBusIndex)
+    {
+        const String slot = String (juce::jlimit (1, 4, fxSlotOneBased));
+
+        fxPending.push_back ("/fx/" + slot + "/type");
+
+        for (int p = 1; p <= juce::jlimit (1, 64, bandParCount); ++p)
+            fxPending.push_back ("/fx/" + slot + "/par/" + String (p).paddedLeft ('0', 2));
+
+        if (targetBusIndex < 0)
+        {
+            fxPending.push_back ("/lr/insert/sel");
+            fxPending.push_back ("/lr/insert/on");
+        }
+        else
+        {
+            const String bus = String (juce::jlimit (1, 6, targetBusIndex + 1));
+            fxPending.push_back ("/bus/" + bus + "/insert/sel");
+            fxPending.push_back ("/bus/" + bus + "/insert/on");
+        }
+    }
+
+    // Valor de readback em cache (true somente quando a mesa respondeu).
+    bool getFxValue (const String& address, float& out) const
+    {
+        const auto it = fxValues.find (address);
+
+        if (it == fxValues.end())
+            return false;
+
+        out = it->second;
+        return true;
+    }
+
     // Pede à mesa os valores atuais de todos os parâmetros de um canal.
     void requestChannel (int ch)
     {
@@ -706,6 +766,17 @@ private:
         {
             phantomPending.clear();
             phantomPendingPos = 0;
+        }
+
+        // Readback do slot FX (AutoEQ): tipo + bandas + insert, poucos por
+        // tick (fila dedicada, sem conflitar com as demais).
+        for (int k = 0; k < 8 && fxPendingPos < fxPending.size(); ++k)
+            sendQuery (fxPending[fxPendingPos++]);
+
+        if (fxPendingPos >= fxPending.size())
+        {
+            fxPending.clear();
+            fxPendingPos = 0;
         }
 
         // Readback do roteamento In/Out (painel In/Out): ~10 por tick para não
@@ -947,6 +1018,32 @@ private:
             return;
         }
 
+        // Readback do slot FX (AutoEQ direto): /fx/N/type, /fx/N/par/NN e
+        // /lr|/bus/insert/{sel,on}. Valores guardados em fxValues — usados no
+        // snapshot de Restore e na confirmação do tipo após Aplicar.
+        if (address.startsWith ("/fx/")
+            || address.startsWith ("/lr/insert/")
+            || (address.startsWith ("/bus/") && address.contains ("/insert/")))
+        {
+            if (m.size() < 1)
+                return;
+
+            float v = 0.0f;
+
+            if (m[0].isInt32())        v = (float) m[0].getInt32();
+            else if (m[0].isFloat32()) v = m[0].getFloat32();
+            else return;
+
+            if (v == v)   // NaN de pacote spoofado não entra
+            {
+                fxValues[address] = v;
+                timedOut = false;
+                connectionLostFired = false;
+                setConnected (true);
+            }
+            return;
+        }
+
         // FX send real: /fxsend/N/config/name + /fxsend/N/mix/fader + /fxsend/N/mix/on
         // (N = 1..4; targets 7..10).
         if (address.startsWith ("/fxsend/"))
@@ -1151,6 +1248,12 @@ private:
     std::vector<String> phantomPending;
     size_t phantomPendingPos = 0;
     std::unordered_map<int, bool> phantomReadback;
+
+    // Slot FX (AutoEQ): leituras pendentes (requestFxState) e readback em
+    // cache (endereço -> valor) de /fx/N/type, /fx/N/par/NN e inserts.
+    std::vector<String> fxPending;
+    size_t fxPendingPos = 0;
+    std::unordered_map<String, float> fxValues;
 
     // Fila de readback do Fader Flip (requestFaderFlipReadback), drenada no
     // timerCallback (~10 por tick), independente das filas de canal e In/Out.

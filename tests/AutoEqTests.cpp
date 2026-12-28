@@ -1355,8 +1355,8 @@ static void testEqValidationOnlyOnSelectedMeasureClick()
                                   "void AutoEqWindow::showStage3Result()");
     check (s3.contains ("autoEqMeasureSelectedButtonLabel (out.name)"),
            "Etapa 3 usa botão explícito da saída selecionada");
-    check (s3.contains ("onClick = [this] { onMeasureSelectedOutput(); }"),
-           "clique do botão mede a saída selecionada");
+    check (s3.contains ("onClick = [this] { startMeasurementForCurrentMode (currentOutputIndex_); }"),
+           "clique do botão mede a saída selecionada (dispatcher Stereo/Dual)");
     check (! s3.contains ("autoEqEvaluateMeasureGate"),
            "Etapa 3 não valida EQ ao abrir (só no clique)");
 
@@ -2102,6 +2102,185 @@ static void testPhantomSyncVuLifecycleAndMainLrApply()
 }
 
 // ============================================================================
+// Teste 24: aplicação DIRETA na Midas MR18 via Slot de FX (Stereo/Dual
+// Graphic EQ) — endereços OSC reais da família X-Air/MR18 (catálogo
+// verificado em hardware XR18 fw 1.26): /fx/N/type (27=Dual, 28=Stereo),
+// /fx/N/par/NN (escala lin -15..+15, flat=0.5), /lr|/bus/insert/{sel,on}.
+// Inclui: medição Dual (L e R), snapshot de Restore, badge honesto com
+// contagem de comandos / endereço exato falho e confirmação por readback.
+// ============================================================================
+static void testFxSlotDirectApply()
+{
+    // ---- Tipos de engine e endereços reais ----
+    check (autoEqFxTypeForMode (AutoEqFxMode::Stereo) == 28, "Stereo Graphic EQ = type 28");
+    check (autoEqFxTypeForMode (AutoEqFxMode::Dual) == 27, "Dual Graphic EQ = type 27");
+    check (autoEqFxTypeAddress (2) == "/fx/2/type", "tipo do slot: /fx/N/type");
+    check (autoEqFxParAddress (1, 1) == "/fx/1/par/01", "par zero-padded 01");
+    check (autoEqFxParAddress (1, 32) == "/fx/1/par/32", "master Stereo = par 32");
+    check (autoEqFxParAddress (4, 64) == "/fx/4/par/64", "master Dual R = par 64");
+    check (autoEqLrInsertSelAddress() == "/lr/insert/sel", "insert sel do Main LR");
+    check (autoEqLrInsertOnAddress() == "/lr/insert/on", "insert on do Main LR");
+    check (autoEqBusInsertSelAddress (3) == "/bus/3/insert/sel", "insert sel do Bus 3");
+    check (autoEqBusInsertOnAddress (3) == "/bus/3/insert/on", "insert on do Bus 3");
+
+    // ---- Escala GEQ (lin -15..+15 dB; 0.5 = flat) ----
+    check (near ((double) autoEqGeqDbToOsc01 (0.0f), 0.5), "0 dB = 0.5 (flat)");
+    check (near ((double) autoEqGeqDbToOsc01 (3.0f), 0.6, 1e-4), "+3 dB = 0.6");
+    check (near ((double) autoEqGeqDbToOsc01 (-15.0f), 0.0), "-15 dB = 0.0");
+    check (near ((double) autoEqGeqDbToOsc01 (-20.0f), 0.0), "abaixo de -15 clampeia");
+    check (near ((double) autoEqGeqOsc01ToDb (0.5f), 0.0), "0.5 volta a 0 dB");
+    check (near ((double) autoEqGeqOsc01ToDb (1.0f), 15.0), "1.0 volta a +15 dB");
+
+    // ---- Índice dos pars (Stereo 31+master; Dual L/R + masters) ----
+    check (autoEqFxBandParIndex (AutoEqFxMode::Stereo, 0, false) == 1, "Stereo banda 0 = par 1");
+    check (autoEqFxBandParIndex (AutoEqFxMode::Stereo, 30, false) == 31, "Stereo banda 30 = par 31");
+    check (autoEqFxMasterParIndex (AutoEqFxMode::Stereo, false) == 32, "master Stereo = 32");
+    check (autoEqFxBandParIndex (AutoEqFxMode::Dual, 0, false) == 1, "Dual L banda 0 = par 1");
+    check (autoEqFxMasterParIndex (AutoEqFxMode::Dual, false) == 32, "Dual master L = 32");
+    check (autoEqFxBandParIndex (AutoEqFxMode::Dual, 0, true) == 33, "Dual R banda 0 = par 33");
+    check (autoEqFxBandParIndex (AutoEqFxMode::Dual, 30, true) == 63, "Dual R banda 30 = par 63");
+    check (autoEqFxMasterParIndex (AutoEqFxMode::Dual, true) == 64, "Dual master R = 64");
+
+    // ---- Valores do seletor de insert ----
+    check (autoEqLrInsertSelValue (2) == 2, "Main LR: slot estéreo 1..4 (fxstereo)");
+    check (autoEqBusInsertSelValue (1) == 1, "Bus: Fx1A = 1 (fxslot)");
+    check (autoEqBusInsertSelValue (2) == 3, "Bus: Fx2A = 3");
+    check (autoEqBusInsertSelValue (4) == 7, "Bus: Fx4A = 7");
+
+    // ---- Plano de aplicação: passos, ordem e clamps ----
+    std::array<float, 31> gl {};
+    std::array<float, 31> gr {};
+    gl.fill (0.0f);
+    gr.fill (0.0f);
+    gl[0] = -20.0f;   // clamp -> -15
+    gl[5] = -12.0f;
+    gl[17] = 3.0f;
+    gr[5] = 2.0f;
+
+    const auto stereo = autoEqBuildFxApplySteps (1, AutoEqFxMode::Stereo, gl, gr, -1);
+    check (stereo.size() == 35, "Stereo/Main LR: tipo+31 bandas+master+insert sel+insert on = 35");
+    check (stereo[0].address == "/fx/1/type" && stereo[0].asInt
+               && (int) stereo[0].value == 28, "1º passo: /fx/1/type = 28 (int)");
+    check (stereo[1].address == "/fx/1/par/01" && ! stereo[1].asInt, "2º passo: par 01 (float)");
+    check (near ((double) stereo[1].value, (double) autoEqGeqDbToOsc01 (-15.0f)),
+           "banda 0 clampeada em -15 dB antes da escala OSC");
+    check (stereo[stereo.size() - 2].address == "/lr/insert/sel"
+               && (int) stereo[stereo.size() - 2].value == 1, "penúltimo: insert sel = slot");
+    check (stereo.back().address == "/lr/insert/on" && stereo.back().value == 1.0f,
+           "último: insert ON na saída selecionada");
+
+    const auto dual = autoEqBuildFxApplySteps (2, AutoEqFxMode::Dual, gl, gr, 0);
+    check (dual.size() == 67, "Dual/Bus 1: tipo+31L+31R+2 masters+insert = 67");
+    check ((int) dual[0].value == 27, "Dual: tipo = 27");
+    check (dual[32].address == "/fx/2/par/33", "33º passo: primeira banda R = par 33");
+    check (dual.back().address == "/bus/1/insert/on" && dual.back().value == 1.0f,
+           "Bus 1: insert ON");
+    check ((int) dual[dual.size() - 2].value == 3, "Bus: insert sel = Fx2A (3)");
+
+    // ---- Gate de medição Dual: exige L E R ----
+    check (autoEqDualMeasurementComplete (true, true), "Dual: L+R medidos → liberado");
+    check (! autoEqDualMeasurementComplete (true, false), "Dual: falta R → bloqueado");
+    check (! autoEqDualMeasurementComplete (false, true), "Dual: falta L → bloqueado");
+
+    // ---- Restore: snapshot ou flat+off (honesto) ----
+    const AutoEqFxSnapshot empty {};
+    const auto restoreFlat = autoEqBuildFxRestoreSteps (empty, 1, -1);
+    check (restoreFlat.size() == 35, "restore sem snapshot: mesma contagem de passos");
+
+    bool allFlat = true;
+    for (size_t i = 1; i + 2 < restoreFlat.size(); ++i)
+        if (! near ((double) restoreFlat[i].value, 0.5))
+            allFlat = false;
+    check (allFlat, "restore sem snapshot: GEQ flat (0.5)");
+    check (near ((double) restoreFlat.back().value, 0.0), "restore sem snapshot: insert OFF");
+
+    AutoEqFxSnapshot snap {};
+    snap.hasSnapshot = true;
+    snap.hasType = true;
+    snap.typeValue = 10;
+    snap.hasInsert = true;
+    snap.insertSel = 3;
+    snap.insertOn = true;
+    snap.gainsL.fill (-6.0f);
+
+    const auto restoreSnap = autoEqBuildFxRestoreSteps (snap, 1, -1);
+    check ((int) restoreSnap[0].value == 10, "restore: tipo do snapshot");
+    check (near ((double) restoreSnap[1].value, (double) autoEqGeqDbToOsc01 (-6.0f)),
+           "restore: bandas do snapshot");
+    check ((int) restoreSnap[restoreSnap.size() - 2].value == 3, "restore: insert sel do snapshot");
+    check (near ((double) restoreSnap.back().value, 1.0), "restore: insert volta a ON");
+
+    // ---- Badge honesto: contagem ou endereço exato falho ----
+    check (autoEqDeskStatusFxDetail (35, 35, {}).contains ("35/35")
+               && autoEqDeskStatusFxDetail (35, 35, {})
+                      .contains (juce::String::fromUTF8 ("comandos FX enviados")),
+           "badge: contagem de comandos enviados");
+    check (autoEqDeskStatusFxDetail (0, 35, { "/fx/1/type" }).contains ("FALHOU")
+               && autoEqDeskStatusFxDetail (0, 35, { "/fx/1/type" }).contains ("/fx/1/type"),
+           "badge: endereço EXATO que falhou");
+
+    // ---- Regressões textuais: OSC, Main e janela ----
+    const auto oscSrc = readRepoSource ("Source/MR18Osc.h");
+    check (oscSrc.contains ("sendFxSet"), "MR18Osc: sendFxSet (falso se OSC inativo)");
+    check (oscSrc.contains ("requestFxState"), "MR18Osc: requestFxState (readback)");
+    check (oscSrc.contains ("getFxValue"), "MR18Osc: getFxValue (cache de readback)");
+    check (oscSrc.contains ("fxPending"), "MR18Osc: fila dedicada de readback FX");
+    check (oscSrc.contains ("/lr/insert/"), "MR18Osc: readback de /lr/insert");
+
+    const auto mainSrc = readRepoSource ("Source/Main.cpp");
+    check (mainSrc.contains ("win->onSendFxStep"), "Main: callback de envio FX");
+    check (mainSrc.contains ("win->onRequestFxState"), "Main: callback de readback FX");
+    check (mainSrc.contains ("win->onGetFxValue"), "Main: callback de cache FX");
+    check (mainSrc.contains ("win->onSetChannelMute"), "Main: mute de canal (isolamento Dual)");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (winSrc.contains ("autoEqBuildFxApplySteps"), "janela: plano de aplicação FX");
+    check (winSrc.contains ("autoEqBuildFxRestoreSteps"), "janela: plano de restore FX");
+    check (winSrc.contains ("applyFxToDesk"), "janela: sequência FX completa");
+    check (winSrc.contains ("verifyFxApplyReadback"), "janela: confirmação por readback");
+    check (winSrc.contains ("muteUsbSides"), "janela: isolamento USB L/R (Dual)");
+    check (winSrc.contains ("onMeasureDual"), "janela: medição Dual");
+    check (winSrc.contains (juce::String::fromUTF8 ("Slot FX:")), "Etapa 1: seletor Slot FX");
+    check (winSrc.contains ("autoEqFxModeLabel (AutoEqFxMode::Stereo)")
+               && winSrc.contains ("autoEqFxModeLabel (AutoEqFxMode::Dual)"),
+           "Etapa 1: modo Stereo/Dual Graphic EQ");
+    check (winSrc.contains (juce::String::fromUTF8 ("Medir L e R: ")),
+           "Etapa 3: botão de medição Dual");
+    check (winSrc.contains ("autoEqDeskStatusFxDetail"), "badge: detalhe da sequência FX");
+    check (winSrc.contains ("fxCorrR_"), "Etapa 4: coluna de faders R (Dual)");
+    check (winSrc.contains ("fxSnapshotTaken_"), "snapshot de Restore por slot");
+
+    const auto s1 = sourceFromTo (winSrc, "void AutoEqWindow::showStage1()",
+                                  "void AutoEqWindow::showStage2()");
+    check (s1.contains ("fxSlotBox->onChange") && s1.contains ("fxModeBox->onChange"),
+           "Etapa 1: combos Slot FX e Modo FX com onChange");
+
+    const auto s3 = sourceFromTo (winSrc, "void AutoEqWindow::showStage3()",
+                                  "void AutoEqWindow::showStage3Result()");
+    check (s3.contains ("startMeasurementForCurrentMode"),
+           "Etapa 3: dispatch Stereo/Dual no clique de medir");
+
+    const auto applyBody = sourceFromTo (winSrc, "void AutoEqWindow::applyCorrectionNow()",
+                                         "void AutoEqWindow::offerLrManualFallback");
+    check (applyBody.contains ("if (onSendFxStep)"),
+           "Aplicar: caminho FX direto quando o callback está ligado");
+    check (applyBody.contains ("applyFxToDesk (false)"),
+           "Aplicar: dispara a sequência completa no slot FX");
+    check (applyBody.indexOf ("panicStopPinkNoise();") < applyBody.indexOf ("onSendFxStep"),
+           "Aplicar: panicStop incondicional antes da sequência FX");
+
+    const auto resetBody = sourceFromTo (winSrc, "void AutoEqWindow::onReset()",
+                                         "void AutoEqWindow::onReMeasure()");
+    check (resetBody.contains ("applyFxToDesk (true)"),
+           "Zerar: restaura a mesa (snapshot FX ou flat+off)");
+
+    const auto closeBody = sourceFromTo (winSrc, "void AutoEqWindow::onApplyAndClose()",
+                                         "void AutoEqWindow::updateDeskStatusUi()");
+    check (closeBody.contains ("applyFxToDesk (true)"),
+           "Aplicar e fechar sem Manter correção: restaura a mesa");
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -2130,6 +2309,7 @@ static int runTests()
     testBackButtonAndCloseKeepRtaMuted();
     testTopCloseVuStage3AbApplyAndDeskStatus();
     testPhantomSyncVuLifecycleAndMainLrApply();
+    testFxSlotDirectApply();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

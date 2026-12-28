@@ -85,6 +85,23 @@ public:
     // ao trocar o canal de medição na Etapa 1.
     std::function<void (int ch)> onRequestPhantomState;
 
+    // -----------------------------------------------------------------------
+    // Slot de FX — aplicação DIRETA na Midas MR18 (catálogo OSC X-Air
+    // verificado: /fx/N/type, /fx/N/par/NN, /lr|/bus/insert/{sel,on}).
+    //  - onSendFxStep: envia UM comando OSC; false = OSC inativo/rejeitado
+    //    (a janela registra o endereço exato falho no badge — nunca finge
+    //    sucesso).
+    //  - onRequestFxState: pede readback (tipo + bandas + insert) para o
+    //    snapshot de Restore e a confirmação após Aplicar.
+    //  - onGetFxValue: lê o readback em cache (true = a mesa respondeu).
+    //  - onSetChannelMute: muta/de-muta canal físico (USB L/R na medição
+    //    Dual, para isolar L e R).
+    // -----------------------------------------------------------------------
+    std::function<bool (const juce::String& address, float value, bool asInt)> onSendFxStep;
+    std::function<void (int fxSlot, int bandParCount, int targetBusIndex)> onRequestFxState;
+    std::function<bool (const juce::String& address, float& value)> onGetFxValue;
+    std::function<bool (int ch, bool muted)> onSetChannelMute;
+
     // Ganho do canal de medição (Input (microfone)): controle MANUAL separado
     // do nível do ruído rosa. Único endereço OSC auditado: /headamp/NN/gain
     // (pGain, Conv::Lin, -12..+60 dB), somente canais físicos 1..16.
@@ -190,6 +207,23 @@ private:
     // (Main LR): exportar curva CSV ou ajuste manual no PEQ nativo.
     void offerLrManualFallback (const std::array<float, 31>& gains);
 
+    // ---- Slot de FX (aplicação direta na MR18) ----
+    int fxTargetBusIndex() const;                    // -1 = Main LR; 0..5 = Bus 1..6
+    int fxBandParCount() const;                      // 32 (Stereo) / 64 (Dual)
+    void refreshFxReadbackSnapshot();                // snapshot do slot a partir do cache
+    std::vector<juce::String> sendFxSteps (const std::vector<AutoEqFxApplyStep>& steps,
+                                           int& sentCount);
+    void applyFxToDesk (bool restoring);             // sequência completa (tipo→bandas→insert)
+    void verifyFxApplyReadback();                    // confirma tipo/insert via readback
+    void muteUsbSides (bool muteLeft, bool muteRight);   // isolamento L/R (medição Dual)
+
+    // Medição Dual: duas capturas (L com R mudo; R com L mudo).
+    void onMeasureDual();
+    void startDualMeasurement();
+    void measureDualSide (bool rightSide);
+    void startMeasurementForCurrentMode (int outputIndex);
+    void updateStage4GraphCorrection();
+
     // Ganho manual do Input (microfone) e nível do ruído rosa (separados).
     // Visíveis/ajustáveis em TODAS as etapas.
     double measurementGainForChannel (int ch) const;
@@ -226,6 +260,23 @@ private:
     AutoEqABSide abSide_ = AutoEqABSide::CorrectedB;
     AutoEqDeskStatus deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
     AutoEqDeskStatus lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+    juce::String fxBadgeDetail_;              // "N/M comandos FX enviados" ou endereços falhos
+
+    // Slot de FX (aplicação direta): seleção na Etapa 1, correções por lado,
+    // medição Dual, snapshot de Restore e verificação por readback.
+    int fxSlot_ = 1;                                   // FX 1..FX 4
+    AutoEqFxMode fxMode_ = AutoEqFxMode::Stereo;       // Stereo / Dual Graphic EQ
+    std::array<float, 31> fxCorrL_ {};                 // correção 31 bandas (L / único)
+    std::array<float, 31> fxCorrR_ {};                 // correção 31 bandas (R, modo Dual)
+    std::array<float, 31> dualBeforeL_ {}, dualAfterL_ {};
+    std::array<float, 31> dualBeforeR_ {}, dualAfterR_ {};
+    bool dualMeasuredL_ = false;
+    bool dualMeasuredR_ = false;
+    bool dualGraphSideR_ = false;                      // lado exibido no gráfico (Dual)
+    AutoEqFxSnapshot fxCachedSnapshot_;
+    bool fxSnapshotTaken_ = false;
+    bool fxVerifyPending_ = false;
+    double fxVerifyDeadlineMs_ = 0.0;
 
     // VU meter do Input (microfone): pico/hold/clip lidos por timer.
     AutoEqVuMeterState vuState_;

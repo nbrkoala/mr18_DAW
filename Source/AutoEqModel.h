@@ -492,9 +492,298 @@ inline AutoEqDeskStatus autoEqDeskStatusFromApplyReport (const AutoEqApplyReport
 }
 
 // ============================================================================
+// Aplicação DIRETA na Midas MR18 via Slot de FX (auditoria do catálogo OSC
+// X-Air/MR18 — endereços verificados em hardware XR18 fw 1.26, mesma família
+// X-Air/MR18):
+//   - /fx/N/type          (int 0..60): 27 = Dual Graphic EQ, 28 = Stereo Graphic EQ
+//   - /fx/N/par/NN        (float 0..1): bandas GEQ, escala lin -15..+15 dB
+//                                       (0.5 = 0 dB "flat"); Stereo: par 01..31
+//                                       (31 bandas) + par 32 (master);
+//                         Dual: par 01..31 = L, par 32 = master L,
+//                               par 33..63 = R, par 64 = master R
+//   - /lr/insert/sel      (int): slot de FX estéreo do Main LR (1..4 = Fx1..Fx4)
+//   - /lr/insert/on       (int 0/1): insert do Main LR
+//   - /bus/N/insert/sel   (int): Fx{n}A = 1+(n-1)*2 ... Fx{n}B (bus mono usa a
+//                                metade A do slot estéreo)
+//   - /bus/N/insert/on    (int 0/1)
+// NOTA: o EQ de saída NATIVO (GEQ/TEQ direto em /lr ou /bus) não existe via
+// OSC — o autoEqMainLrApplyPlan() abaixo continua documentando isso; o caminho
+// DIRETO suportado é o insert de Slot FX acima. Se o firmware rejeitar algum
+// pacote (OSC inativo/endereço inexistente), o endereço exato falho é registrado
+// no badge de status (nunca fingir sucesso).
+// ============================================================================
+enum class AutoEqFxMode { Stereo, Dual };   // Stereo Graphic EQ / Dual Graphic EQ
+
+inline juce::String autoEqFxModeLabel (AutoEqFxMode m)
+{
+    return m == AutoEqFxMode::Stereo
+               ? juce::String::fromUTF8 ("Stereo (L+R)")
+               : juce::String::fromUTF8 ("Dual (L e R separados)");
+}
+
+// Tipos de engine verificados no catálogo (/fx/N/type).
+inline constexpr int kAutoEqFxTypeStereoGEQ = 28;   // "Stereo Graphic EQ"
+inline constexpr int kAutoEqFxTypeDualGEQ   = 27;   // "Dual Graphic EQ"
+
+inline int autoEqFxTypeForMode (AutoEqFxMode m)
+{
+    return m == AutoEqFxMode::Stereo ? kAutoEqFxTypeStereoGEQ : kAutoEqFxTypeDualGEQ;
+}
+
+inline constexpr int kAutoEqFxSlots = 4;            // FX 1..FX 4
+
+// Endereços OSC reais (família X-Air/MR18).
+inline juce::String autoEqFxTypeAddress (int slotOneBased)
+{
+    return "/fx/" + juce::String (juce::jlimit (1, kAutoEqFxSlots, slotOneBased)) + "/type";
+}
+
+inline juce::String autoEqFxParAddress (int slotOneBased, int parOneBased)
+{
+    return "/fx/" + juce::String (juce::jlimit (1, kAutoEqFxSlots, slotOneBased))
+           + "/par/" + juce::String (juce::jlimit (1, 64, parOneBased)).paddedLeft ('0', 2);
+}
+
+inline juce::String autoEqLrInsertSelAddress() { return "/lr/insert/sel"; }
+inline juce::String autoEqLrInsertOnAddress()  { return "/lr/insert/on"; }
+
+inline juce::String autoEqBusInsertSelAddress (int busOneBased)
+{
+    return "/bus/" + juce::String (juce::jlimit (1, 6, busOneBased)) + "/insert/sel";
+}
+
+inline juce::String autoEqBusInsertOnAddress (int busOneBased)
+{
+    return "/bus/" + juce::String (juce::jlimit (1, 6, busOneBased)) + "/insert/on";
+}
+
+// Valores do seletor de insert.
+//  Main LR (estéreo): enum fxstereo — OFF=0, Fx1..Fx4 = 1..4 (slot do engine).
+//  Bus (mono):        enum fxslot  — OFF=0, Fx1A=1, Fx1B=2, Fx2A=3 ... Fx4B=8;
+//                     um bus mono recebe a metade A do slot estéreo.
+inline int autoEqLrInsertSelValue (int fxSlotOneBased)
+{
+    return juce::jlimit (1, kAutoEqFxSlots, fxSlotOneBased);
+}
+
+inline int autoEqBusInsertSelValue (int fxSlotOneBased)
+{
+    return 1 + (juce::jlimit (1, kAutoEqFxSlots, fxSlotOneBased) - 1) * 2;   // Fx{n}A
+}
+
+// Escala das bandas GEQ: float OSC 0..1 ↔ dB (lin -15..+15; 0.5 = flat).
+inline float autoEqGeqDbToOsc01 (float gainDb)
+{
+    return (juce::jlimit (-15.0f, 15.0f, gainDb) + 15.0f) / 30.0f;
+}
+
+inline float autoEqGeqOsc01ToDb (float osc01)
+{
+    return juce::jlimit (-15.0f, 15.0f, osc01) * 30.0f - 15.0f;
+}
+
+// Índice do par (/fx/N/par/NN, 1-based) de uma banda:
+//  Stereo: banda 0..30 → par 1..31 (master = par 32, sempre flat).
+//  Dual:   L banda 0..30 → par 1..31 (master L = 32);
+//          R banda 0..30 → par 33..63 (master R = 64).
+inline int autoEqFxBandParIndex (AutoEqFxMode mode, int band, bool rightSide)
+{
+    const int b = juce::jlimit (0, 30, band) + 1;
+
+    if (mode == AutoEqFxMode::Stereo)
+        return b;
+
+    return rightSide ? (32 + b) : b;
+}
+
+inline int autoEqFxMasterParIndex (AutoEqFxMode mode, bool rightSide)
+{
+    if (mode == AutoEqFxMode::Stereo)
+        return 32;
+
+    return rightSide ? 64 : 32;
+}
+
+// Um passo OSC da sequência de aplicação (endereço real + valor).
+struct AutoEqFxApplyStep
+{
+    juce::String address;
+    float value = 0.0f;
+    bool asInt = false;
+};
+
+// Sequência completa de aplicação direta no slot FX (tipo → bandas → masters →
+// insert sel → insert on). Clamps de correção do AutoEQ (-15..+3 dB) aplicados
+// antes da escala OSC; masters sempre flat (0 dB).
+inline std::vector<AutoEqFxApplyStep> autoEqBuildFxApplySteps (int fxSlotOneBased,
+                                                               AutoEqFxMode mode,
+                                                               const std::array<float, 31>& gainsL,
+                                                               const std::array<float, 31>& gainsR,
+                                                               int targetBusIndex)   // -1 = Main LR
+{
+    std::vector<AutoEqFxApplyStep> steps;
+    const int slot = juce::jlimit (1, kAutoEqFxSlots, fxSlotOneBased);
+
+    // 1) Tipo do engine do slot.
+    steps.push_back ({ autoEqFxTypeAddress (slot), (float) autoEqFxTypeForMode (mode), true });
+
+    // 2) Bandas (+3 dB boost / -15 dB cut — limites do AutoEQ).
+    const auto clampGain = [] (float db)
+    {
+        return juce::jlimit (-15.0f, 3.0f, db);
+    };
+
+    for (int b = 0; b < 31; ++b)
+        steps.push_back ({ autoEqFxParAddress (slot, autoEqFxBandParIndex (mode, b, false)),
+                           autoEqGeqDbToOsc01 (clampGain (gainsL[(size_t) b])), false });
+
+    if (mode == AutoEqFxMode::Dual)
+        for (int b = 0; b < 31; ++b)
+            steps.push_back ({ autoEqFxParAddress (slot, autoEqFxBandParIndex (mode, b, true)),
+                               autoEqGeqDbToOsc01 (clampGain (gainsR[(size_t) b])), false });
+
+    // 3) Masters flat.
+    steps.push_back ({ autoEqFxParAddress (slot, autoEqFxMasterParIndex (mode, false)),
+                       autoEqGeqDbToOsc01 (0.0f), false });
+
+    if (mode == AutoEqFxMode::Dual)
+        steps.push_back ({ autoEqFxParAddress (slot, autoEqFxMasterParIndex (mode, true)),
+                           autoEqGeqDbToOsc01 (0.0f), false });
+
+    // 4) Insert + ativação na saída selecionada.
+    if (targetBusIndex < 0)
+    {
+        steps.push_back ({ autoEqLrInsertSelAddress(),
+                           (float) autoEqLrInsertSelValue (slot), true });
+        steps.push_back ({ autoEqLrInsertOnAddress(), 1.0f, true });
+    }
+    else
+    {
+        const int bus = targetBusIndex + 1;   // busIndex 0..5 → Bus 1..6
+        steps.push_back ({ autoEqBusInsertSelAddress (bus),
+                           (float) autoEqBusInsertSelValue (slot), true });
+        steps.push_back ({ autoEqBusInsertOnAddress (bus), 1.0f, true });
+    }
+
+    return steps;
+}
+
+// Snapshot do slot FX para Restore (quando "Manter correção ao sair" estiver
+// desmarcado ou ao Zerar). hasType/hasInsert indicam se o readback da mesa
+// trouxe o estado anterior; sem readback, o restore cai em GEQ flat + insert
+// desligado (honesto, nunca inventa estado).
+struct AutoEqFxSnapshot
+{
+    bool hasSnapshot = false;
+    int slot = 1;
+    AutoEqFxMode mode = AutoEqFxMode::Stereo;
+    bool hasType = false;
+    int typeValue = -1;
+    bool hasInsert = false;
+    int insertSel = 0;
+    bool insertOn = false;
+    std::array<float, 31> gainsL {};
+    std::array<float, 31> gainsR {};
+};
+
+// Plano de restore: usa o snapshot se houver; caso contrário, GEQ flat
+// (0 dB) + insert desligado no slot/alvo.
+inline std::vector<AutoEqFxApplyStep> autoEqBuildFxRestoreSteps (const AutoEqFxSnapshot& snap,
+                                                                 int fxSlotOneBased,
+                                                                 int targetBusIndex)
+{
+    std::array<float, 31> flat {};
+    flat.fill (0.0f);
+
+    const int slot = juce::jlimit (1, kAutoEqFxSlots, fxSlotOneBased);
+    const auto mode = snap.hasSnapshot ? snap.mode : AutoEqFxMode::Stereo;
+
+    std::vector<AutoEqFxApplyStep> steps;
+
+    if (snap.hasSnapshot && snap.hasType)
+        steps.push_back ({ autoEqFxTypeAddress (slot), (float) snap.typeValue, true });
+    else
+        steps.push_back ({ autoEqFxTypeAddress (slot), (float) autoEqFxTypeForMode (mode), true });
+
+    const auto& gl = snap.hasSnapshot ? snap.gainsL : flat;
+    const auto& gr = snap.hasSnapshot ? snap.gainsR : flat;
+
+    for (int b = 0; b < 31; ++b)
+        steps.push_back ({ autoEqFxParAddress (slot, autoEqFxBandParIndex (mode, b, false)),
+                           autoEqGeqDbToOsc01 (gl[(size_t) b]), false });
+
+    if (mode == AutoEqFxMode::Dual)
+        for (int b = 0; b < 31; ++b)
+            steps.push_back ({ autoEqFxParAddress (slot, autoEqFxBandParIndex (mode, b, true)),
+                               autoEqGeqDbToOsc01 (gr[(size_t) b]), false });
+
+    steps.push_back ({ autoEqFxParAddress (slot, autoEqFxMasterParIndex (mode, false)),
+                       autoEqGeqDbToOsc01 (0.0f), false });
+
+    if (mode == AutoEqFxMode::Dual)
+        steps.push_back ({ autoEqFxParAddress (slot, autoEqFxMasterParIndex (mode, true)),
+                           autoEqGeqDbToOsc01 (0.0f), false });
+
+    // Insert: restaura o estado lido; sem readback, desliga (safe).
+    const bool insertOn = (snap.hasSnapshot && snap.hasInsert) ? snap.insertOn : false;
+
+    if (targetBusIndex < 0)
+    {
+        const int sel = (snap.hasSnapshot && snap.hasInsert)
+                            ? snap.insertSel
+                            : autoEqLrInsertSelValue (slot);
+        steps.push_back ({ autoEqLrInsertSelAddress(), (float) sel, true });
+        steps.push_back ({ autoEqLrInsertOnAddress(), insertOn ? 1.0f : 0.0f, true });
+    }
+    else
+    {
+        const int bus = targetBusIndex + 1;
+        const int sel = (snap.hasSnapshot && snap.hasInsert)
+                            ? snap.insertSel
+                            : autoEqBusInsertSelValue (slot);
+        steps.push_back ({ autoEqBusInsertSelAddress (bus), (float) sel, true });
+        steps.push_back ({ autoEqBusInsertOnAddress (bus), insertOn ? 1.0f : 0.0f, true });
+    }
+
+    return steps;
+}
+
+// Medição Dual: exige captura válida de L E R da saída selecionada.
+inline bool autoEqDualMeasurementComplete (bool measuredL, bool measuredR)
+{
+    return measuredL && measuredR;
+}
+
+// Detalhe honesto do badge após a sequência FX: contagem de comandos enviados
+// ou o endereço EXATO que falhou (OSC inativo/rejeitado).
+inline juce::String autoEqDeskStatusFxDetail (int sentCount, int totalCount,
+                                              const std::vector<juce::String>& failedAddresses)
+{
+    if (! failedAddresses.empty())
+    {
+        juce::String joined;
+
+        for (size_t i = 0; i < failedAddresses.size(); ++i)
+        {
+            if (i > 0)
+                joined << ", ";
+
+            joined << failedAddresses[i];
+        }
+
+        return juce::String::fromUTF8 ("FALHOU ") + juce::String (failedAddresses.size())
+               + "/" + juce::String (totalCount) + ": " + joined;
+    }
+
+    return juce::String (sentCount) + "/" + juce::String (totalCount)
+           + juce::String::fromUTF8 (" comandos FX enviados");
+}
+
+// ============================================================================
 // Plano honesto de aplicação no Main LR (auditoria MR18Osc/XAirParams):
-// não existe OSC de EQ de saída → não se finge sucesso; o caminho explícito é
-// ajuste manual no PEQ nativo da mesa ou exportação da curva (CSV).
+// não existe OSC de EQ de saída NATIVO (GEQ/TEQ direto em /lr ou /bus) — o
+// caminho DIRETO suportado é o insert de Slot FX acima (autoEqBuildFxApplySteps).
+// Este plano permanece como diagnóstico quando nem o slot FX for possível.
 // ============================================================================
 struct AutoEqLrApplyPlan
 {
