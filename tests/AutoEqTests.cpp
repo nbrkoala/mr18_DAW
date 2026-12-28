@@ -1476,6 +1476,400 @@ static void testBackButtonAndCloseKeepRtaMuted()
 }
 
 // ============================================================================
+// Teste 22: novo pacote da AutoEqWindow —
+//  (a) X superior sempre funcional (conteúdo abaixo da barra de título; close
+//      em qualquer etapa com stopTimer + panicStop + restore sem RTA + async);
+//  (b) VU meter do Input com pico/hold/CLIP alimentado por atomics do engine;
+//  (c) Etapa 3 exige medição válida (Avançar sem medir foca/abre a medição) e
+//      toda entrada na Etapa 4 executa panicStopPinkNoise() incondicional;
+//  (d) seletor A/B exclusivo (A = Original/Antes, B = Corrigido/Depois);
+//  (e) Aplicar / Aplicar e fechar + badge persistente do status da mesa.
+// ============================================================================
+static void testTopCloseVuStage3AbApplyAndDeskStatus()
+{
+    // ---------- (a) X superior: conteúdo abaixo da barra de título ----------
+    {
+        const auto area = autoEqContentAreaForWindow (940, 720, 1, 28, 1, 1);
+        check (area.x == 1 && area.y == 28 && area.w == 938 && area.h == 691,
+               "área de conteúdo começa em y=28 (abaixo da barra de título)");
+        check (autoEqContentClearsTitleBar (area, 28),
+               "conteúdo não cobre a barra de título/botão X");
+        check (! autoEqContentClearsTitleBar (autoEqContentAreaForWindow (940, 720, 1, 0, 1, 1), 28),
+               "conteúdo em y=0 cobriria/interceptaria o X");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        check (winSrc.isNotEmpty(), "AutoEqWindow.cpp acessível para o teste 22");
+        check (winSrc.contains ("juce::Rectangle<int> AutoEqWindow::contentBounds()"),
+               "contentBounds() calcula a área útil abaixo da barra de título");
+        check (winSrc.contains ("getContentComponentBorder()"),
+               "contentBounds() usa a borda de conteúdo do DocumentWindow (inclui título)");
+        check (winSrc.contains ("autoEqContentAreaForWindow"),
+               "contentBounds() usa o helper puro de área de conteúdo");
+        check (! winSrc.contains ("content_->setBounds (getLocalBounds())"),
+               "painel não preenche mais a janela inteira (não cobre o X)");
+        check (countOccurrences (winSrc, "content_->setBounds (contentArea)") >= 5,
+               "todas as etapas posicionam o painel abaixo da barra de título");
+        check (winSrc.contains ("getCloseButton()"), "janela localiza o botão X nativo");
+        check (winSrc.contains ("closeBtn->toFront (false)"),
+               "X é trazido à frente após reconstruir a etapa");
+
+        // Fechar em QUALQUER etapa: stopTimer, panicStop incondicional,
+        // restore excluindo o canal de medição (permanece mutado) e idempotência.
+        const AutoEqLifecycleStage stages[] = {
+            AutoEqLifecycleStage::Stage1, AutoEqLifecycleStage::Stage2,
+            AutoEqLifecycleStage::Stage3, AutoEqLifecycleStage::Stage4
+        };
+
+        for (const auto st : stages)
+        {
+            AutoEqLifecycle lc;
+            int detachCalls = 0, restoreCalls = 0;
+            lc.onDetach = [&] { ++detachCalls; };
+            lc.onRestore = [&] { ++restoreCalls; };
+
+            std::array<bool, kNumChannels> mixOn;
+            mixOn.fill (true);
+            const int measurementCh = 5;
+            lc.setMixSnapshot (autoEqCaptureMixOn (mixOn, measurementCh));
+
+            lc.open();
+            lc.setStage (st);
+            lc.startNoise (0.7f, 0.2f);
+            for (int i = 0; i < 64; ++i)
+                lc.noise().nextSample();
+            check (lc.isNoiseActive(), "X em qualquer etapa: ruído ativo antes de fechar");
+
+            check (lc.close(), "X em qualquer etapa: close() executa shutdown");
+            check (! lc.isNoiseActive() && ! lc.isNoiseAttached(),
+                   "X em qualquer etapa: ruído parado e Player desanexado");
+            check (lc.noise().nextSample() == 0.0f && lc.noise().currentGain() == 0.0f,
+                   "X em qualquer etapa: silêncio imediato (sem fade)");
+            check (lc.isClosedOrDestroyed() && lc.isShutdownDone(),
+                   "X em qualquer etapa: estado limpo e shutdown concluído");
+            check (detachCalls == 1 && restoreCalls == 1,
+                   "X em qualquer etapa: detach + restore uma vez");
+            check (! lc.restoredMixOn()[(size_t) measurementCh],
+                   "X em qualquer etapa: canal de MEDIÇÃO permanece mutado");
+            check (! lc.close() && restoreCalls == 1,
+                   "X em qualquer etapa: fechamento idempotente");
+        }
+
+        const auto safeBody = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
+                                            "void AutoEqWindow::resized()");
+        check (safeBody.contains ("stopTimer()"), "safeShutdown para os Timers");
+        check (safeBody.contains ("lifecycle_.panicStopPinkNoise()"),
+               "safeShutdown executa panicStop incondicional");
+        check (safeBody.contains ("lifecycle_.close()"),
+               "safeShutdown faz restore seguro (canal RTA mutado)");
+        const auto closeBody = sourceFromTo (winSrc, "void AutoEqWindow::closeButtonPressed()",
+                                             "void AutoEqWindow::requestShutdown()");
+        check (closeBody.contains ("safeShutdown()")
+                   && closeBody.contains ("MessageManager::callAsync")
+                   && closeBody.contains ("delete dying"),
+               "X superior: shutdown seguro + destruição assíncrona sem bloquear rede");
+    }
+
+    // ---------- (b) VU meter do Input: pico/hold/CLIP por atomics ----------
+    {
+        check (near ((double) autoEqBlockPeakDb (nullptr, 0), (double) kAutoEqVuFloorDb),
+               "VU: sem amostras → piso -120 dBFS");
+
+        float quiet[128];
+        for (int i = 0; i < 128; ++i)
+            quiet[i] = (i % 2 == 0) ? 0.1f : -0.1f;
+
+        const float quietPeak = autoEqBlockPeakLinear (quiet, 128);
+        check (near ((double) quietPeak, 0.1, 1e-5), "VU: pico linear do bloco");
+        check (! autoEqIsClipPeak (quietPeak), "VU: sinal baixo não é clip");
+        check (near ((double) autoEqBlockPeakDb (quiet, 128), -20.0, 0.05),
+               "VU: pico em dBFS (-20 dBFS para 0.1 linear)");
+
+        float loud[128];
+        for (int i = 0; i < 128; ++i)
+            loud[i] = (i % 2 == 0) ? 1.0f : -1.0f;
+
+        check (autoEqIsClipPeak (autoEqBlockPeakLinear (loud, 128)),
+               "VU: pico 1.0 é clip/saturação");
+
+        AutoEqVuMeterState vu;
+        check (! vu.clip && near ((double) vu.peakDb, (double) kAutoEqVuFloorDb),
+               "VU: estado inicial sem clip");
+        check (! vu.update (-20.0f, false, 1000.0), "VU: bloco limpo não dispara clip");
+        check (near ((double) vu.peakDb, -20.0, 0.01)
+                   && near ((double) vu.heldPeakDb, -20.0, 0.01) && ! vu.clip,
+               "VU: pico e hold atualizados sem clip");
+        vu.update (-30.0f, false, 1100.0);
+        check (near ((double) vu.heldPeakDb, -20.0, 0.01),
+               "VU: hold retém o pico máximo durante a janela de hold");
+        check (vu.update (-0.05f, true, 1200.0),
+               "VU: bloco saturado retorna clip imediato");
+        check (vu.clip && near ((double) vu.heldPeakDb, 0.0, 0.01),
+               "VU: CLIP latch + hold no topo");
+        vu.update (-40.0f, false, 6000.0);
+        check (vu.clip, "VU: CLIP permanece latched até reset");
+        vu.reset();
+        check (! vu.clip && near ((double) vu.peakDb, (double) kAutoEqVuFloorDb),
+               "VU: reset limpa pico/hold/CLIP");
+
+        const auto warning = autoEqVuClipWarning();
+        check (warning.contains ("CLIP") && warning.contains (juce::String::fromUTF8 ("medição")),
+               "VU: aviso claro de que clip afeta/invalida a medição");
+
+        // Engine: pico/clip por bloco via atomics (fora da audio callback).
+        AutoEqModel model;
+        PinkNoiseGenerator noise;
+        AutoEqEngine engine (model, noise);
+        engine.analyzeBlock (loud, 128, 48000.0);
+        check (near ((double) engine.peakDb(), 0.0, 0.05),
+               "engine expõe pico do bloco em dBFS (atomics) para o VU");
+        check (engine.blockClipped() && engine.clipped(),
+               "engine marca clip/saturação do bloco");
+        check (engine.consumeBlockClip() && ! engine.blockClipped(),
+               "clip por bloco é consumido uma vez pela UI do VU");
+        engine.resetVu();
+        check (near ((double) engine.peakDb(), -120.0) && ! engine.clipped()
+                   && ! engine.blockClipped(),
+               "resetVu limpa pico/hold/CLIP do engine");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        check (winSrc.contains ("class AutoEqVuMeterComponent"),
+               "janela tem componente de VU meter do Input");
+        check (winSrc.contains ("vuState_.update (engine_.peakDb(), engine_.consumeBlockClip(), nowMs)"),
+               "VU é alimentado pelos atomics do engine na message thread");
+        check (winSrc.contains ("autoEqVuClipWarning()"),
+               "janela emite o aviso de clip/saturação");
+        check (winSrc.contains ("CLIP / SATURA") || winSrc.contains ("SATURAÇÃO"),
+               "VU desenha indicador claro de CLIP / SATURAÇÃO");
+        check (winSrc.contains ("vu->setBounds") && winSrc.contains ("addMeasurementGainRow"),
+               "VU fica na mesma linha do ganho manual do Input");
+        check (winSrc.contains ("updateVuMeter();"),
+               "timer/updateMeters atualiza o VU meter");
+    }
+
+    // ---------- (c) Etapa 3: medição obrigatória + panicStop na Etapa 4 ----------
+    {
+        check (autoEqEvaluateStage3Advance (false, -1, 0) == AutoEqStage3Advance::BlockedNoMeasurement,
+               "Etapa 3: sem medição → avanço bloqueado");
+        check (autoEqEvaluateStage3Advance (true, 1, 0) == AutoEqStage3Advance::BlockedNoMeasurement,
+               "Etapa 3: medição de outra saída não libera a saída selecionada");
+        check (autoEqEvaluateStage3Advance (true, 0, 0) == AutoEqStage3Advance::Allowed,
+               "Etapa 3: medição válida da saída selecionada → liberado");
+        check (autoEqHasValidMeasurementForSelected (true, 3, 3), "gate: saída medida == selecionada");
+        check (autoEqStage3BlockedMessage().contains (juce::String::fromUTF8 ("Medição obrigatória")),
+               "mensagem clara de medição obrigatória");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto s3 = sourceFromTo (winSrc, "void AutoEqWindow::showStage3()",
+                                      "void AutoEqWindow::showStage3Result()");
+        check (s3.contains ("nextBtn->onClick = [this] { onAdvanceFromStage3(); }"),
+               "Avançar da Etapa 3 passa pelo gate de medição obrigatória");
+        check (! s3.contains ("nextBtn->onClick = [this] { showStage4(); }"),
+               "Avançar não chama showStage4() diretamente");
+        check (s3.contains ("stage3MeasureBtn_ = measureBtn;"),
+               "botão de medir da saída é referenciado para foco automático");
+        check (s3.contains ("stage3HintLabel_ = stage3Hint;"),
+               "aviso de medição obrigatória tem label na Etapa 3");
+
+        const auto adv = sourceFromTo (winSrc, "void AutoEqWindow::onAdvanceFromStage3()",
+                                       "void AutoEqWindow::setAbSide");
+        check (adv.contains ("autoEqEvaluateStage3Advance (hasMeasurement_, lastMeasuredOutputIndex_, currentOutputIndex_)"),
+               "handler usa o gate puro com a saída selecionada");
+        const auto blocked = sourceFromTo (adv, "case AutoEqStage3Advance::BlockedNoMeasurement",
+                                           "case AutoEqStage3Advance::Allowed");
+        check (! blocked.contains ("showStage4()"),
+               "bloqueado NUNCA avança para a Etapa 4 vazia");
+        check (blocked.contains ("grabKeyboardFocus()"),
+               "bloqueado foca o botão de medir a saída selecionada");
+        check (blocked.contains ("onMeasureSelectedOutput()"),
+               "bloqueado abre automaticamente o fluxo de medição");
+        check (blocked.contains ("autoEqStage3BlockedMessage()"),
+               "bloqueado exibe aviso claro");
+        check (adv.contains ("showStage4()"),
+               "liberado com medição válida segue para a Etapa 4");
+
+        const auto s4 = sourceFromTo (winSrc, "void AutoEqWindow::showStage4()",
+                                      "void AutoEqWindow::onSelectOutput");
+        check (s4.contains ("lifecycle_.panicStopPinkNoise()"),
+               "toda entrada na Etapa 4 executa panicStopPinkNoise() incondicional");
+        check (s4.indexOf ("lifecycle_.panicStopPinkNoise()") < s4.indexOf ("new juce::Component()"),
+               "panicStop acontece no início da montagem da Etapa 4 (sempre)");
+        const auto advStage = sourceFromTo (winSrc, "void AutoEqWindow::advanceToStage",
+                                            "void AutoEqWindow::safeShutdown()");
+        check (advStage.contains ("case 4: onAdvanceFromStage3();"),
+               "advanceToStage(4) também passa pelo gate/panicStop");
+        const auto confirmBody = sourceFromTo (winSrc, "void AutoEqWindow::confirmMeasurementResult()",
+                                               "void AutoEqWindow::onReset()");
+        check (confirmBody.contains ("lifecycle_.confirmMeasurementOk()")
+                   && confirmBody.contains ("showStage4()"),
+               "OK para o ruído e segue para a Etapa 4 (panicStop incondicional)");
+        const auto perfBody = sourceFromTo (winSrc, "void AutoEqWindow::performMeasurement",
+                                            "void AutoEqWindow::applyMeasurement");
+        check (perfBody.contains ("lastMeasuredOutputIndex_ = outputIndex")
+                   && perfBody.contains ("stage3BlockedHint_ = false"),
+               "medição registra a saída medida e limpa o aviso de bloqueio");
+    }
+
+    // ---------- (d) A/B: seletor exclusivo de dois segmentos ----------
+    {
+        check (autoEqABSideLabel (AutoEqABSide::OriginalA)
+                   == juce::String::fromUTF8 ("A (Original / Antes)"),
+               "A/B: rótulo A = Original / Antes");
+        check (autoEqABSideLabel (AutoEqABSide::CorrectedB)
+                   == juce::String::fromUTF8 ("B (Corrigido / Depois)"),
+               "A/B: rótulo B = Corrigido / Depois");
+        check (autoEqABSideForClick (AutoEqABSide::CorrectedB, false) == AutoEqABSide::OriginalA,
+               "A/B: clicar A seleciona Original/Antes");
+        check (autoEqABSideForClick (AutoEqABSide::OriginalA, true) == AutoEqABSide::CorrectedB,
+               "A/B: clicar B seleciona Corrigido/Depois");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto s4 = sourceFromTo (winSrc, "void AutoEqWindow::showStage4()",
+                                      "void AutoEqWindow::onSelectOutput");
+        check (! s4.contains ("juce::ToggleButton (juce::String::fromUTF8 (\"A/B\"))"),
+               "checkbox A/B foi removido");
+        check (s4.contains ("autoEqABSideLabel (AutoEqABSide::OriginalA)")
+                   && s4.contains ("autoEqABSideLabel (AutoEqABSide::CorrectedB)"),
+               "Etapa 4 usa rótulos explícitos A e B");
+        check (countOccurrences (s4, "new AutoEqABSegment()") == 2,
+               "Etapa 4 tem exatamente dois segmentos exclusivos A e B");
+        check (s4.contains ("setAbSide (AutoEqABSide::OriginalA)")
+                   && s4.contains ("setAbSide (AutoEqABSide::CorrectedB)"),
+               "segmentos A e B atualizam o lado ativo no clique");
+        check (countOccurrences (s4, "setAbSide (bypassBtn->getToggleState()") == 1,
+               "Bypass sincroniza com o seletor A/B exclusivo");
+
+        const auto setAb = sourceFromTo (winSrc, "void AutoEqWindow::setAbSide",
+                                         "void AutoEqWindow::refreshAbUi");
+        check (setAb.contains ("abSide_ = side"), "A/B: clique atualiza o estado ativo");
+        check (setAb.contains ("bypass_ = (side == AutoEqABSide::OriginalA)"),
+               "A/B: A equivale a original (bypass) e B à correção");
+        check (setAb.contains ("refreshAbUi()"), "A/B: alternância atualiza a UI imediatamente");
+
+        const auto refreshAb = sourceFromTo (winSrc, "void AutoEqWindow::refreshAbUi",
+                                             "void AutoEqWindow::applyCorrectionNow");
+        check (refreshAb.contains ("setSelected (originalA)")
+                   && refreshAb.contains ("setSelected (! originalA)"),
+               "A/B: seleção é exclusiva (um ativo, outro apagado)");
+        check (refreshAb.contains ("setAbActive (abSide_)"),
+               "A/B: gráfico destaca imediatamente o lado ativo");
+        check (winSrc.contains ("class AutoEqABSegment"),
+               "segmento A/B é componente próprio com preenchimento + borda");
+        check (winSrc.contains ("selected_ ? MixerTheme::focus")
+                   && winSrc.contains ("drawRoundedRectangle (r, 5.0f, selected_ ? 2.2f : 1.0f)"),
+               "segmento selecionado tem cor de preenchimento + borda em destaque");
+    }
+
+    // ---------- (e) Aplicar / Aplicar e fechar + badge de status da mesa ----------
+    {
+        check (autoEqApplyLabel() == juce::String::fromUTF8 ("Aplicar"), "rótulo Aplicar");
+        check (autoEqApplyAndCloseLabel() == juce::String::fromUTF8 ("Aplicar e fechar"),
+               "rótulo Aplicar e fechar");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::NotAppliedLocal)
+                   == juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)"),
+               "badge: não aplicado (apenas local)");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::SentUnconfirmed)
+                   == juce::String::fromUTF8 ("Mesa: enviado sem confirmação (verifique no app/mesa)"),
+               "badge: enviado sem confirmação");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::Applied)
+                   == juce::String::fromUTF8 ("Mesa: aplicado"),
+               "badge: aplicado");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::RestoredPending)
+                   == juce::String::fromUTF8 ("Mesa: restaurado / pendente"),
+               "badge: restaurado / pendente");
+
+        AutoEqApplyReport report {};
+        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::NotAppliedLocal,
+               "Aplicar sem envio confirmado → apenas local");
+        report.sent = true;
+        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::SentUnconfirmed,
+               "Aplicar enviado sem confirmação → enviado sem confirmação");
+        report.confirmed = true;
+        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::Applied,
+               "Aplicar confirmado → aplicado");
+
+        check (autoEqDeskStatusOnBypass (AutoEqDeskStatus::Applied, true, true)
+                   == AutoEqDeskStatus::RestoredPending,
+               "Bypass ligado → restaurado / pendente");
+        check (autoEqDeskStatusOnBypass (AutoEqDeskStatus::Applied, false, true)
+                   == AutoEqDeskStatus::Applied,
+               "Bypass desligado → volta ao aplicado");
+        check (autoEqDeskStatusOnBypass (AutoEqDeskStatus::Applied, false, false)
+                   == AutoEqDeskStatus::RestoredPending,
+               "Bypass com Manter correção desmarcado → restaurado / pendente");
+        check (autoEqDeskStatusOnReset (AutoEqDeskStatus::Applied) == AutoEqDeskStatus::RestoredPending
+                   && autoEqDeskStatusOnReset (AutoEqDeskStatus::SentUnconfirmed) == AutoEqDeskStatus::RestoredPending
+                   && autoEqDeskStatusOnReset (AutoEqDeskStatus::NotAppliedLocal) == AutoEqDeskStatus::NotAppliedLocal,
+               "Zerar: aplicado/enviado → restaurado / pendente; local → local");
+        check (autoEqDeskStatusOnKeepChange (AutoEqDeskStatus::Applied, true) == AutoEqDeskStatus::Applied
+                   && autoEqDeskStatusOnKeepChange (AutoEqDeskStatus::Applied, false) == AutoEqDeskStatus::RestoredPending,
+               "Manter correção ao sair atualiza o status");
+        check (autoEqDeskStatusCurrent (AutoEqDeskStatus::Applied, false, true) == AutoEqDeskStatus::Applied
+                   && autoEqDeskStatusCurrent (AutoEqDeskStatus::Applied, true, true) == AutoEqDeskStatus::RestoredPending
+                   && autoEqDeskStatusCurrent (AutoEqDeskStatus::Applied, false, false) == AutoEqDeskStatus::RestoredPending,
+               "status atual combina último Aplicar + Bypass/A-B + Manter correção");
+        check (autoEqApplyAndCloseAction (true) == AutoEqApplyCloseAction::KeepAndClose,
+               "Aplicar e fechar com Manter correção marcado → mantém e fecha");
+        check (autoEqApplyAndCloseAction (false) == AutoEqApplyCloseAction::RestoreAndClose,
+               "Aplicar e fechar com Manter correção desmarcado → restaura e fecha");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto s4 = sourceFromTo (winSrc, "void AutoEqWindow::showStage4()",
+                                      "void AutoEqWindow::onSelectOutput");
+        check (! s4.contains (juce::String::fromUTF8 ("Parar ruído")),
+               "Etapa 4 não tem mais o botão Parar ruído");
+        check (s4.contains ("autoEqApplyLabel()") && s4.contains ("autoEqApplyAndCloseLabel()"),
+               "Etapa 4 tem botões Aplicar e Aplicar e fechar");
+        check (s4.contains ("applyBtn->onClick = [this] { applyCorrectionNow(); }"),
+               "Aplicar aplica/envia sem fechar");
+        check (s4.contains ("applyCloseBtn->onClick = [this] { onApplyAndClose(); }"),
+               "Aplicar e fechar usa o handler que fecha com segurança");
+        check (s4.indexOf ("applyBtn->setBounds") < s4.indexOf ("applyCloseBtn->setBounds"),
+               "Aplicar fica antes de Aplicar e fechar, no canto inferior direito");
+        check (s4.contains ("deskStatusLabel_ = deskBadge"),
+               "Etapa 4 tem badge persistente de status da mesa");
+        check (s4.contains ("autoEqDeskStatusCurrent (lastAppliedStatus_, bypass_, keepCorrection_)")
+                   && s4.contains ("autoEqDeskStatusLabel (deskStatus_)"),
+               "badge da mesa é atualizado ao alterar Bypass/A-B/Manter correção");
+
+        const auto applyNow = sourceFromTo (winSrc, "void AutoEqWindow::applyCorrectionNow()",
+                                            "void AutoEqWindow::onApplyAndClose()");
+        check (applyNow.contains ("panicStopPinkNoise();")
+                   && applyNow.indexOf ("panicStopPinkNoise();") < applyNow.indexOf ("onApplyCorrection"),
+               "Aplicar executa panicStop incondicional antes de aplicar/enviar");
+        check (applyNow.contains ("autoEqDeskStatusFromApplyReport (report)")
+                   && applyNow.contains ("updateDeskStatusUi()"),
+               "Aplicar atualiza o badge da mesa pelo relatório do callback");
+
+        const auto applyClose = sourceFromTo (winSrc, "void AutoEqWindow::onApplyAndClose()",
+                                              "void AutoEqWindow::updateDeskStatusUi()");
+        check (applyClose.contains ("autoEqApplyAndCloseAction (keepCorrection_)"),
+               "Aplicar e fechar respeita Manter correção ao sair");
+        check (applyClose.contains ("applyCorrectionNow()"),
+               "Aplicar e fechar também executa o panicStop incondicional");
+        check (applyClose.contains ("RestoreAndClose")
+                   && applyClose.contains ("AutoEqDeskStatus::RestoredPending"),
+               "Aplicar e fechar restaura quando Manter correção está desmarcado");
+        check (applyClose.contains ("closeButtonPressed()"),
+               "Aplicar e fechar fecha com segurança (shutdown + async)");
+
+        const auto resetBody = sourceFromTo (winSrc, "void AutoEqWindow::onReset()",
+                                             "void AutoEqWindow::onReMeasure()");
+        check (resetBody.contains ("autoEqDeskStatusOnReset (lastAppliedStatus_)")
+                   && resetBody.contains ("autoEqDeskStatusLabel (deskStatus_)"),
+               "Zerar atualiza o badge da mesa");
+        check (winSrc.contains ("void AutoEqWindow::updateDeskStatusUi()")
+                   && winSrc.contains ("deskStatusLabel_->setText (autoEqDeskStatusLabel (deskStatus_)"),
+               "badge persistente usa exatamente os rótulos de status");
+
+        const auto mainSrc = readRepoSource ("Source/Main.cpp");
+        check (mainSrc.contains ("win->onApplyCorrection = "),
+               "Main conecta o callback de Aplicar/Aplicar e fechar");
+        check (mainSrc.contains ("AutoEqApplyReport"),
+               "Main reporta envio/confirmação para o badge da mesa");
+    }
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -1502,6 +1896,7 @@ static int runTests()
     testAutoGainSeparatesInputGainFromNoiseLevel();
     testEqValidationOnlyOnSelectedMeasureClick();
     testBackButtonAndCloseKeepRtaMuted();
+    testTopCloseVuStage3AbApplyAndDeskStatus();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

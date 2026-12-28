@@ -163,8 +163,14 @@ void AutoEqEngine::updateRmsAndClip (const float* samples, int n)
     const float rms = std::sqrt ((float) (sumSq / (double) n));
     rmsDb_.store (linearToDbfs (rms), std::memory_order_relaxed);
 
+    // Pico do bloco para o VU meter (pico/hold) e clip por bloco para a UI.
+    peakDb_.store (linearToDbfs (peak), std::memory_order_relaxed);
+
     // Clip: pico >= -0.1 dBFS (0.99).
-    if (peak >= 0.99f)
+    const bool blockClip = peak >= 0.99f;
+    blockClip_.store (blockClip, std::memory_order_relaxed);
+
+    if (blockClip)
         clip_.store (true, std::memory_order_relaxed);
 
     // SNR aproximado: nível RMS acima do piso (-90 dBFS de referência).

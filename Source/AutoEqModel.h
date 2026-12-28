@@ -231,6 +231,258 @@ inline float autoEqClampNoiseLevel (double level)
     return (float) juce::jlimit (0.0, 1.0, level);
 }
 
+// ============================================================================
+// Área útil de conteúdo da AutoEqWindow: sempre ABAIXO da barra de título
+// (nunca cobre o botão X de fechar) e dentro da borda redimensionável.
+// ============================================================================
+struct AutoEqWindowRect
+{
+    int x = 0, y = 0, w = 0, h = 0;
+};
+
+inline AutoEqWindowRect autoEqContentAreaForWindow (int windowW, int windowH,
+                                                    int borderLeft, int borderTop,
+                                                    int borderRight, int borderBottom)
+{
+    const int x = juce::jmax (0, borderLeft);
+    const int y = juce::jmax (0, borderTop);
+    const int w = juce::jmax (0, windowW - x - juce::jmax (0, borderRight));
+    const int h = juce::jmax (0, windowH - y - juce::jmax (0, borderBottom));
+    return { x, y, w, h };
+}
+
+// O conteúdo começa em/below do fim da barra de título (y da área do título
+// + altura do título), portanto não intercepta cliques no botão X.
+inline bool autoEqContentClearsTitleBar (const AutoEqWindowRect& area, int titleBarBottom)
+{
+    return area.y >= titleBarBottom && area.w > 0 && area.h > 0;
+}
+
+// ============================================================================
+// VU meter do Input (microfone): pico + hold + CLIP/saturação. A UI lê os
+// valores atômicos do engine (alimentados pelo ring buffer lock-free fora da
+// audio callback thread) e atualiza este estado na message thread (Timer).
+// ============================================================================
+inline constexpr float kAutoEqVuFloorDb = -120.0f;
+inline constexpr float kAutoEqVuClipPeakLinear = 0.99f;   // ~ -0.1 dBFS
+
+inline float autoEqLinearToDbfs (float linear, float floorDb = kAutoEqVuFloorDb)
+{
+    return linear > 1.0e-7f ? 20.0f * std::log10 (linear) : floorDb;
+}
+
+inline float autoEqBlockPeakLinear (const float* samples, int n)
+{
+    float peak = 0.0f;
+
+    if (samples == nullptr || n <= 0)
+        return peak;
+
+    for (int i = 0; i < n; ++i)
+        peak = juce::jmax (peak, std::abs (samples[i]));
+
+    return peak;
+}
+
+inline float autoEqBlockPeakDb (const float* samples, int n)
+{
+    return autoEqLinearToDbfs (autoEqBlockPeakLinear (samples, n));
+}
+
+inline bool autoEqIsClipPeak (float peakLinear)
+{
+    return peakLinear >= kAutoEqVuClipPeakLinear;
+}
+
+// Aviso claro de sobrecarga: o clip afeta/invalida a medição.
+inline juce::String autoEqVuClipWarning()
+{
+    return juce::String::fromUTF8 (
+        "CLIP / saturação no Input (microfone): a sobrecarga afeta e pode invalidar a "
+        "medição — reduza o ganho do Input antes ou durante a captura.");
+}
+
+struct AutoEqVuMeterState
+{
+    float peakDb = kAutoEqVuFloorDb;       // pico do último bloco analisado
+    float heldPeakDb = kAutoEqVuFloorDb;   // pico máximo retido (hold)
+    bool clip = false;                     // saturação detectada (latched)
+    double holdUntilMs = 0.0;
+    double lastUpdateMs = 0.0;
+
+    void reset()
+    {
+        peakDb = kAutoEqVuFloorDb;
+        heldPeakDb = kAutoEqVuFloorDb;
+        clip = false;
+        holdUntilMs = 0.0;
+        lastUpdateMs = 0.0;
+    }
+
+    // Atualiza pico/hold/CLIP; devolve true se este bloco entrou em saturação.
+    bool update (float blockPeakDb, bool blockClip, double nowMs,
+                 double holdMs = 1500.0, double decayDbPerSec = 12.0)
+    {
+        peakDb = juce::jlimit (kAutoEqVuFloorDb, 0.0f, blockPeakDb);
+
+        const bool clipNow = blockClip || peakDb >= -0.1f;
+
+        if (clipNow)
+        {
+            clip = true;
+            heldPeakDb = 0.0f;
+            holdUntilMs = nowMs + holdMs;
+        }
+        else if (peakDb >= heldPeakDb)
+        {
+            heldPeakDb = peakDb;
+            holdUntilMs = nowMs + holdMs;
+        }
+        else if (nowMs > holdUntilMs)
+        {
+            const double from = juce::jmax (lastUpdateMs, holdUntilMs);
+            const double dt = juce::jmax (0.0, (nowMs - from) / 1000.0);
+            heldPeakDb = juce::jmax (peakDb, heldPeakDb - (float) (dt * decayDbPerSec));
+        }
+
+        lastUpdateMs = nowMs;
+        return clipNow;
+    }
+};
+
+// ============================================================================
+// Etapa 3: a medição da saída selecionada é OBRIGATÓRIA antes de avançar para
+// a Etapa 4; sem medição válida concluída o avanço é bloqueado e o fluxo foca
+// o botão de medir a saída selecionada.
+// ============================================================================
+inline bool autoEqHasValidMeasurementForSelected (bool hasMeasurement,
+                                                  int measuredOutputIndex,
+                                                  int selectedOutputIndex)
+{
+    return hasMeasurement && measuredOutputIndex >= 0
+        && measuredOutputIndex == selectedOutputIndex;
+}
+
+enum class AutoEqStage3Advance { Allowed, BlockedNoMeasurement };
+
+inline AutoEqStage3Advance autoEqEvaluateStage3Advance (bool hasMeasurement,
+                                                        int measuredOutputIndex,
+                                                        int selectedOutputIndex)
+{
+    return autoEqHasValidMeasurementForSelected (hasMeasurement, measuredOutputIndex, selectedOutputIndex)
+               ? AutoEqStage3Advance::Allowed
+               : AutoEqStage3Advance::BlockedNoMeasurement;
+}
+
+inline juce::String autoEqStage3BlockedMessage()
+{
+    return juce::String::fromUTF8 (
+        "Medição obrigatória: clique em \"Medir saída selecionada\" e conclua a medição "
+        "antes de avançar para a Etapa 4.");
+}
+
+// ============================================================================
+// Etapa 4: seletor A/B exclusivo (nunca ambos ativos) e rótulos explícitos.
+//  - A (Original / Antes): sempre o estado anterior à correção;
+//  - B (Corrigido / Depois): sempre a correção aplicada.
+// ============================================================================
+enum class AutoEqABSide { OriginalA, CorrectedB };
+
+inline juce::String autoEqABSideLabel (AutoEqABSide side)
+{
+    return side == AutoEqABSide::OriginalA
+               ? juce::String::fromUTF8 ("A (Original / Antes)")
+               : juce::String::fromUTF8 ("B (Corrigido / Depois)");
+}
+
+inline AutoEqABSide autoEqABSideForClick (AutoEqABSide /*current*/, bool clickOnBSegment)
+{
+    return clickOnBSegment ? AutoEqABSide::CorrectedB : AutoEqABSide::OriginalA;
+}
+
+// ============================================================================
+// Etapa 4: botões Aplicar / Aplicar e fechar + indicador persistente do estado
+// da mesa ("Mesa: ...").
+// ============================================================================
+inline juce::String autoEqApplyLabel()          { return juce::String::fromUTF8 ("Aplicar"); }
+inline juce::String autoEqApplyAndCloseLabel()  { return juce::String::fromUTF8 ("Aplicar e fechar"); }
+
+enum class AutoEqDeskStatus { NotAppliedLocal, SentUnconfirmed, Applied, RestoredPending };
+
+inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
+{
+    switch (s)
+    {
+        case AutoEqDeskStatus::SentUnconfirmed:
+            return juce::String::fromUTF8 ("Mesa: enviado sem confirmação (verifique no app/mesa)");
+        case AutoEqDeskStatus::Applied:
+            return juce::String::fromUTF8 ("Mesa: aplicado");
+        case AutoEqDeskStatus::RestoredPending:
+            return juce::String::fromUTF8 ("Mesa: restaurado / pendente");
+        case AutoEqDeskStatus::NotAppliedLocal:
+        default:
+            return juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)");
+    }
+}
+
+// Resultado de uma tentativa de aplicar a correção na mesa (reportado pelo
+// callback onApplyCorrection do MainComponent; sem caminho OSC auditado de EQ
+// de saída, o padrão é apenas local).
+struct AutoEqApplyReport
+{
+    bool sent = false;       // comando/OSC de aplicação enviado
+    bool confirmed = false;  // firmware/app confirmou a aplicação
+};
+
+inline AutoEqDeskStatus autoEqDeskStatusFromApplyReport (const AutoEqApplyReport& r)
+{
+    if (r.confirmed) return AutoEqDeskStatus::Applied;
+    if (r.sent)      return AutoEqDeskStatus::SentUnconfirmed;
+    return AutoEqDeskStatus::NotAppliedLocal;
+}
+
+inline AutoEqDeskStatus autoEqDeskStatusOnBypass (AutoEqDeskStatus lastApplied,
+                                                  bool bypassOn, bool keepCorrection)
+{
+    if (bypassOn || ! keepCorrection)
+        return AutoEqDeskStatus::RestoredPending;
+
+    return lastApplied;
+}
+
+inline AutoEqDeskStatus autoEqDeskStatusOnReset (AutoEqDeskStatus lastApplied)
+{
+    return (lastApplied == AutoEqDeskStatus::Applied
+            || lastApplied == AutoEqDeskStatus::SentUnconfirmed)
+               ? AutoEqDeskStatus::RestoredPending
+               : AutoEqDeskStatus::NotAppliedLocal;
+}
+
+inline AutoEqDeskStatus autoEqDeskStatusOnKeepChange (AutoEqDeskStatus lastApplied,
+                                                      bool keepCorrection)
+{
+    return keepCorrection ? lastApplied : AutoEqDeskStatus::RestoredPending;
+}
+
+// Estado atual exibido no badge persistente da Etapa 4: combina o último
+// resultado de Aplicar com bypass e "Manter correção ao sair".
+inline AutoEqDeskStatus autoEqDeskStatusCurrent (AutoEqDeskStatus lastApplied,
+                                                 bool bypassOn, bool keepCorrection)
+{
+    if (! keepCorrection)
+        return AutoEqDeskStatus::RestoredPending;
+
+    return autoEqDeskStatusOnBypass (lastApplied, bypassOn, keepCorrection);
+}
+
+enum class AutoEqApplyCloseAction { KeepAndClose, RestoreAndClose };
+
+inline AutoEqApplyCloseAction autoEqApplyAndCloseAction (bool keepCorrection)
+{
+    return keepCorrection ? AutoEqApplyCloseAction::KeepAndClose
+                          : AutoEqApplyCloseAction::RestoreAndClose;
+}
+
 struct AutoEqPhantomPlan
 {
     bool sendOsc = false;     // true: envia o endereço auditado no canal escolhido

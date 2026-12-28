@@ -4774,6 +4774,24 @@ private:
             return true;
         };
 
+        // Aplicar / Aplicar e fechar (Etapa 4): aplica/envia a correção de 31
+        // bandas. Não existe endereço OSC auditado de EQ de saída (Main LR /
+        // Bus 1–6) nem comutação PEQ|GEQ|TEQ no protocolo MR18Osc/XAirParams
+        // atuais — nenhum /fx/... é escrito implicitamente. O callback reporta
+        // {sent=false, confirmed=false} e o badge mostra, com honestidade,
+        // "Mesa: não aplicado (apenas local)". Quando houver um caminho OSC
+        // confirmado, basta devolver {sent=true, confirmed=false/true}.
+        win->onApplyCorrection = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                 (const std::array<float, 31>& gains, bool bypass) -> AutoEqApplyReport
+        {
+            if (safe == nullptr)
+                return {};
+
+            (void) gains;
+            (void) bypass;
+            return {};
+        };
+
         win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)
         win->toFront (true);
     }

@@ -19,9 +19,18 @@
 // explícito que mede SOMENTE a saída selecionada na Etapa 1, com validação
 // tardia de PEQ|GEQ|TEQ no clique; tela de resultado com OK / Refazer
 // medição / Voltar; OK para o ruído rosa automaticamente) → Etapa 4 (Antes /
-// Correção aplicada / Depois, gráfico sobreposto, 31 faders, A/B, Bypass,
-// Zerar, Re-medir, Parar ruído, manter correção ao sair).
+// Correção aplicada / Depois, gráfico sobreposto, 31 faders, seletor exclusivo
+// A/B, Bypass, Zerar, Re-medir, Aplicar, Aplicar e fechar, Manter correção ao
+// sair e badge persistente de status da mesa).
 // Voltar funcional em todas as etapas/sub-estados/diálogos (exceto Etapa 1).
+//
+// O painel de conteúdo começa ABAIXO da barra de título (nunca cobre o botão
+// X superior), então o X está sempre clicável em qualquer etapa. O VU meter
+// do Input (microfone) mostra pico/hold e CLIP/saturação, alimentado por
+// atomics do engine fora da audio callback, ao lado do ganho manual do Input.
+// Etapa 3: a medição da saída selecionada é obrigatória (Avançar sem medir
+// foca/abre o fluxo de medição) e toda transição à Etapa 4 executa
+// panicStopPinkNoise() incondicional.
 //
 // O ciclo de vida do ruído/restore fica em AutoEqLifecycle (testável sem GUI).
 // O shutdown é não-bloqueante: panicStop atômico no PinkNoise + detach do
@@ -76,6 +85,12 @@ public:
     std::function<double (int ch)> onGetMeasurementGain;
     std::function<bool (int ch, double gainDb)> onSetMeasurementGain;
 
+    // Aplicar / Aplicar e fechar: aplica/envia a correção de 31 bandas à mesa
+    // (MainComponent informa se enviou e se o firmware confirmou). Sem caminho
+    // OSC auditado de EQ de saída, o callback devolve {sent=false, confirmed=false}
+    // e o badge mostra "Mesa: não aplicado (apenas local)".
+    std::function<AutoEqApplyReport (const std::array<float, 31>& gains, bool bypass)> onApplyCorrection;
+
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
 
@@ -124,6 +139,31 @@ private:
     void onReset();
     void onReMeasure();
 
+    // Etapa 3 → Etapa 4: exige medição válida da saída selecionada; sem ela,
+    // foca/abre o fluxo de medição e não avança. Toda entrada na Etapa 4
+    // executa panicStopPinkNoise() incondicional.
+    void onAdvanceFromStage3();
+
+    // Etapa 4: seletor exclusivo A/B (A = Original/Antes, B = Corrigido/Depois)
+    // sincronizado com Bypass e com destaque visual imediato.
+    void setAbSide (AutoEqABSide side);
+    void refreshAbUi();
+
+    // Aplicar (sem fechar) e Aplicar e fechar (respeita Manter correção ao
+    // sair; se desmarcado restaura e fecha). Ambos executam panicStop antes.
+    void applyCorrectionNow();
+    void onApplyAndClose();
+    void updateDeskStatusUi();
+
+    // VU meter do Input: pico/hold/clip lidos dos atomics do engine na
+    // message thread (Timer 30 Hz), nunca na audio callback.
+    void updateVuMeter();
+
+    // Limpa o painel de conteúdo e zera TODOS os ponteiros de widgets.
+    void destroyContent();
+    // Área útil do painel: abaixo da barra de título (não cobre o X).
+    juce::Rectangle<int> contentBounds();
+
     void safeShutdown();   // idempotente: timer, Auto-Gain, panicStop, restore
     void cancelAutoGain();
     void stopPinkNoiseAndUpdateUi (const juce::String& statusText);
@@ -165,7 +205,21 @@ private:
     bool keepCorrection_ = true;
     bool bypass_ = false;
     bool stage3ShowingResult_ = false;  // sub-estado da Etapa 3 (resultado da medição)
+    bool stage3BlockedHint_ = false;    // aviso de medição obrigatória visível
     int lastMeasuredOutputIndex_ = -1;
+
+    // Etapa 4: A/B e status da mesa.
+    AutoEqABSide abSide_ = AutoEqABSide::CorrectedB;
+    AutoEqDeskStatus deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+    AutoEqDeskStatus lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+
+    // VU meter do Input (microfone): pico/hold/clip lidos por timer.
+    AutoEqVuMeterState vuState_;
+    bool vuClipNotified_ = false;
+
+    // Dimensões locais do painel de conteúdo (abaixo da barra de título).
+    int contentW_ = 0;
+    int contentH_ = 0;
 
     // Última medição (curvas da Etapa 4: Antes / Correção aplicada / Depois).
     bool hasMeasurement_ = false;
@@ -187,6 +241,17 @@ private:
     juce::Slider* noiseLevelSlider_ = nullptr;   // nível do ruído (sempre manual/livre)
     juce::Slider* inputGainSlider_ = nullptr;    // ganho do Input (microfone)
     juce::Label* inputGainLabel_ = nullptr;
+    juce::Component* vuMeter_ = nullptr;         // VU meter de pico/hold/CLIP do Input
+
+    // Etapa 3: botão de medir (foco automático) e aviso de medição obrigatória.
+    juce::TextButton* stage3MeasureBtn_ = nullptr;
+    juce::Label* stage3HintLabel_ = nullptr;
+
+    // Etapa 4: seletor A/B exclusivo, Bypass sincronizado e badge da mesa.
+    juce::TextButton* abA_ = nullptr;
+    juce::TextButton* abB_ = nullptr;
+    juce::ToggleButton* bypassToggle_ = nullptr;
+    juce::Label* deskStatusLabel_ = nullptr;
 
     // Fallback local (quando os callbacks do MainComponent não estão ligados).
     double measurementGainDb_ = 20.0;

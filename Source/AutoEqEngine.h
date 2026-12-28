@@ -128,6 +128,20 @@ public:
 
     // ---------- Status (lidos pela UI) ----------
     float rmsDb() const { return rmsDb_.load (std::memory_order_relaxed); }
+    // Pico do último bloco analisado (dBFS) para o VU meter do Input; escrito
+    // na thread de áudio em atomics (updateRmsAndClip), lido fora dela.
+    float peakDb() const { return peakDb_.load (std::memory_order_relaxed); }
+    // Clip do bloco mais recente (por bloco), consumido pela UI do VU meter.
+    bool blockClipped() const { return blockClip_.load (std::memory_order_relaxed); }
+    bool consumeBlockClip () { return blockClip_.exchange (false, std::memory_order_relaxed); }
+    // Reinicia os medidores do VU (reabertura/nova captura).
+    void resetVu()
+    {
+        peakDb_.store (-120.0f, std::memory_order_relaxed);
+        blockClip_.store (false, std::memory_order_relaxed);
+        clip_.store (false, std::memory_order_relaxed);
+        rmsDb_.store (-120.0f, std::memory_order_relaxed);
+    }
     bool clipped() const { return clip_.load (std::memory_order_relaxed); }
     float snrDb() const { return snrDb_; }
     bool xrun() const { return xrun_.load (std::memory_order_relaxed); }
@@ -162,6 +176,8 @@ private:
     std::array<float, 31> liveCapturedDb_ { -120.0f };
 
     std::atomic<float> rmsDb_ { -120.0f };
+    std::atomic<float> peakDb_ { -120.0f };
+    std::atomic<bool> blockClip_ { false };
     std::atomic<bool> clip_ { false };
     float snrDb_ = 0.0f;
     std::atomic<bool> xrun_ { false };
