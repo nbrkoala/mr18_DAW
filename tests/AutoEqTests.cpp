@@ -1870,6 +1870,238 @@ static void testTopCloseVuStage3AbApplyAndDeskStatus()
 }
 
 // ============================================================================
+// Teste 23: bugs da bancada (Midas MR18) —
+//  (a) sincronia do checkbox +48V ao trocar de canal (readback confirmado da
+//      mesa x último valor enviado/cacheado, sem SET automático);
+//  (b) VU meter com ballística de ataque/queda e ciclo de vida correto após
+//      fechar no X e reabrir (sem zero morto), com liberação total no fechamento;
+//  (c) Aplicar no Main LR: sem OSC de EQ 31 bandas → badge explícito de NÃO
+//      aplicação + caminhos explícitos (PEQ nativo aproximado / exportação CSV).
+// ============================================================================
+static void testPhantomSyncVuLifecycleAndMainLrApply()
+{
+    // ---------- (a) +48V: status sincero confirmado x cacheado ----------
+    check (autoEqPhantomSyncStatus (3, true, true)
+               .contains (juce::String::fromUTF8 ("confirmado pela mesa")),
+           "+48V confirmado pela mesa: status cita readback/xremote");
+    check (autoEqPhantomSyncStatus (3, false, false)
+               .contains (juce::String::fromUTF8 ("sem confirmação do firmware")),
+           "+48V sem readback: status declara último valor enviado/cacheado");
+    check (autoEqPhantomSyncStatus (16, true, false).contains ("canal 16"),
+           "+48V: número do canal (1-based) no status");
+
+    // ---------- (b) Ballística do VU: ataque rápido, queda suave ----------
+    check (near ((double) autoEqVuBallisticStep (-60.0f, 0.0f, 0.0), 0.0, 0.001),
+           "VU: dt<=0 assume o alvo (reabertura não gruda no zero)");
+
+    float d = -60.0f;
+    for (int i = 0; i < 50; ++i)
+        d = autoEqVuBallisticStep (d, 0.0f, 16.0);
+    check (d > -1.0f, "VU: ataque sobe rápido até o pico");
+
+    float r = 0.0f;
+    r = autoEqVuBallisticStep (r, -60.0f, 16.0);
+    r = autoEqVuBallisticStep (r, -60.0f, 16.0);
+    check (r > -10.0f, "VU: queda lenta (barra desliza suavemente)");
+
+    check (autoEqVuBallisticStep (-130.0f, -200.0f, 16.0) >= kAutoEqVuFloorDb,
+           "VU: clamp no piso (-120 dBFS)");
+    check (autoEqVuBallisticStep (10.0f, 0.0f, 16.0) <= 0.0f,
+           "VU: clamp no teto (0 dBFS)");
+
+    // Ciclo de vida puro: fechar no X + reabrir com o mesmo lifecycle.
+    {
+        AutoEqLifecycle lc;
+        int detachCalls = 0, restoreCalls = 0;
+        lc.onDetach = [&] { ++detachCalls; };
+        lc.onRestore = [&] { ++restoreCalls; };
+
+        std::array<bool, kNumChannels> mixOn;
+        mixOn.fill (true);
+        lc.setMixSnapshot (autoEqCaptureMixOn (mixOn, 9));
+
+        lc.open();
+        lc.startNoise (0.6f, 0.0);
+        for (int i = 0; i < 64; ++i)
+            lc.noise().nextSample();
+        check (lc.isNoiseActive(), "VU/ciclo: ruído ativo antes de fechar");
+
+        lc.close();
+        check (! lc.isNoiseActive() && detachCalls == 1 && restoreCalls == 1,
+               "VU/ciclo: fechar no X para o ruído e desanexa/restore uma vez");
+        check (! lc.restoredMixOn()[(size_t) 9],
+               "VU/ciclo: canal de medição permanece mutado no restore");
+
+        AutoEqVuMeterState vu;
+        check (vu.update (-3.0f, true, 100.0), "VU: clip detectado antes de fechar");
+        vu.reset();
+        check (! vu.clip && near ((double) vu.peakDb, (double) kAutoEqVuFloorDb),
+               "VU: reset na reabertura limpa pico/hold/CLIP");
+
+        lc.open();
+        check (lc.isWindowOpen() && ! lc.isShutdownDone() && ! lc.isNoiseActive(),
+               "VU/ciclo: reabrir devolve estado limpo (ruído desligado)");
+        lc.startNoise (0.5f, 0.0);
+        check (lc.isNoiseActive() && lc.isNoiseAttached(),
+               "VU/ciclo: captura/injeção voltam a operar após reabrir");
+        lc.close();
+    }
+
+    // ---------- (c) Aplicar no Main LR: plano honesto + fallbacks ----------
+    {
+        const auto plan = autoEqMainLrApplyPlan();
+        check (! plan.oscSupported, "Main LR: auditoria confirma ausência de OSC de EQ de saída");
+        check (plan.badgeMessage == autoEqLrNotAppliedLabel(), "badge usa o rótulo LR NÃO aplicada");
+        check (plan.badgeMessage == juce::String::fromUTF8 (
+                   "Mesa: NÃO aplicada no LR (EQ 31 bandas sem suporte OSC — ajuste manual / PEQ nativo)"),
+               "texto EXATO do badge de não aplicação no LR");
+        check (plan.guidance.contains (juce::String::fromUTF8 ("PEQ nativo"))
+                   && plan.guidance.contains ("CSV"),
+               "orientação oferece PEQ nativo e exportação CSV");
+
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::LrNotApplied) == autoEqLrNotAppliedLabel(),
+               "rótulo do status LrNotApplied");
+
+        AutoEqApplyReport unsupported {};
+        unsupported.firmwareUnsupported = true;
+        check (autoEqDeskStatusFromApplyReport (unsupported) == AutoEqDeskStatus::LrNotApplied,
+               "report sem suporte → LrNotApplied (nunca fingir sucesso)");
+
+        AutoEqApplyReport local {};
+        check (autoEqDeskStatusFromApplyReport (local) == AutoEqDeskStatus::NotAppliedLocal,
+               "regressão: report local → apenas local");
+        AutoEqApplyReport sent {};
+        sent.sent = true;
+        check (autoEqDeskStatusFromApplyReport (sent) == AutoEqDeskStatus::SentUnconfirmed,
+               "regressão: enviado sem confirmação");
+        sent.confirmed = true;
+        check (autoEqDeskStatusFromApplyReport (sent) == AutoEqDeskStatus::Applied,
+               "regressão: confirmado → aplicado");
+
+        // Aproximação para o PEQ nativo de 4 bandas (limite -15..+3 dB).
+        std::array<float, 31> gains {};
+        gains.fill (0.0f);
+        gains[0]  = -20.0f;   // clamp -> -15
+        gains[5]  = -12.0f;
+        gains[17] = 3.0f;
+        gains[25] = -8.0f;
+
+        const auto peq = autoEqApproximateNativePeq (gains);
+        check (peq.size() == 4, "PEQ nativo: até 4 bandas escolhidas");
+        bool freqSorted = true;
+        for (size_t i = 1; i < peq.size(); ++i)
+            if (peq[i].freqHz <= peq[i - 1].freqHz)
+                freqSorted = false;
+        check (freqSorted, "PEQ nativo: bandas ordenadas por frequência");
+        check (near (peq[0].gainDb, -15.0), "PEQ nativo: reforço/corte clampeado em -15..+3");
+        bool withinLimits = true;
+        for (const auto& b : peq)
+            if (b.gainDb < -15.0 || b.gainDb > 3.0)
+                withinLimits = false;
+        check (withinLimits, "PEQ nativo: todos os ganhos dentro de -15..+3 dB");
+
+        std::array<float, 31> flat {};
+        check (autoEqApproximateNativePeq (flat).empty(),
+               "PEQ nativo: curva plana não ocupa slot");
+        check (autoEqNativePeqSuggestion (flat)
+                   .contains (juce::String::fromUTF8 ("plana")),
+               "sugestão PEQ nativo: curva plana informada");
+        check (autoEqNativePeqSuggestion (gains).contains ("63.0"),
+               "sugestão PEQ nativo: cita frequência da banda");
+
+        // Exportação CSV da curva de 31 bandas.
+        const auto csv = autoEqExportGeqCsv (gains);
+        check (csv.startsWith ("band,freq_hz,gain_db"), "CSV: cabeçalho correto");
+        int newlines = 0;
+        for (int i = 0; i < csv.length(); ++i)
+            if (csv[i] == '\n')
+                ++newlines;
+        check (newlines == 32, "CSV: 1 cabeçalho + 31 bandas");
+        check (csv.contains ("6,63.0,-12.00"), "CSV: linha da banda 6 (63 Hz, -12 dB)");
+        check (csv.contains ("1,20.0,-15.00"), "CSV: banda 1 clampeada em -15 dB");
+
+        // Regressões: os 4 status originais seguem intactos.
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::NotAppliedLocal)
+                   == juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)"),
+               "regressão: badge não aplicado (apenas local)");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::SentUnconfirmed)
+                   == juce::String::fromUTF8 ("Mesa: enviado sem confirmação (verifique no app/mesa)"),
+               "regressão: badge enviado sem confirmação");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::Applied) == juce::String::fromUTF8 ("Mesa: aplicado"),
+               "regressão: badge aplicado");
+        check (autoEqDeskStatusLabel (AutoEqDeskStatus::RestoredPending)
+                   == juce::String::fromUTF8 ("Mesa: restaurado / pendente"),
+               "regressão: badge restaurado / pendente");
+    }
+
+    // ---------- Regressões textuais: OSC, Main e janela ----------
+    {
+        const auto oscSrc = readRepoSource ("Source/MR18Osc.h");
+        check (oscSrc.contains ("requestPhantomState"), "MR18Osc: leitura pontual de +48V");
+        check (oscSrc.contains ("phantomReadback[pch]"),
+               "MR18Osc: readback confirmado registrado no recebimento (xremote/query)");
+        check (oscSrc.contains ("phantomReadback.erase (ch)"),
+               "MR18Osc: SET de phantom invalida a confirmação até novo readback");
+        check (oscSrc.contains ("phantomPending"), "MR18Osc: fila própria de leituras de +48V");
+        check (oscSrc.contains ("/headamp/"), "MR18Osc: endereço /headamp/NN/phantom");
+
+        const auto mainSrc = readRepoSource ("Source/Main.cpp");
+        check (mainSrc.contains ("win->onGetPhantomConfirmed"), "Main: flag de confirmação do +48V");
+        check (mainSrc.contains ("win->onRequestPhantomState"), "Main: callback de leitura do +48V");
+        check (mainSrc.contains ("osc.requestPhantomState (ch)"),
+               "Main: troca de canal pede LEITURA (query), nunca SET automático");
+        check (mainSrc.contains ("autoEqMainLrApplyPlan()"),
+               "Main: Aplicar usa o plano honesto do Main LR");
+        check (mainSrc.contains ("report.firmwareUnsupported = ! plan.oscSupported"),
+               "Main: reporta ausência de suporte OSC do firmware");
+
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        check (winSrc.contains ("autoEqPhantomSyncStatus (ch + 1, on, confirmed)"),
+               "janela: status sincero do +48V ao trocar/reabrir canal");
+        check (winSrc.contains ("onRequestPhantomState (model_.rtaChannel())"),
+               "janela: troca de canal/reabertura pedem leitura do +48V");
+        check (winSrc.contains ("refreshPhantomReadbackUi()"),
+               "janela: timer ressincroniza +48V quando a mesa responde");
+        check (winSrc.contains ("autoEqVuBallisticStep (displayDb_, peakDb, dtMs)"),
+               "janela: barra do VU suavizada com ballística");
+        check (winSrc.contains ("firstUpdate_ = false"),
+               "janela: VU assume o valor atual na reabertura (nunca zero morto)");
+        check (winSrc.contains ("offerLrManualFallback (gains)"),
+               "janela: fallback explícito PEQ nativo/CSV quando não suportado");
+        check (winSrc.contains ("autoEqExportGeqCsv (gains)"),
+               "janela: exportação CSV da curva de 31 bandas");
+        check (winSrc.contains ("AutoEqDeskStatus::LrNotApplied"),
+               "janela: badge LrNotApplied no Aplicar/Aplicar e fechar");
+
+        const auto safeBody = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
+                                            "void AutoEqWindow::resized()");
+        check (safeBody.contains ("stopTimer()")
+                   && safeBody.contains ("lifecycle_.panicStopPinkNoise()")
+                   && safeBody.contains ("lifecycle_.close()"),
+               "fechamento: timers + panicStop + restore (canal RTA mutado)");
+        check (safeBody.contains ("onFetchRtaSamples = nullptr")
+                   && safeBody.contains ("onFetchReferenceSamples = nullptr"),
+               "fechamento: captura/injeção do Player liberadas (sem ponteiro pendurado)");
+
+        const auto reopenBody = sourceFromTo (winSrc, "void AutoEqWindow::reopen()",
+                                              "void AutoEqWindow::destroyContent()");
+        check (reopenBody.contains ("engine_.resetVu()") && reopenBody.contains ("vuState_.reset()"),
+               "reabertura: pico/hold/CLIP do VU e do engine zerados");
+        check (reopenBody.contains ("onRequestPhantomState (model_.rtaChannel())"),
+               "reabertura: leitura do +48V do canal de medição");
+
+        const auto timerBody = sourceFromTo (winSrc, "void AutoEqWindow::timerCallback()",
+                                             "void AutoEqWindow::updateLiveGraph()");
+        check (timerBody.contains ("refreshPhantomReadbackUi()"),
+               "timer: ressincroniza +48V com readback da mesa");
+        check (timerBody.contains ("engine_.analyzeBlock") && timerBody.contains ("updateMeters()"),
+               "timer: VU alimentado em todas as etapas (ring buffers do Player)");
+        check (winSrc.contains ("updateVuMeter();"),
+               "timer: updateMeters atualiza o VU meter");
+    }
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -1897,6 +2129,7 @@ static int runTests()
     testEqValidationOnlyOnSelectedMeasureClick();
     testBackButtonAndCloseKeepRtaMuted();
     testTopCloseVuStage3AbApplyAndDeskStatus();
+    testPhantomSyncVuLifecycleAndMainLrApply();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

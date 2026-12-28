@@ -3,8 +3,10 @@
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>   // ChangeBroadcaster
 #include "XAirParams.h"                // kNumChannels
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 #include <vector>
 
 // Frequências centrais padrão das 31 bandas de 1/3 de oitava (25 Hz .. 20 kHz).
@@ -294,6 +296,39 @@ inline bool autoEqIsClipPeak (float peakLinear)
     return peakLinear >= kAutoEqVuClipPeakLinear;
 }
 
+// Ballística do VU (suavização de ataque/queda) — pura e testável:
+//  - subida rápida (ataque ~12 ms) para o pico aparecer na hora;
+//  - descida lenta (release ~220 ms) para a barra deslizar suavemente;
+//  - dt <= 0 devolve o alvo (primeiro quadro/reabertura não "gruda" no zero).
+inline float autoEqVuBallisticStep (float displayDb, float targetDb, double dtMs,
+                                    float attackMs = 12.0f, float releaseMs = 220.0f)
+{
+    if (dtMs <= 0.0)
+        return juce::jlimit (kAutoEqVuFloorDb, 0.0f, targetDb);
+
+    const float tau = juce::jmax (0.1f, targetDb >= displayDb ? attackMs : releaseMs);
+    const float alpha = 1.0f - std::exp ((float) (-dtMs / (double) tau));
+    const float next = displayDb + (targetDb - displayDb) * alpha;
+
+    return juce::jlimit (kAutoEqVuFloorDb, 0.0f, next);
+}
+
+// Status sincero do +48V ao trocar de canal: distingue readback confirmado
+// pela mesa (push xremote /headamp/NN/phantom) de último valor enviado/cacheado
+// sem confirmação de hardware.
+inline juce::String autoEqPhantomSyncStatus (int channelOneBased, bool on, bool confirmed)
+{
+    juce::String text = "+48V do canal " + juce::String (channelOneBased).paddedLeft ('0', 2) + ": "
+        + (on ? juce::String::fromUTF8 ("ligado") : juce::String::fromUTF8 ("desligado"));
+
+    if (confirmed)
+        text += juce::String::fromUTF8 (" — confirmado pela mesa (readback xremote).");
+    else
+        text += juce::String::fromUTF8 (" — último valor enviado/cacheado; sem confirmação do firmware.");
+
+    return text;
+}
+
 // Aviso claro de sobrecarga: o clip afeta/invalida a medição.
 inline juce::String autoEqVuClipWarning()
 {
@@ -407,7 +442,18 @@ inline AutoEqABSide autoEqABSideForClick (AutoEqABSide /*current*/, bool clickOn
 inline juce::String autoEqApplyLabel()          { return juce::String::fromUTF8 ("Aplicar"); }
 inline juce::String autoEqApplyAndCloseLabel()  { return juce::String::fromUTF8 ("Aplicar e fechar"); }
 
-enum class AutoEqDeskStatus { NotAppliedLocal, SentUnconfirmed, Applied, RestoredPending };
+// LrNotApplied: auditoria de Source/MR18Osc.h + Source/XAirParams.h confirmou
+// que o firmware MR18 NÃO expõe o EQ de saída (Main LR / Bus 1–6) por OSC —
+// XAirParams cobre apenas /ch/NN e /headamp/NN (PEQ nativo de 4 bandas por
+// entrada) e MR18Osc tem apenas /lr/mix/fader e /lr/mix/on. Quando o alvo é o
+// Main LR, o badge é explícito em vez de fingir sucesso.
+enum class AutoEqDeskStatus { NotAppliedLocal, SentUnconfirmed, Applied, RestoredPending, LrNotApplied };
+
+inline juce::String autoEqLrNotAppliedLabel()
+{
+    return juce::String::fromUTF8 (
+        "Mesa: NÃO aplicada no LR (EQ 31 bandas sem suporte OSC — ajuste manual / PEQ nativo)");
+}
 
 inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
 {
@@ -419,6 +465,8 @@ inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
             return juce::String::fromUTF8 ("Mesa: aplicado");
         case AutoEqDeskStatus::RestoredPending:
             return juce::String::fromUTF8 ("Mesa: restaurado / pendente");
+        case AutoEqDeskStatus::LrNotApplied:
+            return autoEqLrNotAppliedLabel();
         case AutoEqDeskStatus::NotAppliedLocal:
         default:
             return juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)");
@@ -430,15 +478,128 @@ inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
 // de saída, o padrão é apenas local).
 struct AutoEqApplyReport
 {
-    bool sent = false;       // comando/OSC de aplicação enviado
-    bool confirmed = false;  // firmware/app confirmou a aplicação
+    bool sent = false;                // comando/OSC de aplicação enviado
+    bool confirmed = false;           // firmware/app confirmou a aplicação
+    bool firmwareUnsupported = false; // firmware sem OSC de EQ 31 bandas no alvo (ex.: Main LR)
 };
 
 inline AutoEqDeskStatus autoEqDeskStatusFromApplyReport (const AutoEqApplyReport& r)
 {
+    if (r.firmwareUnsupported) return AutoEqDeskStatus::LrNotApplied;
     if (r.confirmed) return AutoEqDeskStatus::Applied;
     if (r.sent)      return AutoEqDeskStatus::SentUnconfirmed;
     return AutoEqDeskStatus::NotAppliedLocal;
+}
+
+// ============================================================================
+// Plano honesto de aplicação no Main LR (auditoria MR18Osc/XAirParams):
+// não existe OSC de EQ de saída → não se finge sucesso; o caminho explícito é
+// ajuste manual no PEQ nativo da mesa ou exportação da curva (CSV).
+// ============================================================================
+struct AutoEqLrApplyPlan
+{
+    bool oscSupported = false;
+    juce::String badgeMessage;   // texto do badge (autoEqLrNotAppliedLabel())
+    juce::String guidance;       // orientação explícita ao usuário
+};
+
+inline AutoEqLrApplyPlan autoEqMainLrApplyPlan()
+{
+    AutoEqLrApplyPlan p;
+    p.oscSupported = false;
+    p.badgeMessage = autoEqLrNotAppliedLabel();
+    p.guidance = juce::String::fromUTF8 (
+        "Auditoria OSC (MR18Osc.h/XAirParams.h): o firmware MR18 não expõe o EQ do Main LR "
+        "(nem GEQ 31 bandas, nem TEQ) — só /lr/mix/fader e /lr/mix/on. Nada foi enviado para "
+        "a mesa. Caminhos explícitos: (1) ajuste manual no PEQ nativo da mesa usando a "
+        "aproximação de 4 bandas; (2) exporte a curva de 31 bandas (CSV) e aplique no app "
+        "oficial.");
+    return p;
+}
+
+// Aproximação da curva de 31 bandas para o PEQ nativo de 4 bandas da mesa:
+// as 4 bandas com maior |ganho| (ordem por frequência), clampeadas em
+// [-15, +3] dB (mesmo limite do AutoEQ). Pura e testável.
+struct AutoEqNativePeqBand
+{
+    int band = 0;
+    double freqHz = 0.0;
+    double gainDb = 0.0;
+};
+
+inline std::vector<AutoEqNativePeqBand> autoEqApproximateNativePeq (const std::array<float, 31>& gains)
+{
+    std::vector<AutoEqNativePeqBand> picked;
+    picked.reserve (4);
+
+    // Índices ordenados por |ganho| (desempate: frequência mais baixa primeiro).
+    std::array<int, 31> order {};
+    std::iota (order.begin(), order.end(), 0);
+    std::stable_sort (order.begin(), order.end(), [&gains] (int a, int b)
+    {
+        const float ga = std::abs (gains[(size_t) a]);
+        const float gb = std::abs (gains[(size_t) b]);
+
+        if (std::abs (ga - gb) < 0.001f)
+            return kGeqFreqs[a] < kGeqFreqs[b];   // empate: frequência menor primeiro
+
+        return ga > gb;
+    });
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const int b = order[(size_t) i];
+
+        if (std::abs (gains[(size_t) b]) < 0.05f)
+            break;   // bandas irrelevantes não ocupam slot do PEQ nativo
+
+        AutoEqNativePeqBand nb;
+        nb.band = b;
+        nb.freqHz = kGeqFreqs[b];
+        // Mesmo limite do AutoEQ: corte até -15 dB, reforço até +3 dB.
+        nb.gainDb = juce::jlimit (-15.0, 3.0, (double) gains[(size_t) b]);
+        picked.push_back (nb);
+    }
+
+    std::sort (picked.begin(), picked.end(), [] (const AutoEqNativePeqBand& a,
+                                                 const AutoEqNativePeqBand& b)
+    {
+        return a.freqHz < b.freqHz;
+    });
+
+    return picked;
+}
+
+// Texto da aproximação sugerida para o PEQ nativo (diálogo de fallback do
+// Main LR): uma linha por banda escolhida, com frequência e ganho clampeado.
+inline juce::String autoEqNativePeqSuggestion (const std::array<float, 31>& gains)
+{
+    const auto bands = autoEqApproximateNativePeq (gains);
+
+    if (bands.empty())
+        return juce::String::fromUTF8 ("(curva praticamente plana — nada a aplicar)");
+
+    juce::String text;
+
+    for (const auto& b : bands)
+        text += juce::String::fromUTF8 ("Banda ") + juce::String (b.band + 1)
+                + " (" + juce::String (b.freqHz, 1) + " Hz): "
+                + juce::String (b.gainDb, 1) + " dB\n";
+
+    return text;
+}
+
+// Exportação da curva de 31 bandas em CSV (caminho explícito de aplicação
+// manual/app oficial quando o OSC não suporta EQ de saída).
+inline juce::String autoEqExportGeqCsv (const std::array<float, 31>& gains)
+{
+    juce::String csv ("band,freq_hz,gain_db\n");
+
+    for (int b = 0; b < 31; ++b)
+        csv += juce::String (b + 1) + "," + juce::String (kGeqFreqs[b], 1) + ","
+               + juce::String (juce::jlimit (-15.0f, 3.0f, gains[(size_t) b]), 2) + "\n";
+
+    return csv;
 }
 
 inline AutoEqDeskStatus autoEqDeskStatusOnBypass (AutoEqDeskStatus lastApplied,

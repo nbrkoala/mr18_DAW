@@ -4723,17 +4723,45 @@ private:
             return n;
         };
 
-        // +48V manual do canal RTA (botão 48V na Etapa 1/2): lê o estado da
-        // sessão e, no clique, envia SOMENTE /headamp/NN/phantom (pPhantom,
-        // Conv::Int 0/1) para canal físico 1..16 (índice 0..15). Aux estéreo
-        // não tem pré-amplificador → não envia nada; a janela mostra o aviso.
+        // +48V manual do canal RTA (botão 48V na Etapa 1/2): lê o estado REAL
+        // conhecido do OSC (readback confirmado pela mesa via xremote/query
+        // /headamp/NN/phantom > último valor enviado/cacheado na sessão) e, no
+        // clique, envia SOMENTE /headamp/NN/phantom (pPhantom, Conv::Int 0/1)
+        // para canal físico 1..16 (índice 0..15). Aux estéreo não tem pré-
+        // amplificador → não envia nada; a janela mostra o aviso.
         win->onGetPhantom = [safe = juce::Component::SafePointer<MainComponent> (this)]
                             (int ch) -> bool
         {
             if (safe == nullptr || ch < 0 || ch >= 16)
                 return false;
 
-            return safe->session[ch].p[(size_t) pPhantom] > 0.5;
+            bool on = false, confirmed = false;
+            safe->osc.phantomState (ch, on, confirmed);
+            return on;
+        };
+
+        // true quando o +48V exibido é confirmação de hardware (readback da
+        // mesa); false = último valor enviado/cacheado, sem confirmação.
+        win->onGetPhantomConfirmed = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                     (int ch) -> bool
+        {
+            if (safe == nullptr || ch < 0 || ch >= 16)
+                return false;
+
+            bool on = false, confirmed = false;
+            safe->osc.phantomState (ch, on, confirmed);
+            return confirmed;
+        };
+
+        // Troca de canal (Etapa 1) / reabertura: pede a LEITURA do +48V do
+        // canal (query OSC /headamp/NN/phantom). Nunca dispara SET automático.
+        win->onRequestPhantomState = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                     (int ch)
+        {
+            if (safe == nullptr)
+                return;
+
+            safe->osc.requestPhantomState (ch);
         };
 
         win->onSetPhantom = [safe = juce::Component::SafePointer<MainComponent> (this)]
@@ -4774,13 +4802,16 @@ private:
             return true;
         };
 
-        // Aplicar / Aplicar e fechar (Etapa 4): aplica/envia a correção de 31
-        // bandas. Não existe endereço OSC auditado de EQ de saída (Main LR /
-        // Bus 1–6) nem comutação PEQ|GEQ|TEQ no protocolo MR18Osc/XAirParams
-        // atuais — nenhum /fx/... é escrito implicitamente. O callback reporta
-        // {sent=false, confirmed=false} e o badge mostra, com honestidade,
-        // "Mesa: não aplicado (apenas local)". Quando houver um caminho OSC
-        // confirmado, basta devolver {sent=true, confirmed=false/true}.
+        // Aplicar / Aplicar e fechar (Etapa 4): auditoria do plano de aplicação
+        // no Main LR. XAirParams cobre apenas /ch/NN e /headamp/NN (PEQ nativo
+        // de 4 bandas por entrada); MR18Osc tem apenas /lr/mix/fader e
+        // /lr/mix/on — NÃO existe OSC de EQ de saída (GEQ 31 bandas / TEQ) no
+        // firmware, e nenhum /fx/... é escrito implicitamente. Enquanto não
+        // houver caminho auditado, reportamos firmwareUnsupported=true para o
+        // badge ser explícito ("Mesa: NÃO aplicada no LR (EQ 31 bandas sem
+        // suporte OSC — ajuste manual / PEQ nativo)") em vez de fingir
+        // sucesso. Quando existir OSC auditado, enviar os comandos reais aqui
+        // e devolver {sent=true, confirmed=false/true}.
         win->onApplyCorrection = [safe = juce::Component::SafePointer<MainComponent> (this)]
                                  (const std::array<float, 31>& gains, bool bypass) -> AutoEqApplyReport
         {
@@ -4789,7 +4820,11 @@ private:
 
             (void) gains;
             (void) bypass;
-            return {};
+
+            const auto plan = autoEqMainLrApplyPlan();
+            AutoEqApplyReport report;
+            report.firmwareUnsupported = ! plan.oscSupported;
+            return report;
         };
 
         win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)

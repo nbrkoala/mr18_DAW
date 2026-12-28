@@ -1,6 +1,7 @@
 #include "AutoEqWindow.h"
 
 #include <cmath>
+#include <memory>
 
 namespace
 {
@@ -305,10 +306,29 @@ namespace
             setOpaque (false);
         }
 
-        void setState (float peakDb, float holdDb, bool clip)
+        // nowMs: relógio da message thread (juce::Time). A barra é suavizada
+        // com ballística de ataque/queda (autoEqVuBallisticStep) SOMENTE
+        // enquanto a janela está aberta (o Timer para ao fechar).
+        void setState (float peakDb, float holdDb, bool clip, double nowMs)
         {
-            const bool changed = std::abs (peakDb - peakDb_) > 0.05f
-                                 || std::abs (holdDb - holdDb_) > 0.05f
+            if (firstUpdate_)
+            {
+                // Primeiro quadro após abrir/reabrir: assume o valor atual em
+                // vez de "grudar" no zero (VU nunca fica morto após reabertura).
+                displayDb_ = peakDb;
+                firstUpdate_ = false;
+            }
+            else
+            {
+                const double dtMs = juce::jmin (500.0, juce::jmax (0.0, nowMs - lastMs_));
+                displayDb_ = autoEqVuBallisticStep (displayDb_, peakDb, dtMs);
+            }
+
+            lastMs_ = nowMs;
+
+            const bool changed = std::abs (displayDb_ - lastPaintDb_) > 0.05f
+                                 || std::abs (holdDb_ - holdDb) > 0.05f
+                                 || std::abs (peakDb_ - peakDb) > 0.05f
                                  || clip != clip_;
 
             peakDb_ = peakDb;
@@ -316,7 +336,10 @@ namespace
             clip_ = clip;
 
             if (changed)
+            {
+                lastPaintDb_ = displayDb_;
                 repaint();
+            }
         }
 
         void paint (juce::Graphics& g) override
@@ -331,8 +354,9 @@ namespace
             g.setColour (juce::Colour (0xff0E1116));
             g.fillRoundedRectangle (bar.toFloat(), 3.0f);
 
-            // Faixas coloridas de referência (verde/amarelo/vermelho).
-            const float fillT = dbToUnit (peakDb_);
+            // Faixas coloridas de referência (verde/amarelo/vermelho): a barra
+            // usa o valor suavizado (ballística), o marcador de hold o pico.
+            const float fillT = dbToUnit (displayDb_);
 
             if (fillT > 0.0f)
             {
@@ -385,6 +409,10 @@ namespace
 
         float peakDb_ = -120.0f;
         float holdDb_ = -120.0f;
+        float displayDb_ = -120.0f;   // valor suavizado (ballística)
+        float lastPaintDb_ = -120.0f;
+        double lastMs_ = 0.0;
+        bool firstUpdate_ = true;     // reabertura: assume o valor atual (nunca zero morto)
         bool clip_ = false;
     };
 
@@ -534,9 +562,15 @@ void AutoEqWindow::reopen()
     lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
     vuState_.reset();
     vuClipNotified_ = false;
-    engine_.resetVu();
+    engine_.resetVu();          // pico/clip do VU zerados na reabertura
+    phantomShownValid_ = false; // ressync do +48V na reabertura
     model_.reset();
     showStage1();
+
+    // Leitura do +48V do canal de medição ao (re)abrir: query OSC, nunca SET.
+    if (onRequestPhantomState)
+        onRequestPhantomState (model_.rtaChannel());
+
     setVisible (true);
 }
 
@@ -667,6 +701,48 @@ void AutoEqWindow::refreshPhantomToggle()
                                         juce::dontSendNotification);
 }
 
+// Status sincero do +48V do canal atual: distingue confirmação de hardware
+// (readback xremote /headamp/NN/phantom) de último valor enviado/cacheado.
+void AutoEqWindow::refreshPhantomChannelStatus()
+{
+    const int ch = model_.rtaChannel();
+    const bool on = phantomStateForChannel (ch);
+    bool confirmed = false;
+
+    if (onGetPhantomConfirmed)
+        confirmed = onGetPhantomConfirmed (ch);
+
+    phantomShownValid_ = true;
+    phantomShownOn_ = on;
+    phantomShownConfirmed_ = confirmed;
+    showPhantomStatus (autoEqPhantomSyncStatus (ch + 1, on, confirmed), false);
+}
+
+// Resync pelo Timer (Etapa 1): quando a mesa responde à leitura do +48V
+// (requestPhantomState), o checkbox e o status atualizam sozinhos — sem
+// disparar nenhum SET automático.
+void AutoEqWindow::refreshPhantomReadbackUi()
+{
+    if (stage_ != Stage::Stage1)
+        return;
+
+    const int ch = model_.rtaChannel();
+    const bool on = phantomStateForChannel (ch);
+    bool confirmed = false;
+
+    if (onGetPhantomConfirmed)
+        confirmed = onGetPhantomConfirmed (ch);
+
+    if (phantomShownValid_ && on == phantomShownOn_ && confirmed == phantomShownConfirmed_)
+        return;   // sem mudança: não pisca nem reescreve o status
+
+    phantomShownValid_ = true;
+    phantomShownOn_ = on;
+    phantomShownConfirmed_ = confirmed;
+    refreshPhantomToggle();
+    showPhantomStatus (autoEqPhantomSyncStatus (ch + 1, on, confirmed), false);
+}
+
 void AutoEqWindow::handlePhantomToggle (bool on)
 {
     const int ch = model_.rtaChannel();
@@ -701,6 +777,10 @@ void AutoEqWindow::handlePhantomToggle (bool on)
 
     if (phantomToggle_ != nullptr)
         phantomToggle_->setToggleState (applied ? on : prev, juce::dontSendNotification);
+
+    // O SET acabou de sair: a confirmação de hardware (se vier) chega por
+    // readback — o Timer da Etapa 1 ressincroniza checkbox + status.
+    phantomShownValid_ = false;
 
     if (onStatus && phantomStatus_.isNotEmpty())
         onStatus (phantomStatus_);
@@ -807,7 +887,6 @@ void AutoEqWindow::addMeasurementGainRow (juce::Component* panel, int y)
     slider->setBounds (235, y, sliderW, 26);
 
     auto* vu = new AutoEqVuMeterComponent();
-    vu->setState (vuState_.peakDb, vuState_.heldPeakDb, vuState_.clip);
     vuMeter_ = vu;
     panel->addAndMakeVisible (vu);
     vu->setBounds (235 + sliderW + 10, y - 4, juce::jmax (120, contentW_ - (235 + sliderW + 10) - 20), 34);
@@ -911,11 +990,19 @@ void AutoEqWindow::safeShutdown()
     // Idempotente no restore, mas o panicStop do ruído é SEMPRE executado
     // (incondicional e atômico), mesmo se o shutdown já tiver rodado antes.
     // Silencia primeiro; depois cancela o Auto-Gain e faz detach + restore.
-    stopTimer();          // para TODOS os Timers da janela
+    stopTimer();          // para TODOS os Timers da janela (VU incluso)
     engine_.stop();
     lifecycle_.panicStopPinkNoise();
     cancelAutoGain();
     lifecycle_.close();   // detach + restore seguro UMA vez (canal RTA mutado)
+
+    // Liberação total dos recursos temporários do AutoEQ: nenhuma referência
+    // à captura do Player fica pendurada depois de fechar (X / Aplicar e
+    // fechar / requestQuit). O destrutor da janela devolve CPU/memória.
+    onFetchRtaSamples = nullptr;
+    onFetchReferenceSamples = nullptr;
+    onPinkNoiseAttached = nullptr;
+    onPinkNoiseDetached = nullptr;
 }
 
 void AutoEqWindow::resized()
@@ -971,6 +1058,10 @@ void AutoEqWindow::timerCallback()
                 engine_.analyzeReferenceBlock (refBuffer_.data(), n, 48000.0);
         }
     }
+
+    // Etapa 1: reflete readback do +48V quando a mesa responde à leitura.
+    if (stage_ == Stage::Stage1)
+        refreshPhantomReadbackUi();
 
     updateMeters();
 }
@@ -1044,7 +1135,7 @@ void AutoEqWindow::updateVuMeter()
     }
 
     if (auto* vu = dynamic_cast<AutoEqVuMeterComponent*> (vuMeter_))
-        vu->setState (vuState_.peakDb, vuState_.heldPeakDb, vuState_.clip);
+        vu->setState (vuState_.peakDb, vuState_.heldPeakDb, vuState_.clip, nowMs);
 }
 
 void AutoEqWindow::updateMeters()
@@ -1255,9 +1346,15 @@ void AutoEqWindow::showStage1()
     rtaBox->onChange = [this, rtaBox]
     {
         model_.setRtaChannel (rtaBox->getSelectedId() - 1);
-        phantomStatus_.clear();
-        refreshPhantomToggle();
-        showPhantomStatus (juce::String(), false);
+
+        // Sincroniza o checkbox +48V com o estado REAL conhecido/recebido do
+        // OSC (readback confirmado > último enviado/cacheado, com aviso) e
+        // pede a LEITURA do novo canal (query; nunca SET automático).
+        refreshPhantomChannelStatus();
+
+        if (onRequestPhantomState)
+            onRequestPhantomState (model_.rtaChannel());
+
         refreshMeasurementGainControl();
     };
     panel->addAndMakeVisible (rtaBox);
@@ -2286,16 +2383,75 @@ void AutoEqWindow::applyCorrectionNow()
     if (onApplyCorrection)
         report = onApplyCorrection (gains, bypass_);
 
-    // Sem caminho OSC de EQ de saída auditado, report = {false,false} e o
-    // badge mostra "Mesa: não aplicado (apenas local)"; com envio sem
-    // confirmação → "Mesa: enviado sem confirmação (verifique no app/mesa)";
-    // com confirmação → "Mesa: aplicado".
     lastAppliedStatus_ = autoEqDeskStatusFromApplyReport (report);
+
+    if (report.firmwareUnsupported)
+    {
+        // Main LR (e saídas sem OSC de EQ de saída): badge EXPLÍCITO de não
+        // aplicação — nunca fingir sucesso — e os caminhos explícitos de
+        // ajuste manual no PEQ nativo ou exportação da curva (CSV).
+        deskStatus_ = AutoEqDeskStatus::LrNotApplied;
+        lastAppliedStatus_ = AutoEqDeskStatus::LrNotApplied;
+        updateDeskStatusUi();
+
+        const auto plan = autoEqMainLrApplyPlan();
+
+        if (onStatus)
+            onStatus (plan.guidance);
+
+        offerLrManualFallback (gains);
+        return;
+    }
+
     deskStatus_ = autoEqDeskStatusCurrent (lastAppliedStatus_, bypass_, keepCorrection_);
     updateDeskStatusUi();
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Aplicar: ") + autoEqDeskStatusLabel (deskStatus_));
+}
+
+// Diálogo honesto quando o firmware não suporta EQ 31 bandas no alvo (Main
+// LR): mostra a aproximação para o PEQ nativo de 4 bandas e oferece a
+// exportação da curva completa em CSV. Nada é enviado à mesa.
+void AutoEqWindow::offerLrManualFallback (const std::array<float, 31>& gains)
+{
+    auto opts = juce::MessageBoxOptions()
+                    .withTitle (juce::String::fromUTF8 ("AutoEQ — Main LR sem suporte OSC de EQ"))
+                    .withMessage (autoEqMainLrApplyPlan().guidance
+                                  + juce::String::fromUTF8 (
+                                      "\n\nAproximação sugerida para o PEQ nativo (4 bandas, -15..+3 dB):\n")
+                                  + autoEqNativePeqSuggestion (gains))
+                    .withButton (juce::String::fromUTF8 ("Exportar curva (CSV)…"))
+                    .withButton (juce::String::fromUTF8 ("Entendi (ajuste manual)"));
+
+    juce::AlertWindow::showAsync (opts, [gains] (int result)
+    {
+        if (result != 0)
+            return;   // 0 = "Exportar curva (CSV)…"; 1 = "Entendi (ajuste manual)"
+
+        // O FileChooser precisa viver até o callback: shared_ptr capturado
+        // nos DOIS lambdas (padrão do PluginsPanel.h do projeto).
+        auto chooser = std::make_shared<juce::FileChooser> (
+            juce::String::fromUTF8 ("Salvar curva GEQ de 31 bandas (CSV)"),
+            juce::File (), "*.csv");
+
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                  | juce::FileBrowserComponent::canSelectFiles,
+                              [chooser, gains] (const juce::FileChooser& fc)
+                              {
+                                  const auto file = fc.getResult();
+
+                                  if (file == juce::File())
+                                      return;
+
+                                  juce::FileOutputStream out (file);
+
+                                  if (out.openedOk())
+                                      out.writeText (autoEqExportGeqCsv (gains), false, false, nullptr);
+
+                                  out.flush();
+                              });
+    });
 }
 
 void AutoEqWindow::onApplyAndClose()
@@ -2344,6 +2500,7 @@ void AutoEqWindow::updateDeskStatusUi()
             fg = juce::Colour (0xff86EFAC);
             break;
         case AutoEqDeskStatus::RestoredPending:
+        case AutoEqDeskStatus::LrNotApplied:
             bg = juce::Colour (0xff5A1F1F);   // vermelho escuro
             fg = juce::Colour (0xffFCA5A5);
             break;

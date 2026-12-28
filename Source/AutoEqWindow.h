@@ -77,6 +77,13 @@ public:
     // canal físico 0..15). O AutoEQ nunca aciona +48V automaticamente.
     std::function<bool (int ch)> onGetPhantom;
     std::function<bool (int ch, bool on)> onSetPhantom;
+    // true quando o +48V exibido é confirmação de hardware (readback
+    // /headamp/NN/phantom recebido da mesa); false = último valor
+    // enviado/cacheado (sem confirmação do firmware).
+    std::function<bool (int ch)> onGetPhantomConfirmed;
+    // Solicita a LEITURA do +48V do canal (query OSC, nunca SET automático)
+    // ao trocar o canal de medição na Etapa 1.
+    std::function<void (int ch)> onRequestPhantomState;
 
     // Ganho do canal de medição (Input (microfone)): controle MANUAL separado
     // do nível do ruído rosa. Único endereço OSC auditado: /headamp/NN/gain
@@ -175,6 +182,13 @@ private:
     void handlePhantomToggle (bool on);
     void showPhantomStatus (const juce::String& text, bool warn);
     void refreshPhantomToggle();
+    // Status sincero do +48V do canal atual (confirmado x cacheado) e resync
+    // pelo timer quando a mesa responde à leitura (Etapa 1).
+    void refreshPhantomChannelStatus();
+    void refreshPhantomReadbackUi();
+    // Caminhos explícitos quando o firmware não suporta EQ 31 bandas no alvo
+    // (Main LR): exportar curva CSV ou ajuste manual no PEQ nativo.
+    void offerLrManualFallback (const std::array<float, 31>& gains);
 
     // Ganho manual do Input (microfone) e nível do ruído rosa (separados).
     // Visíveis/ajustáveis em TODAS as etapas.
@@ -266,6 +280,9 @@ private:
     juce::Label* phantomStatusLabel_ = nullptr;
     std::array<bool, 16> phantomOn_ {};     // fallback local se onGetPhantom não estiver ligado
     juce::String phantomStatus_;
+    bool phantomShownValid_ = false;        // resync do timer: estado já exibido?
+    bool phantomShownOn_ = false;
+    bool phantomShownConfirmed_ = false;
 
     // Buffers de captura (canal RTA) e referência (ruído rosa enviado), 4096.
     static constexpr int kCaptureSize = 4096;

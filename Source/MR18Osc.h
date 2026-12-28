@@ -557,6 +557,50 @@ public:
             m.addFloat32 (toOsc01 (d, value));
 
         send (m);
+
+        // SET de phantom: a confirmação de hardware deixa de valer até a mesa
+        // responder de novo (o valor passa a ser "último enviado/cacheado").
+        if (id == pPhantom)
+            phantomReadback.erase (ch);
+    }
+
+    // -----------------------------------------------------------------------
+    // +48V (phantom) — sincronia honesta com a mesa:
+    //  - requestPhantomState(): LEITURA (/headamp/NN/phantom via query OSC,
+    //    mesmo mecanismo de readback do /xremote). NUNCA envia SET automático.
+    //  - phantomReadback: valor confirmado pela mesa (push/leitura recebida em
+    //    oscMessageReceived). SendParam do próprio app INVALIDA a confirmação
+    //    até a mesa responder de novo (o que foi enviado vira apenas
+    //    "último valor enviado/cacheado").
+    //  - phantomState(): estado conhecido com flag de confirmação de hardware.
+    // -----------------------------------------------------------------------
+    void requestPhantomState (int ch)
+    {
+        if (ch < 0 || ch >= 16)
+            return;   // canais 17/18 Aux: sem pré-amplificador
+
+        phantomPending.push_back ("/headamp/" + String (ch + 1).paddedLeft ('0', 2) + "/phantom");
+    }
+
+    bool phantomState (int ch, bool& outOn, bool& outConfirmed) const
+    {
+        outOn = false;
+        outConfirmed = false;
+
+        if (ch < 0 || ch >= kNumChannels)
+            return false;
+
+        if (const auto it = phantomReadback.find (ch); it != phantomReadback.end())
+        {
+            outOn = it->second;
+            outConfirmed = true;   // readback confirmado pelo firmware
+            return true;
+        }
+
+        // Sem readback do firmware: último valor enviado/cacheado na sessão
+        // (confirmado continua false — não é confirmação de hardware).
+        outOn = session[ch].p[(size_t) pPhantom] > 0.5;
+        return true;
     }
 
     // Pede à mesa os valores atuais de todos os parâmetros de um canal.
@@ -651,6 +695,17 @@ private:
         {
             pending.clear();
             pendingPos = 0;
+        }
+
+        // Leituras pontuais de +48V (AutoEQ: sincronia ao trocar de canal).
+        // Fila própria, drenada aos poucos para não inundar a mesa.
+        for (int k = 0; k < 2 && phantomPendingPos < phantomPending.size(); ++k)
+            sendQuery (phantomPending[phantomPendingPos++]);
+
+        if (phantomPendingPos >= phantomPending.size())
+        {
+            phantomPending.clear();
+            phantomPendingPos = 0;
         }
 
         // Readback do roteamento In/Out (painel In/Out): ~10 por tick para não
@@ -879,6 +934,12 @@ private:
                 return;
 
             session[pch].p[(size_t) pid] = value;
+
+            // Readback confirmado pela mesa (push xremote ou resposta a query):
+            // alimenta a sincronia do checkbox +48V do AutoEQ sem inventar SET.
+            if (pid == pPhantom)
+                phantomReadback[pch] = (value > 0.5);
+
             timedOut = false;
             connectionLostFired = false;
             setConnected (true);
@@ -1084,6 +1145,12 @@ private:
     std::vector<String> routingPending;
     size_t routingPendingPos = 0;
     std::unordered_map<String, int> routingValues;
+
+    // Sincronia do +48V: leituras pendentes (requestPhantomState) e confirmações
+    // recebidas da mesa (push xremote /headamp/NN/phantom).
+    std::vector<String> phantomPending;
+    size_t phantomPendingPos = 0;
+    std::unordered_map<int, bool> phantomReadback;
 
     // Fila de readback do Fader Flip (requestFaderFlipReadback), drenada no
     // timerCallback (~10 por tick), independente das filas de canal e In/Out.
