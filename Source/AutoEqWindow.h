@@ -2,23 +2,27 @@
 
 #include "AutoEqModel.h"
 #include "AutoEqEngine.h"
+#include "AutoEqLifecycle.h"
 #include "PinkNoise.h"
 #include "MixerTheme.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
 #include <thread>
 #include <vector>
 
 // ============================================================================
 // Janela AutoEQ: não-modal, redimensionável, singleton (uma instância por app).
 // Fluxo: Etapa 1 (saída física, grupo, HPF/LPF, modo PEQ|GEQ|TEQ) → Etapa 2
-// (ruído rosa, Auto-Gain, medidores RMS/dBFS/Clip/SNR/xrun) → Etapa 3
-// (medição sequencial por saída da fila) → Etapa 4 (Antes / Correção aplicada /
-// Depois, 31 faders, A/B, Bypass, Zerar, Re-medir, manter correção ao sair).
+// (ruído rosa, Auto-Gain, medidores, gráfico enviado x captado) → Etapa 3
+// (medição sequencial por saída da fila, gráfico ao vivo) → Etapa 4 (Antes /
+// Correção aplicada / Depois, gráfico sobreposto, 31 faders, A/B, Bypass,
+// Zerar, Re-medir, Parar ruído, manter correção ao sair).
 //
-// O gerador de ruído rosa é injetado no Player (thread de áudio) via
-// onPinkNoiseAttached/onPinkNoiseDetached; o shutdown seguro (fade-out +
-// panic mute) roda no fechamento da janela e no quit do app.
+// O ciclo de vida do ruído/restore fica em AutoEqLifecycle (testável sem GUI).
+// O shutdown é não-bloqueante: panicStop atômico no PinkNoise + detach do
+// Player + restore seguro (canal RTA fora da reativação de mix/on) e
+// destruição assíncrona via MessageManager::callAsync.
 //
 // OSC: NENHUM endereço de EQ de saída (Main LR / Bus 1–6) ou comutação
 // PEQ|GEQ|TEQ existe no protocolo MR18Osc/XAirParams atuais — a janela usa
@@ -29,10 +33,15 @@ class AutoEqWindow : public juce::DocumentWindow,
                      private juce::Timer
 {
 public:
-    // Instância singleton (cria na primeira chamada). Não-modal.
     static AutoEqWindow* getInstance();
+    static AutoEqWindow* getExistingInstance() { return instance_; }
     static void closeInstance();
     static bool isInstanceOpen() { return instance_ != nullptr; }
+    // Kill-switch estático seguro para requestQuit: não cria a janela.
+    static void panicStopNoiseInstance();
+    // Fechamento não-bloqueante garantido (requestQuit): para o Timer, faz
+    // panicStop, restore seguro e agenda a destruição via callAsync.
+    static void requestCloseInstance();
 
     // Callbacks de integração com o MainComponent/Player.
     std::function<void (PinkNoiseGenerator&)> onPinkNoiseAttached;
@@ -44,23 +53,38 @@ public:
     // Restore seguro ao fechar/quitar: mix/on dos canais físicos de volta,
     // EXCLUINDO o canal RTA (permanece mutado). Implementado pelo MainComponent.
     std::function<void ()> onShutdownRestore;
-    // Captura do canal RTA (Player::copyRtaSamples — lê só atomics, seguro na
-    // message thread). Devolve o nº de amostras copiadas. MainComponent conecta.
+    // Captura do canal RTA (Player::copyRtaSamples — lê só atomics; seguro na
+    // message thread). Devolve o nº de amostras copiadas.
     std::function<int (float* dest, int n)> onFetchRtaSamples;
+    // Referência do ruído rosa enviado (Player::copyPinkNoiseReferenceSamples,
+    // ring buffer lock-free). Devolve o nº de amostras copiadas.
+    std::function<int (float* dest, int n)> onFetchReferenceSamples;
 
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
 
-    void requestShutdown();   // shutdown seguro: fade-out do ruído + restore
+    // Estado observável (usado pela UI, MainComponent e testes).
+    bool isNoiseActive() const { return lifecycle_.isNoiseActive(); }
+    bool isClosedOrDestroyed() const { return lifecycle_.isClosedOrDestroyed(); }
+    bool isShutdownDone() const { return lifecycle_.isShutdownDone(); }
+    void setRestoreMixSnapshot (const AutoEqMixSnapshot& snap) { lifecycle_.setMixSnapshot (snap); }
+    std::array<bool, kNumChannels> restoredMixOn() const { return lifecycle_.restoredMixOn(); }
 
-    // Reabre a janela (após fechamento): volta à Etapa 1 e fica visível.
-    void reopen();
+    // Ações do usuário (também chamáveis por testes de integração).
+    void startPinkNoise();
+    void stopPinkNoise();            // Parar ruído / Desligar: kill-switch imediato
+    void advanceToStage (int stageNumber);   // 1..4
+    // Kill-switch atômico: zera ganho/nível, cancela fade e desanexa o Player.
+    void panicStopPinkNoise();
+    void requestShutdown();          // shutdown seguro: panicStop + restore
+    void reopen();                   // reabre: Etapa 1 + visível
+
+    // Botão X: shutdown não-bloqueante + destruição assíncrona garantida.
+    void closeButtonPressed() override;
 
 private:
     AutoEqWindow();
     ~AutoEqWindow() override;
-
-    void closeButtonPressed() override;
 
     enum class Stage { Stage1, Stage2, Stage3, Stage4 };
 
@@ -70,8 +94,6 @@ private:
     void showStage4();
 
     void onSelectOutput (int outputIndex);
-    void onStartPinkNoise();
-    void onStopPinkNoise();
     void onAutoGain();
     void onCancelAutoGain();
     void onMeasureNext();
@@ -81,34 +103,37 @@ private:
     void onReset();
     void onReMeasure();
 
-    void safeShutdown();   // silencia ruído rosa (panic mute), desanexa e restaura snapshot
-
-    // Cancela o Auto-Gain em andamento e junta a thread (o loop interno dorme
-    // em fatias de 5 ms, então retorna quase imediatamente).
+    void safeShutdown();   // idempotente: timer, Auto-Gain, panicStop, restore
     void cancelAutoGain();
-    // Desliga o ruído rosa de verdade (fade-out curto) e atualiza slider/label.
     void stopPinkNoiseAndUpdateUi (const juce::String& statusText);
+    void applyNoiseStoppedUi();
 
     void timerCallback() override;
     void resized() override;
     void updateMeters();
+    void updateLiveGraph();
 
     static AutoEqWindow* instance_;
 
     AutoEqModel model_;
-    PinkNoiseGenerator pinkNoise_;
+    AutoEqLifecycle lifecycle_;   // declarado antes de engine_ (fornece o PinkNoise)
     AutoEqEngine engine_;
 
     Stage stage_ = Stage::Stage1;
     int currentOutputIndex_ = 0;
-    bool pinkNoiseActive_ = false;
-    bool noiseAttached_ = false;       // Player está apontando para pinkNoise_
-    bool shutdownDone_ = false;        // shutdown/restore já executado (idempotente)
     bool autoGainRunning_ = false;
     std::thread autoGainThread_;       // thread do Auto-Gain (join no cancelar/fechar)
     bool keepCorrection_ = true;
     bool bypass_ = false;
     bool fallbackConfirmed_ = false;   // "Já mudei — Prosseguir" confirmado p/ a saída atual
+
+    // Última medição (curvas da Etapa 4: Antes / Correção aplicada / Depois).
+    bool hasMeasurement_ = false;
+    std::array<float, 31> sentDb_ {};
+    std::array<float, 31> capturedDb_ {};
+    std::array<float, 31> beforeErrorDb_ {};
+    std::array<float, 31> correctionDb_ {};
+    std::array<float, 31> afterErrorDb_ {};
 
     juce::Component* content_ = nullptr;
 
@@ -121,9 +146,12 @@ private:
     juce::TextButton* measureBtn_ = nullptr;
     juce::Slider* noiseLevelSlider_ = nullptr;   // ajuste manual liberado após o Auto-Gain
 
-    // Gráfico comparativo da Etapa 3 (ruído rosa alvo vs. captação, translúcido).
+    // Gráfico comparativo (Etapa 2/3: enviado x captado; Etapa 4: 3 curvas).
     juce::Component* graph_ = nullptr;
 
-    // Buffer de captura do canal RTA alimentado pelo timer (message thread).
-    std::vector<float> rtaBuffer_ { std::vector<float> (4096, 0.0f) };
+    // Buffers de captura (canal RTA) e referência (ruído rosa enviado), 4096.
+    static constexpr int kCaptureSize = 4096;
+    std::vector<float> rtaBuffer_ { std::vector<float> ((size_t) kCaptureSize, 0.0f) };
+    std::vector<float> refBuffer_ { std::vector<float> ((size_t) kCaptureSize, 0.0f) };
+    int liveGraphTick_ = 0;
 };

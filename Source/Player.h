@@ -925,6 +925,21 @@ public:
             dest[i] = rtaRing[(size_t) ch][(size_t) ((w - n + i) & mask)];
     }
 
+    // Copia as últimas `n` amostras da referência enviada (ruído rosa
+    // efetivamente injetado na saída pelo Player). Ring buffer lock-free: a
+    // audio thread só escreve; a message thread só lê.
+    void copyPinkNoiseReferenceSamples (float* dest, int n) const
+    {
+        if (dest == nullptr || n <= 0)
+            return;
+
+        const int mask = kRefSize - 1;
+        const int w = refWrite.load (std::memory_order_acquire);
+
+        for (int i = 0; i < n; ++i)
+            dest[i] = refRing[(size_t) ((w - n + i) & mask)];
+    }
+
     float getInputPeak (int ch) const
     {
         if (ch < 0 || ch >= kNumChannels) return 0.0f;
@@ -2385,10 +2400,17 @@ private:
     // O ponteiro é definido na message thread e lido na audio thread.
     std::atomic<PinkNoiseGenerator*> pinkNoise_ { nullptr };
 
+    // Referência do ruído rosa ENVIADO (o que foi somado à saída). Ring
+    // buffer lock-free de potência de 2: escrito só pela audio thread,
+    // lido pela message thread via copyPinkNoiseReferenceSamples().
+    static constexpr int kRefSize = 16384;  // potência de 2 (4x o bloco de análise: sem volta do escritor)
+    std::array<float, kRefSize> refRing {};
+    std::atomic<int> refWrite { 0 };
+
 public:
     // Define (ou limpa) o gerador de ruído rosa injetado na saída principal.
     // Thread-safe: atomic store; a thread de áudio só lê.
-    void setPinkNoise (PinkNoiseGenerator* noise) { pinkNoise_.store (noise, std::memory_order_relaxed); }
+    void setPinkNoise (PinkNoiseGenerator* noise) { pinkNoise_.store (noise, std::memory_order_release); }
 
 private:
 
@@ -2459,28 +2481,37 @@ private:
         if (outputs == nullptr || n <= 0)
             return;
 
-        auto* noise = pinkNoise_.load (std::memory_order_relaxed);
+        auto* noise = pinkNoise_.load (std::memory_order_acquire);
+        const bool active = (noise != nullptr) && noise->isActive();
 
-        // Desligado (após o fade-out ou panic mute): não toca no buffer.
-        if (noise == nullptr || ! noise->isActive())
+        // Ring da referência enviada: avança sempre (zeros quando desligado)
+        // para o bloco de referência ficar alinhado ao RTA no tempo.
+        const int mask = kRefSize - 1;
+        const int w = refWrite.load (std::memory_order_relaxed);
+
+        float* out = (nOut > 0 && outputs[0] != nullptr) ? outputs[0] : nullptr;
+
+        // Desligado/panicStop: não gera nem toca no buffer de saída.
+        if (! active || out == nullptr)
+        {
+            for (int i = 0; i < n; ++i)
+                refRing[(size_t) ((w + i) & mask)] = 0.0f;
+
+            refWrite.store ((w + n) & mask, std::memory_order_release);
             return;
-
-        // Injeta na primeira saída disponível (ex.: Main LR / canal de monitoração).
-        const int outCh = 0;
-
-        if (outCh < 0 || outCh >= nOut || outputs[outCh] == nullptr)
-            return;
-
-        float* out = outputs[outCh];
+        }
 
         for (int i = 0; i < n; ++i)
         {
             const float s = noise->nextSample();
+            refRing[(size_t) ((w + i) & mask)] = s;
 
-            // O fade pode terminar no meio do bloco: não escreve mais nada.
+            // O fade/panic pode terminar no meio do bloco: não escreve zeros.
             if (s != 0.0f)
                 out[i] += s;
         }
+
+        refWrite.store ((w + n) & mask, std::memory_order_release);
     }
 
     std::unique_ptr<PluginEditorWindow> editorWindow;

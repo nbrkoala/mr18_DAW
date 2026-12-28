@@ -24,6 +24,30 @@
 // Biquad (direta II transposta) usado pelos filtros de 1/3 de oitava.
 struct AutoEqBiquad { float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f; };
 
+// Limites da correção AutoEQ: cortes até -15 dB, reforços até +3 dB
+// (evita realimentação acústica e estouro de headroom em reforços grandes).
+inline constexpr float kAutoEqMaxBoostDb = 3.0f;
+inline constexpr float kAutoEqMaxCutDb   = 15.0f;
+inline constexpr float kAutoEqFloorDb    = -120.0f;
+
+// Curvas resultantes da comparação enviado (ruído rosa) x captado (microfone):
+//  - beforeErrorDb: resposta relativa antes (0 = casa com a referência);
+//  - correctionDb:  correção limitada a [-15, +3] dB;
+//  - afterErrorDb:  erro residual estimado (beforeError + correction);
+//  - afterDb:       nível estimado depois (captado + correction).
+struct AutoEqCurveCorrection
+{
+    std::array<float, 31> beforeErrorDb {};
+    std::array<float, 31> correctionDb {};
+    std::array<float, 31> afterErrorDb {};
+    std::array<float, 31> afterDb {};
+    bool hasSent = false;
+    bool hasCaptured = false;
+};
+
+AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sentDb,
+                                               const std::array<float, 31>& capturedDb);
+
 class AutoEqEngine
 {
 public:
@@ -36,12 +60,29 @@ public:
     void stop();   // pede parada limpa (chamado da thread de mensagens)
 
     // ---------- RTA ----------
-    // Analisa um bloco de amostras (thread de áudio) e atualiza os níveis RMS
-    // (dBFS) das 31 bandas de 1/3 de oitava. Zero alocação.
+    // Analisa um bloco captado (microfone / canal RTA) e atualiza os níveis RMS
+    // (dBFS) das 31 bandas de 1/3 de oitava e o último bloco para FFT. Zero alocação.
     void analyzeBlock (const float* samples, int n, double sampleRate);
+
+    // Analisa um bloco de referência (ruído rosa efetivamente enviado ao
+    // output pelo Player). Alimentado pelo ring buffer lock-free do Player.
+    void analyzeReferenceBlock (const float* samples, int n, double sampleRate);
 
     // Níveis atuais das 31 bandas (dBFS), lidos pela UI.
     const std::array<float, 31>& rtaLevels() const { return rtaLevels_; }
+
+    // Recalcula as curvas ao vivo via pocketfft (1/3 de oitava) a partir dos
+    // últimos blocos captado/referência. Devolve true se havia algum bloco.
+    bool updateLiveSpectrum();
+    const std::array<float, 31>& liveSentDb() const { return liveSentDb_; }
+    const std::array<float, 31>& liveCapturedDb() const { return liveCapturedDb_; }
+    bool hasLiveSent() const { return referenceBlockFilled_; }
+    bool hasLiveCaptured() const { return lastBlockFilled_; }
+
+    // FFT 4096 + janela de Hann + energia por banda de 1/3 de oitava (20 Hz..20 kHz),
+    // em dBFS. Pura e testável; sem estado interno. n <= 4096 (zero-padding).
+    static std::array<float, 31> computeThirdOctaveBands (const float* samples, int n,
+                                                           double sampleRate);
 
     // ---------- Auto-Gain (~5 s) ----------
     struct AutoGainResult
@@ -63,9 +104,16 @@ public:
     {
         juce::String outputName;
         int busIndex = -1;
-        std::array<float, 31> measuredDb {};    // níveis medidos por banda
-        std::array<float, 31> targetDb {};      // curva alvo (rosa) por banda
-        std::array<float, 31> correctionDb {};  // correção = alvo - medido (limitada ±15 dB)
+        std::array<float, 31> measuredDb {};    // captado por banda (dBFS) — "Antes"
+        std::array<float, 31> targetDb {};      // referência enviada por banda (dBFS)
+        std::array<float, 31> correctionDb {};  // correção limitada a [-15, +3] dB
+        std::array<float, 31> capturedDb {};    // captado (dBFS) para o gráfico
+        std::array<float, 31> sentDb {};        // ruído rosa enviado (dBFS) para o gráfico
+        std::array<float, 31> beforeErrorDb {}; // resposta relativa antes (dB)
+        std::array<float, 31> afterErrorDb {};  // resposta relativa estimada depois (dB)
+        std::array<float, 31> afterDb {};       // nível estimado depois (dBFS)
+        bool hasSent = false;
+        bool hasCaptured = false;
         bool ok = false;
     };
 
@@ -94,12 +142,18 @@ private:
     double filterSampleRate_ = 0.0;
     bool filtersInitialized_ = false;
 
-    // Último bloco captado do canal RTA (pré-alocado: analyzeBlock só escreve
-    // conteúdo, nunca aloca — seguro na thread de áudio). Usado pela análise
-    // espectral (pocketfft) na thread de mensagens.
+    // Últimos blocos captado (canal RTA) e de referência (ruído rosa enviado).
+    // Pré-alocados; analyzeBlock/analyzeReferenceBlock só copiam conteúdo,
+    // nunca alocam — seguros na thread de áudio. A FFT (pocketfft) roda na
+    // thread de mensagens a partir destes buffers.
     static constexpr int kCaptureSize = 4096;
-    std::vector<float> lastBlock_ { std::vector<float> ((size_t) kCaptureSize, 0.0f) };
+    std::array<float, (size_t) kCaptureSize> lastBlock_ {};
+    std::array<float, (size_t) kCaptureSize> referenceBlock_ {};
     bool lastBlockFilled_ = false;
+    bool referenceBlockFilled_ = false;
+
+    std::array<float, 31> liveSentDb_ { -120.0f };
+    std::array<float, 31> liveCapturedDb_ { -120.0f };
 
     float rmsDb_ = -120.0f;
     std::atomic<bool> clip_ { false };

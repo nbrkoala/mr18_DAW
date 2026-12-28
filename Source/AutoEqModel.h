@@ -4,6 +4,7 @@
 #include <juce_events/juce_events.h>   // ChangeBroadcaster
 #include "XAirParams.h"                // kNumChannels
 #include <array>
+#include <cmath>
 #include <vector>
 
 // Frequências centrais padrão das 31 bandas de 1/3 de oitava (25 Hz .. 20 kHz).
@@ -135,6 +136,112 @@ struct AutoEqEqSnapshot
     bool eqOn = false;
     std::array<double, 31> geqGains {};   // 31 bandas GEQ
 };
+
+// ============================================================================
+// Rótulos compactos das 31 bandas e layout em duas fileiras alternadas para
+// a Etapa 4 (zero sobreposição de largura, mesmo na largura mínima da janela).
+// ============================================================================
+inline juce::String autoEqFormatBandLabel (int band)
+{
+    if (band < 0 || band >= 31)
+        return {};
+
+    // 20 Hz .. 20 kHz (31 bandas de 1/3 de oitava, alinhado a kGeqFreqs).
+    static const char* const labels[31] = {
+        "20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160",
+        "200", "250", "315", "400", "500", "630", "800", "1k", "1.25k", "1.6k",
+        "2k", "2.5k", "3.15k", "4k", "5k", "6.3k", "8k", "10k", "12.5k", "16k",
+        "20k"
+    };
+    return juce::String (labels[band]);
+}
+
+// Largura estimada (monoespaçada 9 pt) para o teste de colisão sem GUI.
+inline int autoEqLabelEstimatedWidth (const juce::String& text)
+{
+    return text.length() * 6;
+}
+
+struct AutoEqBandLabelRect
+{
+    int band = 0;
+    int x = 0, y = 0, w = 0, h = 0;
+    int row = 0;              // 0 = fileira de cima, 1 = fileira de baixo
+    juce::String text;
+};
+
+// Distribui 31 rótulos em 2 fileiras alternadas dentro de [areaX, areaX+areaW).
+// Cada rótulo fica centralizado no centro da banda; a largura da célula é
+// metade do espaçamento entre bandas (menos 2 px de folga), garantindo que
+// rótulos da mesma fileira nunca se sobreponham.
+inline std::vector<AutoEqBandLabelRect> autoEqLayoutBandLabels (int areaX, int areaY,
+                                                                int areaW, int rowH,
+                                                                int rowGap = 2)
+{
+    std::vector<AutoEqBandLabelRect> out;
+    out.reserve (31);
+
+    if (areaW <= 0 || rowH <= 0)
+        return out;
+
+    const double cell = (double) areaW / 31.0;
+    const int sameRowCell = juce::jmax (0, (int) std::floor (cell * 2.0) - 2);
+
+    const int left = areaX;
+    const int right = areaX + areaW;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        AutoEqBandLabelRect r;
+        r.band = b;
+        r.row = b % 2;
+        r.text = autoEqFormatBandLabel (b);
+        r.w = juce::jmin (sameRowCell, 64);
+        r.h = rowH;
+        r.x = areaX + (int) std::lround (cell * (double) b + cell * 0.5) - r.w / 2;
+        r.y = areaY + r.row * (rowH + rowGap);
+
+        // Mantém o rótulo dentro da área (sem clipar nas bordas).
+        r.x = juce::jlimit (left, juce::jmax (left, right - r.w), r.x);
+        out.push_back (r);
+    }
+
+    // Resolve qualquer colisão causada pelo clamp de borda: por fileira,
+    // empurra para a direita (passada direta) e depois para a esquerda
+    // (passada reversa), garantindo x_i + w <= x_{i+1} dentro de [left, right].
+    for (int row = 0; row < 2; ++row)
+    {
+        int prevRight = left;
+
+        for (auto& r : out)
+        {
+            if (r.row != row)
+                continue;
+
+            if (r.x < prevRight)
+                r.x = prevRight;
+
+            prevRight = r.x + r.w;
+        }
+
+        int nextLeft = right;
+
+        for (int i = (int) out.size() - 1; i >= 0; --i)
+        {
+            auto& r = out[(size_t) i];
+
+            if (r.row != row)
+                continue;
+
+            if (r.x + r.w > nextLeft)
+                r.x = juce::jmax (left, nextLeft - r.w);
+
+            nextLeft = r.x;
+        }
+    }
+
+    return out;
+}
 
 // ============================================================================
 // Modelo do AutoEQ. ChangeBroadcaster para a janela reagir a mudanças.

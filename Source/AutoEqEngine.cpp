@@ -52,7 +52,11 @@ namespace
 AutoEqEngine::AutoEqEngine (AutoEqModel& model, PinkNoiseGenerator& noise)
     : model_ (model), noise_ (noise)
 {
-    rtaLevels_.fill (-120.0f);
+    rtaLevels_.fill (kAutoEqFloorDb);
+    liveSentDb_.fill (kAutoEqFloorDb);
+    liveCapturedDb_.fill (kAutoEqFloorDb);
+    lastBlock_.fill (0.0f);
+    referenceBlock_.fill (0.0f);
 }
 
 void AutoEqEngine::stop()
@@ -111,11 +115,33 @@ void AutoEqEngine::analyzeBlock (const float* samples, int n, double sampleRate)
     const int copyN = juce::jmin (n, kCaptureSize);
 
     if (copyN > 0)
+    {
         std::copy (samples, samples + copyN, lastBlock_.begin());
+
+        if (copyN < kCaptureSize)
+            std::fill (lastBlock_.begin() + copyN, lastBlock_.end(), 0.0f);
+    }
 
     lastBlockFilled_ = copyN > 0;
 
     updateRmsAndClip (samples, n);
+}
+
+void AutoEqEngine::analyzeReferenceBlock (const float* samples, int n, double sampleRate)
+{
+    (void) sampleRate;   // a taxa usada na FFT é a mesma do filtro (48 kHz padrão)
+
+    if (samples == nullptr || n <= 0)
+        return;
+
+    const int copyN = juce::jmin (n, kCaptureSize);
+
+    std::copy (samples, samples + copyN, referenceBlock_.begin());
+
+    if (copyN < kCaptureSize)
+        std::fill (referenceBlock_.begin() + copyN, referenceBlock_.end(), 0.0f);
+
+    referenceBlockFilled_ = true;
 }
 
 void AutoEqEngine::updateRmsAndClip (const float* samples, int n)
@@ -222,6 +248,167 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
     return result;
 }
 
+std::array<float, 31> AutoEqEngine::computeThirdOctaveBands (const float* samples, int n,
+                                                             double sampleRate)
+{
+    std::array<float, 31> out;
+    out.fill (kAutoEqFloorDb);
+
+    if (samples == nullptr || n <= 0 || sampleRate <= 0.0)
+        return out;
+
+    constexpr int fftSize = 4096;
+    const int copyN = juce::jmin (n, fftSize);
+
+    if (copyN <= 0)
+        return out;
+
+    std::vector<float> in ((size_t) fftSize, 0.0f);
+    double sumW2 = 0.0;
+
+    for (int i = 0; i < copyN; ++i)
+    {
+        const float w = copyN > 1
+            ? (float) (0.5 * (1.0 - std::cos (2.0 * juce::MathConstants<double>::pi
+                                               * (double) i / (double) (copyN - 1))))
+            : 1.0f;
+        in[(size_t) i] = samples[i] * w;
+        sumW2 += (double) w * (double) w;
+    }
+
+    if (sumW2 <= 1.0e-12)
+        return out;
+
+    std::vector<std::complex<float>> spec ((size_t) (fftSize / 2 + 1));
+
+    pocketfft::shape_t shape = { (size_t) fftSize };
+    pocketfft::stride_t strideIn = { sizeof(float) };
+    pocketfft::stride_t strideOut = { sizeof(std::complex<float>) };
+    pocketfft::r2c (shape, strideIn, strideOut, 0, true, in.data(), spec.data(), 1.0f);
+
+    // Normalização de Parseval para janela de Hann: potência média por bin
+    // (espectro unilateral). Para uma senoide de amplitude A, a soma das
+    // bandas converge para A²/2 (mean square), então 10log10 dá dBFS.
+    const double norm = 2.0 / ((double) fftSize * sumW2);
+    const double df = sampleRate / (double) fftSize;
+    constexpr int kMaxBin = fftSize / 2;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        const double f0 = kGeqFreqs[b];
+        const double fLo = f0 / std::pow (2.0, 1.0 / 6.0);
+        const double fHi = f0 * std::pow (2.0, 1.0 / 6.0);
+        const int kLo = juce::jlimit (1, kMaxBin, (int) std::ceil (fLo / df));
+        const int kHi = juce::jlimit (kLo, kMaxBin, (int) std::floor (fHi / df));
+
+        double sum = 0.0;
+
+        if ((double) kLo * df > fHi || (double) kHi * df < fLo)
+        {
+            // Banda estreita em baixa frequência sem centro de bin dentro dela:
+            // usa o bin mais próximo de f0.
+            const int k = juce::jlimit (1, kMaxBin, (int) std::lround (f0 / df));
+            sum = (double) std::norm (spec[(size_t) k]);
+        }
+        else
+        {
+            for (int k = kLo; k <= kHi; ++k)
+            {
+                const double w = (k == kMaxBin) ? 0.5 : 1.0;
+                sum += w * (double) std::norm (spec[(size_t) k]);
+            }
+        }
+
+        const double power = sum * norm;
+
+        if (power > 1.0e-24)
+            out[(size_t) b] = juce::jmax (kAutoEqFloorDb, (float) (10.0 * std::log10 (power)));
+    }
+
+    return out;
+}
+
+bool AutoEqEngine::updateLiveSpectrum()
+{
+    const double sr = filterSampleRate_ > 0.0 ? filterSampleRate_ : 48000.0;
+    bool updated = false;
+
+    if (lastBlockFilled_)
+    {
+        liveCapturedDb_ = computeThirdOctaveBands (lastBlock_.data(), kCaptureSize, sr);
+        updated = true;
+    }
+
+    if (referenceBlockFilled_)
+    {
+        liveSentDb_ = computeThirdOctaveBands (referenceBlock_.data(), kCaptureSize, sr);
+        updated = true;
+    }
+
+    return updated;
+}
+
+AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sentDb,
+                                               const std::array<float, 31>& capturedDb)
+{
+    AutoEqCurveCorrection c;
+
+    // Médias das bandas válidas (acima do piso) para comparar FORMA espectral,
+    // não volume absoluto (o ganho do pré/microfone varia por sessão).
+    double sumSent = 0.0, sumCaptured = 0.0;
+    int nSent = 0, nCaptured = 0;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        if (sentDb[(size_t) b] > kAutoEqFloorDb + 1.0f)
+        {
+            sumSent += (double) sentDb[(size_t) b];
+            ++nSent;
+        }
+
+        if (capturedDb[(size_t) b] > kAutoEqFloorDb + 1.0f)
+        {
+            sumCaptured += (double) capturedDb[(size_t) b];
+            ++nCaptured;
+        }
+    }
+
+    c.hasSent = nSent > 0;
+    c.hasCaptured = nCaptured > 0;
+
+    const float meanSent = c.hasSent ? (float) (sumSent / (double) nSent) : 0.0f;
+    const float meanCaptured = c.hasCaptured ? (float) (sumCaptured / (double) nCaptured) : 0.0f;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        const float captured = capturedDb[(size_t) b];
+        const float sent = sentDb[(size_t) b];
+
+        const float targetShape = (c.hasSent && sent > kAutoEqFloorDb + 1.0f)
+            ? (sent - meanSent) : 0.0f;
+
+        float error = 0.0f;
+
+        if (c.hasCaptured)
+        {
+            // Banda no piso (sem sinal captado) exige reforço máximo: erro
+            // grande o bastante para saturar no clamp de +3 dB.
+            const float capturedShape = captured > kAutoEqFloorDb + 1.0f
+                ? (captured - meanCaptured) : -60.0f;
+            error = targetShape - capturedShape;
+        }
+
+        c.beforeErrorDb[(size_t) b] = error;
+        c.correctionDb[(size_t) b] = juce::jlimit (-kAutoEqMaxCutDb, kAutoEqMaxBoostDb, error);
+        c.afterErrorDb[(size_t) b] = juce::jlimit (-60.0f, 60.0f, error + c.correctionDb[(size_t) b]);
+
+        const float after = captured + c.correctionDb[(size_t) b];
+        c.afterDb[(size_t) b] = juce::jmax (kAutoEqFloorDb, after);
+    }
+
+    return c;
+}
+
 AutoEqEngine::Measurement AutoEqEngine::measureOutput (int outputIndex, double seconds)
 {
     (void) seconds;   // a duração real da medição é controlada pela janela/fila
@@ -236,82 +423,42 @@ AutoEqEngine::Measurement AutoEqEngine::measureOutput (int outputIndex, double s
     m.outputName = out.name;
     m.busIndex = out.busIndex;
 
-    // Análise espectral (pocketfft) do último bloco captado do canal RTA
-    // (preenchido por analyzeBlock a partir de Player::copyRtaSamples).
-    // A energia de cada banda de 1/3 de oitava é normalizada pela energia
-    // total e ancorada no RMS geral do bloco — escala dBFS correta. Sem
-    // captura, cai nos níveis dos filtros biquad (rtaLevels_).
-    constexpr int fftSize = 4096;
-    std::vector<float> in ((size_t) fftSize, 0.0f);
-    std::vector<std::complex<float>> spec ((size_t) (fftSize / 2 + 1));
-    std::array<double, 31> bandEnergy {};
-    double totalEnergy = 0.0;
-    double blockSumSq = 0.0;
+    // Curvas reais de 1/3 de oitava via pocketfft (blocos captado e de
+    // referência preenchidos pelo timer a partir dos ring buffers do Player).
+    updateLiveSpectrum();
 
-    if (lastBlockFilled_)
+    m.hasSent = referenceBlockFilled_;
+    m.hasCaptured = lastBlockFilled_;
+
+    std::array<float, 31> sent {};      // referência (ruído rosa enviado)
+    std::array<float, 31> captured {};  // microfone (canal RTA)
+
+    if (m.hasSent)
+        sent = liveSentDb_;
+    else
+        sent.fill (-20.0f);             // fallback: alvo plano de operação
+
+    if (m.hasCaptured)
+        captured = liveCapturedDb_;
+    else
     {
-        // Janela de Hann + cópia do bloco captado.
-        const int copyN = juce::jmin ((int) lastBlock_.size(), fftSize);
-
-        for (int i = 0; i < copyN; ++i)
-        {
-            const double hann = 0.5 * (1.0 - std::cos (2.0 * juce::MathConstants<double>::pi
-                                                       * (double) i / (double) (copyN - 1)));
-            in[(size_t) i] = lastBlock_[(size_t) i] * (float) hann;
-            blockSumSq += (double) lastBlock_[(size_t) i] * (double) lastBlock_[(size_t) i];
-        }
-
-        pocketfft::shape_t shape = { (size_t) fftSize };
-        pocketfft::stride_t strideIn = { sizeof(float) };
-        pocketfft::stride_t strideOut = { sizeof(std::complex<float>) };
-        pocketfft::r2c (shape, strideIn, strideOut, 0, true, in.data(), spec.data(), 1.0f);
-
-        // Energia por banda (bins entre f_lo e f_hi de cada 1/3 de oitava).
-        const double sr = filterSampleRate_ > 0.0 ? filterSampleRate_ : 48000.0;
-        const double df = sr / (double) fftSize;
-
+        // Sem bloco capturado: usa os níveis dos filtros biquad.
         for (int b = 0; b < 31; ++b)
-        {
-            const double f0 = kGeqFreqs[b];
-            const double fLo = f0 / std::pow (2.0, 1.0 / 6.0);
-            const double fHi = f0 * std::pow (2.0, 1.0 / 6.0);
-            const int kLo = juce::jlimit (0, fftSize / 2, (int) (fLo / df));
-            const int kHi = juce::jlimit (kLo, fftSize / 2, (int) (fHi / df));
-
-            double sumSq = 0.0;
-            for (int k = kLo; k <= kHi; ++k)
-                sumSq += std::norm (spec[(size_t) k]);
-
-            bandEnergy[(size_t) b] = sumSq;
-            totalEnergy += sumSq;
-        }
+            captured[(size_t) b] = rtaLevels_[(size_t) b];
     }
 
-    const float overallRmsDb = lastBlockFilled_
-        ? linearToDbfs (std::sqrt ((float) (blockSumSq / (double) fftSize)))
-        : -120.0f;
+    const auto corr = autoEqComputeCorrection (m.hasSent ? sent : std::array<float, 31>{}, captured);
 
     for (int b = 0; b < 31; ++b)
     {
-        if (lastBlockFilled_ && totalEnergy > 0.0)
-        {
-            // Nível da banda = RMS geral + energia relativa da banda.
-            m.measuredDb[(size_t) b] = (float) (overallRmsDb
-                                                + 10.0 * std::log10 (bandEnergy[(size_t) b] / totalEnergy));
-        }
-        else
-        {
-            // Sem captura espectral: usa os níveis dos filtros biquad.
-            m.measuredDb[(size_t) b] = rtaLevels_[(size_t) b];
-        }
-
-        // Curva alvo: rosa (energia igual por banda de 1/3 de oitava → alvo
-        // plano; -20 dBFS de referência de operação).
-        m.targetDb[(size_t) b] = -20.0f;
-
-        // Correção limitada a ±15 dB.
-        m.correctionDb[(size_t) b] = juce::jlimit (-15.0f, 15.0f,
-                                                   m.targetDb[(size_t) b] - m.measuredDb[(size_t) b]);
+        m.sentDb[(size_t) b] = sent[(size_t) b];
+        m.capturedDb[(size_t) b] = captured[(size_t) b];
+        m.measuredDb[(size_t) b] = captured[(size_t) b];
+        m.targetDb[(size_t) b] = m.hasSent ? sent[(size_t) b] : -20.0f;
+        m.correctionDb[(size_t) b] = corr.correctionDb[(size_t) b];
+        m.beforeErrorDb[(size_t) b] = corr.beforeErrorDb[(size_t) b];
+        m.afterErrorDb[(size_t) b] = corr.afterErrorDb[(size_t) b];
+        m.afterDb[(size_t) b] = corr.afterDb[(size_t) b];
     }
 
     m.ok = true;

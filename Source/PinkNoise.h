@@ -63,8 +63,15 @@ public:
     float currentGain() const { return gain_.load (std::memory_order_relaxed); }
 
     // Panic mute: silencia imediatamente (mesmo bloco) — queda de OSC / erro /
-    // fechamento da janela.
+    // fechamento da janela. Zera ganho/nível, cancela fade e manda a audio
+    // thread zerar os polos na próxima amostra.
     void panicMute();
+
+    // Kill-switch incondicional (aliases semânticos de panicMute): não depende
+    // de fade nem do estado do Timer; a injeção na callback para no próximo
+    // bloco. panicStopPinkNoise() é o nome usado pela janela/ciclo de vida.
+    void panicStop() { panicMute(); }
+    void panicStopPinkNoise() { panicMute(); }
 
     // Reinicia o gerador (polos zerados, desligado, ganho 0, nível preservado).
     void reset();

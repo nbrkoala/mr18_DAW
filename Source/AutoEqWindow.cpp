@@ -4,93 +4,165 @@
 
 namespace
 {
-    // Gráfico comparativo da Etapa 3: curva alvo (ruído rosa, translúcida) vs.
-    // captação do microfone (medida, translúcida). Eixo X log (20 Hz..20 kHz),
-    // eixo Y em dBFS (-90..0). Sem alocação no paint além do path.
+    // Gráfico do AutoEQ:
+    //  - Spectrum (Etapas 2/3): enviado (ruído rosa de referência) x captado
+    //    pelo microfone, em dBFS (-90..0), 1/3 de oitava, eixo X log 20..20k;
+    //  - Correction (Etapa 4): Antes (erro relativo captado x referência),
+    //    Correção aplicada e Depois (estimada) em dB (-18..+18, zero no centro).
+    // Cores opacas e traços grossos para legibilidade; sem alocação no paint
+    // além dos paths.
     class AutoEqGraphComponent : public juce::Component
     {
     public:
-        void setCurves (const std::array<float, 31>& target, const std::array<float, 31>& measured)
+        enum class Mode { Spectrum, Correction };
+
+        void setSpectrum (const std::array<float, 31>& sent, const std::array<float, 31>& captured)
         {
-            target_ = target;
-            measured_ = measured;
+            mode_ = Mode::Spectrum;
+            a_ = sent;
+            b_ = captured;
+            c_.fill (0.0f);
+            hasData_ = true;
+            repaint();
+        }
+
+        void setCorrection (const std::array<float, 31>& beforeError,
+                            const std::array<float, 31>& correction,
+                            const std::array<float, 31>& afterError)
+        {
+            mode_ = Mode::Correction;
+            a_ = beforeError;
+            b_ = correction;
+            c_ = afterError;
             hasData_ = true;
             repaint();
         }
 
         void paint (juce::Graphics& g) override
         {
-            auto b = getLocalBounds().toFloat().reduced (0.5f);
+            auto full = getLocalBounds().toFloat().reduced (0.5f);
             g.setColour (juce::Colour (0xff20262c));
-            g.fillRoundedRectangle (b, 6.0f);
+            g.fillRoundedRectangle (full, 6.0f);
             g.setColour (juce::Colour (0xff3a444d));
-            g.drawRoundedRectangle (b, 6.0f, 1.0f);
+            g.drawRoundedRectangle (full, 6.0f, 1.0f);
 
             if (! hasData_)
             {
                 g.setColour (juce::Colour (0xff94A3B8));
-                g.setFont (juce::Font (11.0f));
-                g.drawText (juce::String::fromUTF8 ("Aguardando medição..."),
+                g.setFont (juce::Font (12.0f));
+                g.drawText (juce::String::fromUTF8 ("Aguardando sinal/medição..."),
                             getLocalBounds(), juce::Justification::centred);
                 return;
             }
 
-            // Grade de frequências (marcas de 1/3 de oitava).
+            const float left = 46.0f, right = (float) getWidth() - 12.0f;
+            const float top = 30.0f, bottom = (float) getHeight() - 22.0f;
+            const float minDb = (mode_ == Mode::Spectrum) ? -90.0f : -18.0f;
+            const float maxDb = (mode_ == Mode::Spectrum) ? 0.0f : 18.0f;
+
+            // Grade vertical (frequências) e horizontal (dB).
             g.setColour (juce::Colour (0xff2c343b));
-            for (int b2 = 0; b2 < 31; b2 += 3)
+            for (int b : { 0, 5, 10, 15, 20, 25, 30 })
+                g.drawVerticalLine ((int) xFor (kGeqFreqs[b], left, right), top, bottom);
+
+            for (int i = 0; i <= 4; ++i)
             {
-                const float x = xFor (kGeqFreqs[b2]);
-                g.drawVerticalLine ((int) x, b.getY() + 4, b.getBottom() - 4);
+                const float y = top + (bottom - top) * (float) i / 4.0f;
+                g.drawHorizontalLine ((int) y, left, right);
             }
 
-            // Curva alvo (ruído rosa): translúcida, azul.
-            drawCurve (g, target_, juce::Colour (0xff38BDF8).withAlpha (0.45f), 2.0f);
-            // Captação do microfone (medida): translúcida, verde.
-            drawCurve (g, measured_, juce::Colour (0xff4ADE80).withAlpha (0.45f), 2.0f);
+            // Linha de zero em destaque no modo correção.
+            if (mode_ == Mode::Correction)
+            {
+                g.setColour (juce::Colour (0xff64748b));
+                g.drawHorizontalLine ((int) yFor (0.0f, top, bottom, minDb, maxDb), left, right);
+            }
 
-            // Legenda.
+            // Eixo X (Hz) e eixo Y (dB) legíveis.
             g.setFont (juce::Font (10.0f));
-            g.setColour (juce::Colour (0xff38BDF8).withAlpha (0.8f));
-            g.drawText (juce::String::fromUTF8 ("Alvo (ruído rosa)"), 10, 6, 160, 14, juce::Justification::topLeft);
-            g.setColour (juce::Colour (0xff4ADE80).withAlpha (0.8f));
-            g.drawText (juce::String::fromUTF8 ("Captação (medida)"), 10, 20, 160, 14, juce::Justification::topLeft);
+            g.setColour (juce::Colour (0xff94A3B8));
+            for (int b : { 0, 10, 17, 27, 30 })
+            {
+                const float x = xFor (kGeqFreqs[b], left, right);
+                g.drawText (autoEqFormatBandLabel (b),
+                            juce::Rectangle<int> ((int) x - 20, (int) bottom + 3, 40, 14),
+                            juce::Justification::centred);
+            }
+
+            for (int i = 0; i <= 4; ++i)
+            {
+                const float db = maxDb - (maxDb - minDb) * (float) i / 4.0f;
+                const float y = top + (bottom - top) * (float) i / 4.0f;
+                g.drawText (juce::String ((int) db) + " dB",
+                            juce::Rectangle<int> (2, (int) y - 7, 42, 14),
+                            juce::Justification::right);
+            }
+
+            if (mode_ == Mode::Spectrum)
+            {
+                drawCurve (g, a_, juce::Colour (0xff38BDF8), 2.4f, left, right, top, bottom, minDb, maxDb);
+                drawCurve (g, b_, juce::Colour (0xff4ADE80), 2.4f, left, right, top, bottom, minDb, maxDb);
+                drawLegend (g, juce::Colour (0xff38BDF8), juce::String::fromUTF8 ("Enviado (ruído rosa)"));
+                drawLegend (g, juce::Colour (0xff4ADE80), juce::String::fromUTF8 ("Captado (microfone)"), 190);
+            }
+            else
+            {
+                drawCurve (g, a_, juce::Colour (0xffF87171), 2.2f, left, right, top, bottom, minDb, maxDb);
+                drawCurve (g, b_, juce::Colour (0xff60A5FA), 2.4f, left, right, top, bottom, minDb, maxDb);
+                drawCurve (g, c_, juce::Colour (0xff4ADE80), 2.2f, left, right, top, bottom, minDb, maxDb);
+                drawLegend (g, juce::Colour (0xffF87171), juce::String::fromUTF8 ("Antes"), 56);
+                drawLegend (g, juce::Colour (0xff60A5FA), juce::String::fromUTF8 ("Correção aplicada"), 130);
+                drawLegend (g, juce::Colour (0xff4ADE80), juce::String::fromUTF8 ("Depois (estimada)"), 290);
+            }
         }
 
     private:
-        float xFor (double hz) const
+        float xFor (double hz, float left, float right) const
         {
-            const float w = getWidth();
             const double lo = std::log10 (20.0), hi = std::log10 (20000.0);
             const double t = (std::log10 (juce::jmax (20.0, hz)) - lo) / (hi - lo);
-            return juce::jlimit (0.0f, w, (float) (t * (w - 20.0f) + 10.0f));
+            return juce::jlimit (left, right, (float) ((double) left + t * (double) (right - left)));
         }
 
-        float yFor (float db) const
+        float yFor (float db, float top, float bottom, float minDb, float maxDb) const
         {
-            const float h = getHeight();
-            const float t = (juce::jlimit (-90.0f, 0.0f, db) + 90.0f) / 90.0f;
-            return h - 10.0f - t * (h - 20.0f);
+            const float t = (juce::jlimit (minDb, maxDb, db) - minDb) / (maxDb - minDb);
+            return bottom - t * (bottom - top);
         }
 
         void drawCurve (juce::Graphics& g, const std::array<float, 31>& values,
-                        juce::Colour colour, float thickness) const
+                        juce::Colour colour, float thickness,
+                        float left, float right, float top, float bottom,
+                        float minDb, float maxDb) const
         {
             juce::Path path;
             bool first = true;
 
             for (int b = 0; b < 31; ++b)
             {
-                const auto pt = juce::Point<float> (xFor (kGeqFreqs[b]), yFor (values[(size_t) b]));
+                const float x = xFor (kGeqFreqs[b], left, right);
+                const float y = yFor (values[(size_t) b], top, bottom, minDb, maxDb);
+                const auto pt = juce::Point<float> (x, y);
 
                 if (first) { path.startNewSubPath (pt); first = false; }
                 else       { path.lineTo (pt); }
             }
 
             g.setColour (colour);
-            g.strokePath (path, juce::PathStrokeType (thickness));
+            g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved));
         }
 
-        std::array<float, 31> target_ {}, measured_ {};
+        void drawLegend (juce::Graphics& g, juce::Colour colour, const juce::String& text, int x = 10) const
+        {
+            g.setColour (colour);
+            g.fillRoundedRectangle ((float) x, 8.0f, 12.0f, 4.0f, 2.0f);
+            g.setColour (juce::Colour (0xffE2E8F0));
+            g.setFont (juce::Font (11.0f));
+            g.drawText (text, x + 16, 2, 200, 16, juce::Justification::left);
+        }
+
+        Mode mode_ = Mode::Spectrum;
+        std::array<float, 31> a_ {}, b_ {}, c_ {};
         bool hasData_ = false;
     };
 }
@@ -103,6 +175,19 @@ AutoEqWindow* AutoEqWindow::getInstance()
         instance_ = new AutoEqWindow();
 
     return instance_;
+}
+
+void AutoEqWindow::panicStopNoiseInstance()
+{
+    // requestQuit: silencia já sem criar a janela se ela não existir.
+    if (instance_ != nullptr)
+        instance_->panicStopPinkNoise();
+}
+
+void AutoEqWindow::requestCloseInstance()
+{
+    if (instance_ != nullptr)
+        instance_->closeButtonPressed();
 }
 
 void AutoEqWindow::closeInstance()
@@ -120,12 +205,29 @@ AutoEqWindow::AutoEqWindow()
     : juce::DocumentWindow (juce::String::fromUTF8 ("AutoEQ"),
                             juce::Colour (0xff181c20),
                             DocumentWindow::closeButton),
-      engine_ (model_, pinkNoise_)
+      engine_ (model_, lifecycle_.noise())
 {
     setUsingNativeTitleBar (false);
     setResizable (true, true);
     setResizeLimits (760, 560, 1400, 900);
     centreWithSize (940, 720);
+
+    // Ciclo de vida: o lifecycle chama de volta os callbacks do MainComponent.
+    lifecycle_.onAttach = [this] (PinkNoiseGenerator& noise)
+    {
+        if (onPinkNoiseAttached)
+            onPinkNoiseAttached (noise);
+    };
+    lifecycle_.onDetach = [this]
+    {
+        if (onPinkNoiseDetached)
+            onPinkNoiseDetached();
+    };
+    lifecycle_.onRestore = [this]
+    {
+        if (onShutdownRestore)
+            onShutdownRestore();
+    };
 
     // O progresso chega da thread do Auto-Gain: reenvia para a message thread
     // antes de tocar em qualquer estado/UI (nunca acessa o Component de lá).
@@ -138,6 +240,7 @@ AutoEqWindow::AutoEqWindow()
         });
     };
 
+    lifecycle_.open();   // janela aberta, Etapa 1, ruído desligado
     stage_ = Stage::Stage1;
     showStage1();
     setVisible (true);
@@ -158,9 +261,9 @@ AutoEqWindow::~AutoEqWindow()
 void AutoEqWindow::closeButtonPressed()
 {
     // Nunca bloqueia a UI (nada de sleep): para o timer e o Auto-Gain, faz
-    // panic mute no ruído rosa, solta o Player, restaura o snapshot (canal
-    // RTA excluído da reativação de mix/on, permanece mutado) e destrói a
-    // janela na próxima volta da message loop.
+    // panicStop atômico no ruído rosa, solta o Player, restaura o snapshot
+    // (canal RTA excluído da reativação de mix/on, permanece mutado) e agenda
+    // a destruição garantida na próxima volta da message loop.
     safeShutdown();
     setVisible (false);
 
@@ -180,12 +283,13 @@ void AutoEqWindow::requestShutdown()
 void AutoEqWindow::reopen()
 {
     // Estado limpo: volta à Etapa 1 (o modelo preserva saídas/modo escolhidos).
-    shutdownDone_ = false;
-    pinkNoiseActive_ = false;
+    stopTimer();
+    engine_.stop();
+    lifecycle_.open();
     autoGainRunning_ = false;
     currentOutputIndex_ = 0;
     fallbackConfirmed_ = false;
-    stage_ = Stage::Stage1;
+    hasMeasurement_ = false;
     showStage1();
     setVisible (true);
 }
@@ -200,16 +304,10 @@ void AutoEqWindow::cancelAutoGain()
     autoGainRunning_ = false;
 }
 
-void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
+void AutoEqWindow::applyNoiseStoppedUi()
 {
-    // Para o Auto-Gain (se ativo), já juntando a thread, e desliga o ruído
-    // rosa de verdade: fade-out curto de 30 ms, determinístico por amostra.
-    cancelAutoGain();
-    pinkNoise_.stop (0.03);
-    pinkNoiseActive_ = false;
-
-    // Reflete o desligamento no slider/label. O Timer não religa nem
-    // sobrescreve esses controles (updateMeters só sincroniza com ruído ativo).
+    // Reflete o desligamento no slider/label e não deixa o Timer religar nem
+    // sobrescrever o ganho (updateMeters só sincroniza com ruído ativo).
     if (noiseLevelSlider_ != nullptr)
     {
         noiseLevelSlider_->setValue (0.0, juce::dontSendNotification);
@@ -222,38 +320,75 @@ void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
 
     if (measureBtn_ != nullptr)
         measureBtn_->setEnabled (false);
+}
+
+void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
+{
+    // Kill-switch: cancela o Auto-Gain (join da thread) e para o ruído rosa na
+    // hora (panicStop atômico + detach): sem fade travado, sem Timer religando.
+    panicStopPinkNoise();
+    applyNoiseStoppedUi();
 
     if (onStatus)
         onStatus (statusText);
 }
 
-void AutoEqWindow::safeShutdown()
+void AutoEqWindow::panicStopPinkNoise()
 {
-    if (shutdownDone_)
-        return;
+    cancelAutoGain();
+    lifecycle_.panicStopPinkNoise();
+    applyNoiseStoppedUi();
+}
 
-    shutdownDone_ = true;
-    stopTimer();
-    cancelAutoGain();   // engine_.stop() + join da thread (loop responsivo)
+void AutoEqWindow::stopPinkNoise()
+{
+    stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Ruído rosa parado (kill-switch imediato)."));
+}
 
-    // 1) Silencia o ruído rosa imediatamente (panic mute, sem sleep na UI) e
-    //    solta o ponteiro do Player antes de qualquer destruição.
-    autoEqCloseButtonSilence (pinkNoise_);
-    pinkNoiseActive_ = false;
+void AutoEqWindow::startPinkNoise()
+{
+    // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
+    if (autoGainRunning_)
+        cancelAutoGain();
 
-    if (noiseAttached_)
+    lifecycle_.startNoise (0.25f, AutoEqLifecycle::kDefaultFadeIn);
+
+    if (noiseLevelSlider_ != nullptr)
     {
-        noiseAttached_ = false;
-
-        if (onPinkNoiseDetached)
-            onPinkNoiseDetached();
+        noiseLevelSlider_->setValue (0.25, juce::dontSendNotification);
+        noiseLevelSlider_->setEnabled (false);   // liberado após o Auto-Gain
     }
 
-    // 2) Restauração do snapshot (mix/on dos canais físicos EXCLUINDO o canal
-    //    RTA, que permanece mutado; EQ/HPF/+48V do RTA) é feita pelo
-    //    MainComponent, que conhece o estado OSC real da mesa.
-    if (onShutdownRestore)
-        onShutdownRestore();
+    if (levelLabel_ != nullptr)
+        levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído: ligado (fade-in 0,4 s)"),
+                              juce::dontSendNotification);
+
+    if (measureBtn_ != nullptr)
+        measureBtn_->setEnabled (false);
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("Ruído rosa ligado (fade-in 0,4 s)."));
+}
+
+void AutoEqWindow::advanceToStage (int stageNumber)
+{
+    switch (stageNumber)
+    {
+        case 1: showStage1(); break;
+        case 2: showStage2(); break;
+        case 3: showStage3(); break;
+        case 4: showStage4(); break;
+        default: break;
+    }
+}
+
+void AutoEqWindow::safeShutdown()
+{
+    // Idempotente: o lifecycle garante panicStop + detach + restore UMA vez
+    // (canal RTA excluído da reativação de mix/on pelo MainComponent).
+    stopTimer();
+    cancelAutoGain();
+    lifecycle_.close();
 }
 
 void AutoEqWindow::resized()
@@ -278,10 +413,10 @@ void AutoEqWindow::resized()
 
 void AutoEqWindow::timerCallback()
 {
-    // Alimenta o motor RTA com a captura do canal RTA (fora da thread de
-    // áudio: copyRtaSamples lê só atomics do Player). Só com ruído rosa ou
-    // medição ativa — não gasta CPU ocioso.
-    if ((pinkNoiseActive_ || engine_.isMeasuring()) && onFetchRtaSamples != nullptr)
+    // Alimenta o motor com a captura real do canal RTA (microfone) e com a
+    // referência do ruído rosa enviado (ring buffers lock-free do Player; a
+    // leitura aqui só toca atomics, nada de lock/I/O na thread de áudio).
+    if (onFetchRtaSamples != nullptr)
     {
         const int n = onFetchRtaSamples (rtaBuffer_.data(), (int) rtaBuffer_.size());
 
@@ -289,11 +424,39 @@ void AutoEqWindow::timerCallback()
             engine_.analyzeBlock (rtaBuffer_.data(), n, 48000.0);
     }
 
+    if (onFetchReferenceSamples != nullptr)
+    {
+        const int n = onFetchReferenceSamples (refBuffer_.data(), (int) refBuffer_.size());
+
+        if (n > 0)
+            engine_.analyzeReferenceBlock (refBuffer_.data(), n, 48000.0);
+    }
+
     updateMeters();
+}
+
+void AutoEqWindow::updateLiveGraph()
+{
+    if (graph_ == nullptr || (stage_ != Stage::Stage2 && stage_ != Stage::Stage3))
+        return;
+
+    // FFT 1/3 de oitava a ~7 Hz (a cada 3 ticks de 20 Hz), não a cada tick.
+    ++liveGraphTick_;
+
+    if ((liveGraphTick_ % 3) != 0)
+        return;
+
+    if (! engine_.updateLiveSpectrum())
+        return;
+
+    if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
+        graph->setSpectrum (engine_.liveSentDb(), engine_.liveCapturedDb());
 }
 
 void AutoEqWindow::updateMeters()
 {
+    updateLiveGraph();
+
     if (stage_ != Stage::Stage2)
         return;
 
@@ -314,14 +477,16 @@ void AutoEqWindow::updateMeters()
         xrunLabel_->setText (juce::String::fromUTF8 ("xrun: ") + (engine_.xrun() ? "SIM" : "não"),
                              juce::dontSendNotification);
 
+    const bool noiseActive = lifecycle_.isNoiseActive();
+
     // Auto-Gain terminou: libera o ajuste manual do nível e o botão "Medir".
-    // Só vale se o ruído ainda estiver ligado — Desligar/Cancelar zera
-    // autoGainRunning_ e pinkNoiseActive_, então o Timer não religa nada.
+    // Só vale se o ruído ainda estiver ligado — Desligar/Cancelar/Parar ruído
+    // deixam isNoiseActive()==false, então o Timer não religa nada.
     if (autoGainRunning_ && ! engine_.isMeasuring())
     {
         autoGainRunning_ = false;
 
-        if (pinkNoiseActive_)
+        if (noiseActive)
         {
             if (measureBtn_ != nullptr)
                 measureBtn_->setEnabled (true);
@@ -329,19 +494,19 @@ void AutoEqWindow::updateMeters()
             if (noiseLevelSlider_ != nullptr)
             {
                 noiseLevelSlider_->setEnabled (true);
-                noiseLevelSlider_->setValue (pinkNoise_.level(), juce::dontSendNotification);
+                noiseLevelSlider_->setValue (lifecycle_.noise().level(), juce::dontSendNotification);
             }
         }
     }
 
     // Sincroniza o slider com o nível corrente (Auto-Gain muda o nível), mas
-    // NUNCA quando o ruído está desligado: Desligar/Cancelar manda no ganho e
-    // o Timer não pode sobrescrever o 0 nem reabilitar o controle.
-    if (noiseLevelSlider_ != nullptr && pinkNoiseActive_ && ! autoGainRunning_
+    // NUNCA quando o ruído está desligado: Parar ruído/Desligar/Cancelar manda
+    // no ganho e o Timer não pode sobrescrever o 0 nem reabilitar o controle.
+    if (noiseLevelSlider_ != nullptr && noiseActive && ! autoGainRunning_
         && noiseLevelSlider_->isEnabled()
         && ! noiseLevelSlider_->isMouseButtonDown())
     {
-        noiseLevelSlider_->setValue (pinkNoise_.level(), juce::dontSendNotification);
+        noiseLevelSlider_->setValue (lifecycle_.noise().level(), juce::dontSendNotification);
     }
 }
 
@@ -559,12 +724,13 @@ void AutoEqWindow::showStage2()
     title->setBounds (20, 16, 600, 28);
 
     auto* noiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Ligar ruído rosa"));
-    noiseBtn->onClick = [this] { onStartPinkNoise(); };
+    noiseBtn->onClick = [this] { startPinkNoise(); };
     panel->addAndMakeVisible (noiseBtn);
     noiseBtn->setBounds (20, 60, 170, 34);
 
-    auto* stopBtn = new juce::TextButton (juce::String::fromUTF8 ("Desligar"));
-    stopBtn->onClick = [this] { onStopPinkNoise(); };
+    auto* stopBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar ruído"));
+    stopBtn->setTooltip (juce::String::fromUTF8 ("Kill-switch: zera o ruído rosa e cancela o Auto-Gain na hora."));
+    stopBtn->onClick = [this] { stopPinkNoise(); };
     panel->addAndMakeVisible (stopBtn);
     stopBtn->setBounds (200, 60, 120, 34);
 
@@ -620,17 +786,34 @@ void AutoEqWindow::showStage2()
 
     noiseLevelSlider_ = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
     noiseLevelSlider_->setRange (0.0, 1.0, 0.001);
-    noiseLevelSlider_->setValue (pinkNoise_.level());
+    noiseLevelSlider_->setValue (lifecycle_.noise().level());
     noiseLevelSlider_->setTextBoxIsEditable (false);
     noiseLevelSlider_->setEnabled (false);   // liberado após o Auto-Gain
     noiseLevelSlider_->setColour (juce::Slider::textBoxTextColourId, MixerTheme::textPrimary);
     noiseLevelSlider_->onValueChange = [safeLevel = juce::Component::SafePointer<AutoEqWindow> (this)]
     {
         if (safeLevel != nullptr && safeLevel->noiseLevelSlider_ != nullptr)
-            safeLevel->pinkNoise_.setLevel ((float) safeLevel->noiseLevelSlider_->getValue());
+            safeLevel->lifecycle_.noise().setLevel ((float) safeLevel->noiseLevelSlider_->getValue());
     };
     panel->addAndMakeVisible (noiseLevelSlider_);
     noiseLevelSlider_->setBounds (250, 196, 300, 26);
+
+    // Gráfico ao vivo: enviado (ruído rosa de referência) x captado (microfone),
+    // 1/3 de oitava via pocketfft. Atualizado pelo timer a partir dos ring
+    // buffers lock-free do Player.
+    auto* graphHint = new juce::Label();
+    graphHint->setText (juce::String::fromUTF8 (
+        "RTA 1/3 de oitava: azul = ruído rosa enviado (referência) · verde = captado pelo microfone."),
+        juce::dontSendNotification);
+    graphHint->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    graphHint->setMinimumHorizontalScale (0.8f);
+    panel->addAndMakeVisible (graphHint);
+    graphHint->setBounds (20, 232, 690, 18);
+
+    graph_ = new AutoEqGraphComponent();
+    panel->addAndMakeVisible (graph_);
+    graph_->setBounds (20, 254, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (150, getHeight() - 324));
 
     measureBtn_ = new juce::TextButton (juce::String::fromUTF8 ("Medir →"));
     measureBtn_->setEnabled (false);
@@ -692,18 +875,19 @@ void AutoEqWindow::showStage3()
 
     auto* graphHint = new juce::Label();
     graphHint->setText (juce::String::fromUTF8 (
-        "Gráfico comparativo (ruído rosa vs. captação do microfone, translúcido): "
-        "azul = alvo, verde = medido."),
+        "RTA 1/3 de oitava (pocketfft): azul = ruído rosa enviado (referência) · "
+        "verde = captado pelo microfone. Atualiza ao vivo durante a medição."),
         juce::dontSendNotification);
     graphHint->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     graphHint->setMinimumHorizontalScale (0.8f);
     panel->addAndMakeVisible (graphHint);
     graphHint->setBounds (20, 146, 690, 20);
 
-    // Gráfico comparativo translúcido (alvo vs. captação), atualizado a cada medição.
+    // Gráfico comparativo (enviado x captado), atualizado ao vivo e a cada medição.
     graph_ = new AutoEqGraphComponent();
     panel->addAndMakeVisible (graph_);
-    graph_->setBounds (20, 176, juce::jmin (700, getWidth() - 40), juce::jmin (300, getHeight() - 280));
+    graph_->setBounds (20, 174, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (150, getHeight() - 290));
 
     auto* nextBtn = new juce::TextButton (juce::String::fromUTF8 ("Avançar →"));
     nextBtn->onClick = [this] { showStage4(); };
@@ -713,6 +897,8 @@ void AutoEqWindow::showStage3()
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
+
+    startTimerHz (20);
 }
 
 //==============================================================================
@@ -745,36 +931,74 @@ void AutoEqWindow::showStage4()
     panel->addAndMakeVisible (title);
     title->setBounds (20, 16, 650, 28);
 
-    // 31 faders editáveis (correção por banda, ±15 dB).
-    const int faderH = 130;
-    const int rowY = 60;
+    const int areaX = 20;
+    const int areaW = juce::jmax (200, getWidth() - 40);
+
+    // Gráfico sobreposto Antes (captado) / Correção aplicada / Depois (estimada).
+    const int graphY = 52;
+    const int graphH = juce::jlimit (150, 250, getHeight() - 430);
+    graph_ = new AutoEqGraphComponent();
+    panel->addAndMakeVisible (graph_);
+    graph_->setBounds (areaX, graphY, areaW, graphH);
+
+    if (hasMeasurement_)
+        if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
+            graph->setCorrection (beforeErrorDb_, correctionDb_, afterErrorDb_);
+
+    // 31 faders editáveis (correção por banda, -15..+15 dB).
+    const int faderH = 120;
+    const int rowY = graphY + graphH + 12;
+    const int spacing = areaW / 31;
+    const int faderW = juce::jmax (10, juce::jmin (16, spacing - 6));
 
     for (int b = 0; b < 31; ++b)
     {
-        auto* freqLabel = new juce::Label();
-        freqLabel->setText (juce::String (kGeqFreqs[b], 0) + " Hz", juce::dontSendNotification);
-        freqLabel->setFont (MixerTheme::monoFont (9.0f, false));
-        freqLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-        panel->addAndMakeVisible (freqLabel);
-        freqLabel->setBounds (20 + b * 22, rowY + faderH + 4, 40, 16);
-
         auto* slider = new juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox);
-        slider->setRange (-15.0, 15.0, 0.5);
+        slider->setRange (-15.0, 3.0, 0.5);   // corte até -15 dB; reforço máx. +3 dB
         slider->setValue (model_.geqGain (b));
+        slider->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
         slider->setColour (juce::Slider::trackColourId, MixerTheme::focus);
+        slider->setColour (juce::Slider::thumbColourId, MixerTheme::textPrimary);
         slider->onValueChange = [this, b, slider] { model_.setGeqGain (b, slider->getValue()); };
+        slider->setTooltip (autoEqFormatBandLabel (b)
+                                + juce::String::fromUTF8 (" Hz — ")
+                                + juce::String (model_.geqGain (b), 1) + " dB");
         panel->addAndMakeVisible (slider);
-        slider->setBounds (20 + b * 22, rowY, 16, faderH);
+
+        const int centerX = areaX + (int) std::lround ((double) spacing * ((double) b + 0.5));
+        slider->setBounds (centerX - faderW / 2, rowY, faderW, faderH);
     }
 
-    // Rótulos claros das três curvas.
+    // Rótulos das 31 bandas em DUAS fileiras alternadas (zero sobreposição de
+    // largura mesmo na largura mínima de 760 px): a célula de cada fileira tem
+    // o dobro do espaçamento entre bandas.
+    const int labelsY = rowY + faderH + 4;
+    const int labelRowH = 14;
+    const auto labelRects = autoEqLayoutBandLabels (areaX, labelsY, areaW, labelRowH, 2);
+
+    for (const auto& r : labelRects)
+    {
+        auto* freqLabel = new juce::Label();
+        freqLabel->setText (r.text, juce::dontSendNotification);
+        freqLabel->setFont (MixerTheme::monoFont (9.0f, false));
+        freqLabel->setJustificationType (juce::Justification::centred);
+        freqLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        freqLabel->setInterceptsMouseClicks (false, false);
+        panel->addAndMakeVisible (freqLabel);
+        freqLabel->setBounds (r.x, r.y, r.w, r.h);
+    }
+
+    // Rótulos claros das três curvas + estado do ruído.
     auto* legend = new juce::Label();
     legend->setText (juce::String::fromUTF8 (
-        "Antes (curva medida) · Correção aplicada (31 faders abaixo) · Depois (alvo plano)"),
+        "Antes = resposta captada relativa à referência · Correção aplicada = 31 faders "
+        "(reforço máx. +3 dB / corte até -15 dB) · Depois = antes + correção (estimada)."),
         juce::dontSendNotification);
+    legend->setFont (juce::Font (10.5f));
     legend->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    legend->setMinimumHorizontalScale (0.7f);
     panel->addAndMakeVisible (legend);
-    legend->setBounds (20, rowY + faderH + 26, 690, 22);
+    legend->setBounds (areaX, labelsY + 2 * (labelRowH + 2) + 2, areaW, 18);
 
     auto* abBtn = new juce::ToggleButton (juce::String::fromUTF8 ("A/B"));
     abBtn->setClickingTogglesState (true);
@@ -810,11 +1034,21 @@ void AutoEqWindow::showStage4()
     keepBtn->setToggleState (keepCorrection_, juce::dontSendNotification);
     keepBtn->onClick = [this, keepBtn] { keepCorrection_ = keepBtn->getToggleState(); };
     panel->addAndMakeVisible (keepBtn);
-    keepBtn->setBounds (380, getHeight() - 60, 200, 28);
+    keepBtn->setBounds (380, getHeight() - 60, 190, 28);
+
+    // Kill-switch visível também na Etapa 4: para o ruído rosa na hora.
+    auto* stopNoiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar ruído"));
+    stopNoiseBtn->setTooltip (juce::String::fromUTF8 (
+        "Kill-switch: zera o ruído rosa e cancela o Auto-Gain imediatamente."));
+    stopNoiseBtn->onClick = [this] { stopPinkNoise(); };
+    panel->addAndMakeVisible (stopNoiseBtn);
+    stopNoiseBtn->setBounds (getWidth() - 140, getHeight() - 60, 120, 28);
 
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
+
+    startTimerHz (20);
 }
 
 //==============================================================================
@@ -826,41 +1060,6 @@ void AutoEqWindow::onSelectOutput (int outputIndex)
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Saída selecionada: ") + model_.output (currentOutputIndex_).name);
-}
-
-void AutoEqWindow::onStartPinkNoise()
-{
-    // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
-    if (autoGainRunning_)
-        cancelAutoGain();
-
-    pinkNoise_.setLevel (0.25f);
-    pinkNoise_.start (0.4);   // habilita + fade-in de 0,4 s
-    pinkNoiseActive_ = true;
-
-    if (onPinkNoiseAttached)
-    {
-        onPinkNoiseAttached (pinkNoise_);
-        noiseAttached_ = true;
-    }
-
-    if (noiseLevelSlider_ != nullptr)
-        noiseLevelSlider_->setValue (0.25, juce::dontSendNotification);
-
-    if (levelLabel_ != nullptr)
-        levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído: ligado (fade-in 0,4 s)"),
-                              juce::dontSendNotification);
-
-    if (onStatus)
-        onStatus (juce::String::fromUTF8 ("Ruído rosa ligado (fade-in 0,4 s)."));
-}
-
-void AutoEqWindow::onStopPinkNoise()
-{
-    // Para o Auto-Gain (se ativo), desliga o PinkNoise com fade-out de 30 ms
-    // (determinístico por amostra) e atualiza slider/label. O Timer continua
-    // rodando para os medidores, mas não religa nem sobrescreve o ganho.
-    stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Ruído rosa desligado (fade-out 30 ms)."));
 }
 
 void AutoEqWindow::onAutoGain()
@@ -935,10 +1134,18 @@ void AutoEqWindow::applyMeasurement (const AutoEqEngine::Measurement& m, int out
     for (int b = 0; b < 31; ++b)
         model_.setGeqGain (b, m.correctionDb[(size_t) b]);
 
-    // Atualiza o gráfico comparativo (alvo translúcido vs. captação translúcida).
+    // Guarda as curvas da Etapa 4 (Antes / Correção aplicada / Depois) e
+    // atualiza o gráfico ao vivo (enviado x captado) da Etapa 3, se visível.
+    hasMeasurement_ = true;
+    sentDb_ = m.sentDb;
+    capturedDb_ = m.capturedDb;
+    beforeErrorDb_ = m.beforeErrorDb;
+    correctionDb_ = m.correctionDb;
+    afterErrorDb_ = m.afterErrorDb;
+
     if (graph_ != nullptr)
         if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
-            graph->setCurves (m.targetDb, m.measuredDb);
+            graph->setSpectrum (m.sentDb, m.capturedDb);
 
     fallbackConfirmed_ = false;
     ++currentOutputIndex_;

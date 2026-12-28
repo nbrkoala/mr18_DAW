@@ -4,6 +4,7 @@
 #include "AutoEqModel.h"
 #include "PinkNoise.h"
 #include "AutoEqEngine.h"
+#include "AutoEqLifecycle.h"
 
 #include <iostream>
 #include <cmath>
@@ -436,12 +437,12 @@ static void testEngine()
     check (m.outputName == "Main LR", "medição nome = Main LR");
     check (m.busIndex == -1, "medição busIndex = -1");
 
-    // Correção limitada a ±15 dB.
+    // Correção limitada: cortes até -15 dB, reforços até +3 dB.
     bool withinLimit = true;
     for (int b = 0; b < 31; ++b)
-        if (m.correctionDb[(size_t) b] < -15.0f || m.correctionDb[(size_t) b] > 15.0f)
+        if (m.correctionDb[(size_t) b] < -15.0f || m.correctionDb[(size_t) b] > 3.0f)
             withinLimit = false;
-    check (withinLimit, "correção limitada a ±15 dB");
+    check (withinLimit, "correção limitada a [-15, +3] dB");
 
     // Medição de saída inválida.
     auto mBad = engine.measureOutput (99, 0.001);
@@ -556,6 +557,297 @@ static void testMixSnapshotRestore()
 }
 
 // ============================================================================
+// Teste 12: ciclo de vida real (AutoEqLifecycle é o mesmo caminho usado por
+// AutoEqWindow): Etapa 2 (ruído ligado) → Etapa 4 → Parar ruído (kill-switch)
+// → closeButtonPressed()/close() deixa estado limpo, janela fechada e canal
+// RTA fora da reativação de mix/on.
+// ============================================================================
+static void testLifecycleStage2ToStage4StopAndClose()
+{
+    AutoEqLifecycle lc;
+    int attachCalls = 0, detachCalls = 0, restoreCalls = 0;
+    PinkNoiseGenerator* attachedNoise = nullptr;
+
+    lc.onAttach = [&] (PinkNoiseGenerator& n) { ++attachCalls; attachedNoise = &n; };
+    lc.onDetach = [&] { ++detachCalls; attachedNoise = nullptr; };
+    lc.onRestore = [&] { ++restoreCalls; };
+
+    // Snapshot do mix/on: tudo ligado antes de preparar; canal RTA = 16.
+    std::array<bool, kNumChannels> mixOn;
+    mixOn.fill (true);
+    lc.setMixSnapshot (autoEqCaptureMixOn (mixOn, 16));
+
+    lc.open();
+    check (lc.isWindowOpen(), "lifecycle: open() deixa a janela aberta");
+    check (! lc.isNoiseActive(), "lifecycle: abre com ruído inativo");
+    check (! lc.isShutdownDone(), "lifecycle: open() limpa shutdown");
+    check (lc.stage() == AutoEqLifecycleStage::Stage1, "lifecycle: abre na Etapa 1");
+
+    // Etapa 2: liga o ruído rosa (fade-in zero no teste) e anexa ao Player.
+    lc.advanceTo (AutoEqLifecycleStage::Stage2);
+    lc.startNoise (0.25f, 0.0);
+    check (lc.isNoiseActive(), "Etapa 2: ruído ativo após start");
+    check (lc.isNoiseAttached(), "Etapa 2: ruído anexado ao Player");
+    check (attachCalls == 1, "Etapa 2: callback de attach chamado 1 vez");
+    check (attachedNoise == &lc.noise(), "Etapa 2: Player recebe o gerador do lifecycle");
+
+    float peak = 0.0f;
+    for (int i = 0; i < 512; ++i)
+        peak = std::max (peak, std::abs (lc.noise().nextSample()));
+    check (peak > 0.0f, "Etapa 2: gerador produz sinal não nulo");
+
+    // Etapa 4: botão "Parar ruído" (kill-switch imediato, sem fade).
+    lc.advanceTo (AutoEqLifecycleStage::Stage4);
+    check (lc.stage() == AutoEqLifecycleStage::Stage4, "Etapa 4 alcançada");
+    lc.stopNoise();   // mesmo caminho de AutoEqWindow::stopPinkNoise()
+    check (! lc.isNoiseActive(), "Parar ruído: isNoiseActive() == false");
+    check (! lc.noise().isActive(), "Parar ruído: gerador inativo");
+    check (! lc.noise().isEnabled() && ! lc.noise().isFading(), "Parar ruído: sem fade pendente");
+    check (lc.noise().currentGain() == 0.0f, "Parar ruído: ganho zerado imediatamente");
+    check (lc.noise().level() == 0.0f, "Parar ruído: nível zerado");
+    check (lc.noise().nextSample() == 0.0f, "Parar ruído: silêncio no mesmo bloco");
+    check (detachCalls == 1, "Parar ruído: desanexa o Player");
+
+    // Não religa sozinho (Timer/Auto-Gain não podem reativar), mesmo com nível alto.
+    lc.noise().setLevel (0.9f);
+    bool stayedZero = true;
+    for (int i = 0; i < 20000; ++i)
+        if (lc.noise().nextSample() != 0.0f)
+            stayedZero = false;
+    check (stayedZero, "Parar ruído: não reativa sozinho depois");
+    check (lc.noise().currentGain() == 0.0f, "Parar ruído: ganho permanece 0");
+
+    // Re-liga e fecha pela janela (closeButtonPressed → close()).
+    lc.startNoise (0.25f, 0.0);
+    check (lc.isNoiseActive() && lc.isNoiseAttached(), "re-ligou o ruído antes de fechar");
+    check (attachCalls == 2 && detachCalls == 1, "re-attach contabilizado");
+
+    const bool closedNow = lc.close();
+    check (closedNow, "close() executa o shutdown agora");
+    check (! lc.isNoiseActive(), "fechou: isNoiseActive() == false");
+    check (lc.isClosedOrDestroyed(), "fechou: janela fechada/destruída");
+    check (! lc.isNoiseAttached(), "fechou: Player desanexado");
+    check (lc.isShutdownDone(), "fechou: shutdown marcado como concluído");
+    check (detachCalls == 2, "fechou: detach do Player no close");
+    check (restoreCalls == 1, "fechou: restore seguro chamado exatamente 1 vez");
+    check (lc.noise().nextSample() == 0.0f, "fechou: ruído em silêncio");
+    check (! lc.noise().isActive() && lc.noise().currentGain() == 0.0f, "fechou: gerador zerado");
+
+    // Restore seguro: canais físicos voltam, EXCETO o canal RTA (16).
+    const auto restored = lc.restoredMixOn();
+    bool rtaStaysMuted = ! restored[(size_t) 16];
+    bool physicalOn = true;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+        if (ch != 16 && ! restored[(size_t) ch])
+            physicalOn = false;
+    check (rtaStaysMuted, "fechou: canal RTA excluído da reativação de mix/on");
+    check (physicalOn, "fechou: canais físicos reativados no restore");
+
+    // Idempotência: close() repetido (destrutor/closeInstance) não restaura de novo.
+    check (! lc.close(), "close() repetido não executa de novo");
+    check (restoreCalls == 1, "restore não repete no close idempotente");
+    check (lc.isClosedOrDestroyed() && ! lc.isNoiseActive(), "estado segue limpo após close repetido");
+
+    // Reabrir deixa estado novo e limpo.
+    lc.open();
+    check (lc.isWindowOpen() && ! lc.isShutdownDone() && ! lc.isNoiseActive(),
+           "reabrir: janela aberta, sem shutdown pendente e ruído desligado");
+}
+
+// ============================================================================
+// Teste 13: análise espectral 1/3 de oitava com sinal real (enviado x captado)
+// via pocketfft + clamp de reforço em +3 dB (corte até -15 dB).
+// ============================================================================
+static void testThirdOctaveBandsAndClamp()
+{
+    // Senoide de 1 kHz, amplitude 0.5 → 10log10(0.5²/2) ≈ -9.03 dBFS.
+    constexpr int N = 4096;
+    std::vector<float> sine ((size_t) N);
+
+    for (int i = 0; i < N; ++i)
+        sine[(size_t) i] = 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0
+                                                    * (double) i / 48000.0);
+
+    const auto bands = AutoEqEngine::computeThirdOctaveBands (sine.data(), N, 48000.0);
+
+    int maxBand = 0;
+    for (int b = 1; b < 31; ++b)
+        if (bands[(size_t) b] > bands[(size_t) maxBand])
+            maxBand = b;
+
+    // kGeqFreqs[17] = 1000 Hz.
+    check (maxBand == 17, "1 kHz cai na banda 17 (1 kHz)");
+    check (bands[(size_t) 17] > -12.0f && bands[(size_t) 17] < -6.0f,
+           "senoide 1 kHz A=0.5 → ~-9 dBFS na banda 1 kHz");
+    check (bands[(size_t) 0] < -60.0f, "banda distante (20 Hz) fica no piso para senoide 1 kHz");
+    check (bands[(size_t) 30] < -60.0f, "banda distante (20 kHz) fica no piso para senoide 1 kHz");
+
+    // Ruído rosa real: várias bandas com energia não nula (não é tudo piso).
+    PinkNoiseGenerator pink;
+    pink.setLevel (0.5f);
+    pink.setEnabled (true, 0.0);
+    std::vector<float> pinkSamples ((size_t) N);
+
+    for (int i = 0; i < N; ++i)
+        pinkSamples[(size_t) i] = pink.nextSample();
+
+    const auto pinkBands = AutoEqEngine::computeThirdOctaveBands (pinkSamples.data(), N, 48000.0);
+
+    int liveBands = 0;
+    float pinkMax = -200.0f;
+    for (int b = 0; b < 31; ++b)
+    {
+        if (pinkBands[(size_t) b] > -90.0f)
+            ++liveBands;
+        pinkMax = std::max (pinkMax, pinkBands[(size_t) b]);
+    }
+
+    check (liveBands >= 10, "ruído rosa real acende várias bandas 1/3 de oitava");
+    check (pinkMax > -60.0f, "ruído rosa real tem nível não nulo nas bandas");
+
+    // Silêncio absoluto: todas as bandas no piso.
+    std::vector<float> silence ((size_t) N, 0.0f);
+    const auto silentBands = AutoEqEngine::computeThirdOctaveBands (silence.data(), N, 48000.0);
+    bool allFloor = true;
+    for (int b = 0; b < 31; ++b)
+        if (silentBands[(size_t) b] > kAutoEqFloorDb + 0.01f)
+            allFloor = false;
+    check (allFloor, "silêncio → todas as bandas no piso");
+
+    // Clamp de correção: referência plana; captado com dip profundo em uma
+    // banda e pico grande em outra (média zero) → +3 dB máx e -15 dB mín.
+    std::array<float, 31> sentFlat {};
+    std::array<float, 31> captured {};
+    sentFlat.fill (-20.0f);
+    captured.fill (-20.0f);
+    captured[0] = -60.0f;    // dip profundo → pede reforço > +3 dB
+    captured[30] = 20.0f;    // pico grande → pede corte > 15 dB
+
+    const auto corr = autoEqComputeCorrection (sentFlat, captured);
+    check (corr.hasSent && corr.hasCaptured, "curva: enviado e captado detectados");
+    check (near (corr.correctionDb[0], +3.0, 0.01), "reforço saturado no clamp de +3 dB");
+    check (near (corr.correctionDb[30], -15.0, 0.01), "corte saturado no clamp de -15 dB");
+
+    bool within = true;
+    for (int b = 0; b < 31; ++b)
+    {
+        if (corr.correctionDb[(size_t) b] > 3.0f + 0.001f
+            || corr.correctionDb[(size_t) b] < -15.0f - 0.001f)
+            within = false;
+
+        // Depois = Antes + correção (limite de segurança ±60 dB).
+        const float expectedAfter = juce::jlimit (-60.0f, 60.0f,
+                                                  corr.beforeErrorDb[(size_t) b] + corr.correctionDb[(size_t) b]);
+        if (! near (corr.afterErrorDb[(size_t) b], expectedAfter, 0.01))
+            within = false;
+
+        if (corr.afterDb[(size_t) b] < kAutoEqFloorDb - 0.01f)
+            within = false;
+    }
+    check (within, "todas as bandas dentro de [-15, +3] e Depois = Antes + correção");
+
+    // Banda sem nenhum sinal captado (piso) pede reforço máximo (+3 dB).
+    std::array<float, 31> capturedFloor {};
+    for (int b = 0; b < 31; ++b)
+        capturedFloor[(size_t) b] = (b == 17) ? -20.0f : kAutoEqFloorDb;
+    const auto corrFloor = autoEqComputeCorrection (sentFlat, capturedFloor);
+    bool boostClamped = true;
+    for (int b = 0; b < 31; ++b)
+        if (b != 17 && ! near (corrFloor.correctionDb[(size_t) b], +3.0, 0.01))
+            boostClamped = false;
+    check (boostClamped, "bandas no piso (sem captação) saturam em +3 dB, nunca mais");
+
+    // Engine ao vivo: bloco de referência (enviado) + bloco captado reais.
+    AutoEqModel model;
+    PinkNoiseGenerator noise;
+    AutoEqEngine engine (model, noise);
+    engine.analyzeBlock (sine.data(), N, 48000.0);
+    engine.analyzeReferenceBlock (pinkSamples.data(), N, 48000.0);
+    check (engine.hasLiveCaptured() && engine.hasLiveSent(), "engine: blocos ao vivo preenchidos");
+    check (engine.updateLiveSpectrum(), "engine: updateLiveSpectrum() analisou os blocos");
+    check (engine.liveSentDb()[(size_t) 10] > -90.0f, "engine: curva enviado (rosa) não nula");
+    check (engine.liveCapturedDb()[(size_t) 17] > -30.0f, "engine: curva captado (1 kHz) não nula");
+
+    auto m = engine.measureOutput (0, 0.001);
+    check (m.ok && m.hasSent && m.hasCaptured, "measureOutput: medição com enviado e captado reais");
+    check (m.sentDb[(size_t) 10] > -90.0f, "measureOutput: sentDb preenchido (ruído rosa enviado)");
+    check (m.capturedDb[(size_t) 17] > -30.0f, "measureOutput: capturedDb preenchido (microfone)");
+    check (m.targetDb[(size_t) 10] == m.sentDb[(size_t) 10], "measureOutput: alvo = referência enviada");
+    bool boostOk = true;
+    for (int b = 0; b < 31; ++b)
+        if (m.correctionDb[(size_t) b] > 3.0f + 0.001f || m.correctionDb[(size_t) b] < -15.0f - 0.001f)
+            boostOk = false;
+    check (boostOk, "measureOutput: correção respeita clamp [-15, +3] dB");
+}
+
+// ============================================================================
+// Teste 14: rótulos das 31 bandas — formatação e layout sem colisão.
+// ============================================================================
+static void testBandLabelsNoCollision()
+{
+    // 31 rótulos não vazios e únicos (sem repetição).
+    std::vector<juce::String> labels;
+    bool allNonEmpty = true;
+
+    for (int b = 0; b < 31; ++b)
+    {
+        const auto l = autoEqFormatBandLabel (b);
+        if (l.isEmpty())
+            allNonEmpty = false;
+        labels.push_back (l);
+    }
+    check (allNonEmpty, "31 rótulos de banda não vazios");
+    check (autoEqFormatBandLabel (-1).isEmpty() && autoEqFormatBandLabel (31).isEmpty(),
+           "rótulo fora de 0..30 é vazio");
+
+    bool unique = true;
+    for (int i = 0; i < 31; ++i)
+        for (int j = i + 1; j < 31; ++j)
+            if (labels[(size_t) i] == labels[(size_t) j])
+                unique = false;
+    check (unique, "31 rótulos de banda únicos");
+
+    // Largura mínima da janela (760) menos margens (40) = 720 px; e largura máxima.
+    for (int areaW : { 720, 1000, 1360 })
+    {
+        const int areaX = 20;
+        const auto rects = autoEqLayoutBandLabels (areaX, 300, areaW, 14, 2);
+        check ((int) rects.size() == 31, "layout produz 31 rótulos");
+
+        bool inside = true, fits = true, noOverlap = true;
+
+        for (const auto& r : rects)
+        {
+            if (r.x < areaX || r.x + r.w > areaX + areaW || r.y < 300)
+                inside = false;
+            if (r.w < autoEqLabelEstimatedWidth (r.text))
+                fits = false;
+        }
+
+        // Mesma fileira: ordenado por banda, vizinhos não se sobrepõem.
+        for (int row = 0; row < 2; ++row)
+        {
+            int prevRight = -1e9;
+            for (const auto& r : rects)
+            {
+                if (r.row != row)
+                    continue;
+                if (r.x < prevRight)
+                    noOverlap = false;
+                prevRight = r.x + r.w;
+            }
+        }
+
+        // Fileiras distintas não compartilham a mesma faixa vertical.
+        const int topRowBottom = rects[0].y + rects[0].h;
+        check (topRowBottom <= rects[1].y, "fileiras de rótulos não se sobrepõem verticalmente");
+        check (inside, "rótulos dentro da área da janela");
+        check (fits, "largura do rótulo comporta o texto estimado");
+        check (noOverlap, "rótulos da mesma fileira sem colisão de largura");
+    }
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -572,6 +864,9 @@ static int runTests()
     testModeStoreSync();
     testManualFallback();
     testMixSnapshotRestore();
+    testLifecycleStage2ToStage4StopAndClose();
+    testThirdOctaveBandsAndClamp();
+    testBandLabelsNoCollision();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

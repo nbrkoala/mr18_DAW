@@ -2958,6 +2958,12 @@ public:
     // Fecha sempre pela UI: pergunta Salvar / Não salvar / Cancelar quando há alterações.
     void requestQuit()
     {
+        // Fechamento seguro e não-bloqueante do AutoEQ (se aberto): para o
+        // Timer, panicStop atômico no ruído rosa, restore do snapshot (canal
+        // RTA fora de mix/on) e destruição assíncrona. Não cria a janela se
+        // ela não existir; o ruído nunca continua soando durante o diálogo.
+        AutoEqWindow::requestCloseInstance();
+
         if (quitRequested)
             return;
 
@@ -4701,6 +4707,19 @@ private:
                 return 0;
 
             safe->player.copyRtaSamples (safe->autoEqRtaChannel, dest, n);
+            return n;
+        };
+
+        // Referência do ruído rosa efetivamente ENVIADO (ring lock-free do
+        // Player, escrito na audio thread por injectPinkNoise). Compara o
+        // sinal enviado com o captado pelo microfone no gráfico RTA.
+        win->onFetchReferenceSamples = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                       (float* dest, int n) -> int
+        {
+            if (safe == nullptr || dest == nullptr || n <= 0)
+                return 0;
+
+            safe->player.copyPinkNoiseReferenceSamples (dest, n);
             return n;
         };
 
