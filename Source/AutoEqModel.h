@@ -63,6 +63,66 @@ AutoEqModeStore& autoEqModeStore();
 juce::String autoEqGroupLabel (AutoEqOutput::Group g);
 
 // ============================================================================
+// Rótulos e navegação da janela (fonte única testável sem GUI).
+// ============================================================================
+inline juce::String autoEqTypeLabel()          { return juce::String::fromUTF8 ("Tipo:"); }
+inline juce::String autoEqInputLabel()         { return juce::String::fromUTF8 ("Input (microfone)"); }
+inline juce::String autoEqBackButtonLabel()    { return juce::String::fromUTF8 ("Voltar"); }
+inline juce::String autoEqResultOkLabel()      { return juce::String::fromUTF8 ("OK"); }
+inline juce::String autoEqResultReMeasureLabel() { return juce::String::fromUTF8 ("Refazer medição"); }
+
+inline juce::StringArray autoEqResultActionLabels()
+{
+    return { autoEqResultOkLabel(), autoEqResultReMeasureLabel(), autoEqBackButtonLabel() };
+}
+
+// Etapa anterior do botão Voltar: 1 = início (sem Voltar), 2 -> 1, 3 -> 2, 4 -> 3.
+inline int autoEqBackStageTarget (int stage)
+{
+    if (stage <= 1) return 0;
+    if (stage >= 4) return 3;
+    return stage - 1;
+}
+
+// Botão explícito da Etapa 3: mede SOMENTE a saída já selecionada na Etapa 1.
+inline juce::String autoEqMeasureSelectedButtonLabel (const juce::String& outputName)
+{
+    return juce::String::fromUTF8 ("Medir saída selecionada: ") + outputName;
+}
+
+// Combo "Tipo:" da Etapa 1: itens Sub(0)..FullRange(4); Full Range é o padrão
+// na abertura e no reset.
+inline int autoEqTypeComboIndex (AutoEqOutput::Group g)
+{
+    return juce::jlimit (0, 4, (int) g);
+}
+
+inline AutoEqOutput::Group autoEqGroupForTypeComboIndex (int index)
+{
+    return (AutoEqOutput::Group) juce::jlimit (0, 4, index);
+}
+
+// Portão de validação de EQ: avaliado SOMENTE no clique do botão de medir a
+// saída selecionada (nunca antes, nem em "Medir próxima saída").
+//  - Ready: modo do EQ da saída alvo == modo escolhido na Etapa 1 → mede direto.
+//  - ModeDiverged: divergente → diálogo manual para alterar novamente.
+//  - InvalidOutput: índice fora da faixa.
+enum class AutoEqMeasureGate { Ready, ModeDiverged, InvalidOutput };
+
+inline AutoEqMeasureGate autoEqEvaluateMeasureGate (int outputIndex, int numOutputs,
+                                                     AutoEqMode chosenMode,
+                                                     AutoEqMode outputMode)
+{
+    if (outputIndex < 0 || outputIndex >= numOutputs)
+        return AutoEqMeasureGate::InvalidOutput;
+
+    if (outputMode != chosenMode)
+        return AutoEqMeasureGate::ModeDiverged;
+
+    return AutoEqMeasureGate::Ready;
+}
+
+// ============================================================================
 // Menu da aplicação (macOS): itens extras registrados pelo app, na ordem.
 // O JUCE entrega esses itens abaixo de "Configurações" e acima de "Services"
 // (createStandardAppMenu: extras → separador → Services → Hide/Quit).
@@ -144,6 +204,31 @@ inline bool autoEqRtaChannelHasPreamp (int rtaChannel)
 inline bool autoEqRestoreSendsParam (int paramId)
 {
     return paramId >= 0 && paramId < kNumParams && paramId != (int) pPhantom;
+}
+
+// ============================================================================
+// Ganho do canal de medição (Input (microfone)) — controle MANUAL separado do
+// nível do ruído rosa. Endereço OSC auditado: paramAddress(ch, pGain) =
+// "/headamp/NN/gain" (Conv::Lin, -12..+60 dB), apenas canais físicos 1..16.
+// O Auto-Gain atua exclusivamente neste ganho (nunca no nível do ruído rosa).
+// ============================================================================
+inline bool autoEqMeasurementGainAvailable (int rtaChannel)
+{
+    return autoEqRtaChannelHasPreamp (rtaChannel);
+}
+
+inline double autoEqMeasurementGainMinDb() { return paramDef (pGain).lo; }
+inline double autoEqMeasurementGainMaxDb() { return paramDef (pGain).hi; }
+
+inline double autoEqClampMeasurementGainDb (double gainDb)
+{
+    return juce::jlimit (paramDef (pGain).lo, paramDef (pGain).hi, gainDb);
+}
+
+// Nível do ruído rosa é independente do Auto-Gain (0..1).
+inline float autoEqClampNoiseLevel (double level)
+{
+    return (float) juce::jlimit (0.0, 1.0, level);
 }
 
 struct AutoEqPhantomPlan
@@ -347,6 +432,10 @@ public:
     // ---------- Snapshot / restore ----------
     AutoEqEqSnapshot snapshotEq (int outputIndex) const;
     void restoreEq (int outputIndex, const AutoEqEqSnapshot& snap);
+
+    // Reset padrão (abertura/reset): todas as saídas voltam a Full Range, HPF/
+    // LPF desligados e 31 bandas GEQ zeradas. Mantém canal RTA e modo.
+    void reset();
 
 private:
     juce::Array<AutoEqOutput> outputs_;

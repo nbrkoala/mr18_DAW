@@ -7,10 +7,13 @@ namespace
     // Gráfico do AutoEQ:
     //  - Spectrum (Etapas 2/3): enviado (ruído rosa de referência) x captado
     //    pelo microfone, em dBFS (-90..0), 1/3 de oitava, eixo X log 20..20k;
-    //  - Correction (Etapa 4): Antes (erro relativo captado x referência),
-    //    Correção aplicada e Depois (estimada) em dB (-18..+18, zero no centro).
-    // Cores opacas e traços grossos para legibilidade; sem alocação no paint
-    // além dos paths.
+    //  - Correction (Etapa 4 / resultado): Antes (erro relativo captado x
+    //    referência), Correção aplicada e Depois (estimada) em dB (-18..+18).
+    //
+    // Fluidez: os juce::Path das curvas são recalculados FORA do paint() (em
+    // setSpectrum/setCorrection/resized) com double buffering (grava no buffer
+    // de trás e troca o front); paint() só desenha grade, eixos e strokes dos
+    // paths já prontos — sem alocar paths a cada repaint.
     class AutoEqGraphComponent : public juce::Component
     {
     public:
@@ -23,6 +26,7 @@ namespace
             b_ = captured;
             c_.fill (0.0f);
             hasData_ = true;
+            rebuildPaths();
             repaint();
         }
 
@@ -35,8 +39,11 @@ namespace
             b_ = correction;
             c_ = afterError;
             hasData_ = true;
+            rebuildPaths();
             repaint();
         }
+
+        void resized() override { rebuildPaths(); }
 
         void paint (juce::Graphics& g) override
         {
@@ -98,18 +105,21 @@ namespace
                             juce::Justification::right);
             }
 
+            // Paths pré-calculados (double buffer): paint só faz stroke.
+            const auto& paths = buffers_[(size_t) front_];
+
             if (mode_ == Mode::Spectrum)
             {
-                drawCurve (g, a_, juce::Colour (0xff38BDF8), 2.4f, left, right, top, bottom, minDb, maxDb);
-                drawCurve (g, b_, juce::Colour (0xff4ADE80), 2.4f, left, right, top, bottom, minDb, maxDb);
-                drawLegend (g, juce::Colour (0xff38BDF8), juce::String::fromUTF8 ("Enviado (ruído rosa)"));
+                stroke (g, paths.a, juce::Colour (0xff38BDF8), 2.4f);
+                stroke (g, paths.b, juce::Colour (0xff4ADE80), 2.4f);
+                drawLegend (g, juce::Colour (0xff38BDF8), juce::String::fromUTF8 ("Enviado (ruído rosa)"), 10);
                 drawLegend (g, juce::Colour (0xff4ADE80), juce::String::fromUTF8 ("Captado (microfone)"), 190);
             }
             else
             {
-                drawCurve (g, a_, juce::Colour (0xffF87171), 2.2f, left, right, top, bottom, minDb, maxDb);
-                drawCurve (g, b_, juce::Colour (0xff60A5FA), 2.4f, left, right, top, bottom, minDb, maxDb);
-                drawCurve (g, c_, juce::Colour (0xff4ADE80), 2.2f, left, right, top, bottom, minDb, maxDb);
+                stroke (g, paths.a, juce::Colour (0xffF87171), 2.2f);
+                stroke (g, paths.b, juce::Colour (0xff60A5FA), 2.4f);
+                stroke (g, paths.c, juce::Colour (0xff4ADE80), 2.2f);
                 drawLegend (g, juce::Colour (0xffF87171), juce::String::fromUTF8 ("Antes"), 56);
                 drawLegend (g, juce::Colour (0xff60A5FA), juce::String::fromUTF8 ("Correção aplicada"), 130);
                 drawLegend (g, juce::Colour (0xff4ADE80), juce::String::fromUTF8 ("Depois (estimada)"), 290);
@@ -117,6 +127,11 @@ namespace
         }
 
     private:
+        struct PathBuffers
+        {
+            juce::Path a, b, c;
+        };
+
         float xFor (double hz, float left, float right) const
         {
             const double lo = std::log10 (20.0), hi = std::log10 (20000.0);
@@ -130,10 +145,9 @@ namespace
             return bottom - t * (bottom - top);
         }
 
-        void drawCurve (juce::Graphics& g, const std::array<float, 31>& values,
-                        juce::Colour colour, float thickness,
-                        float left, float right, float top, float bottom,
-                        float minDb, float maxDb) const
+        juce::Path buildCurvePath (const std::array<float, 31>& values,
+                                   float left, float right, float top, float bottom,
+                                   float minDb, float maxDb) const
         {
             juce::Path path;
             bool first = true;
@@ -148,11 +162,47 @@ namespace
                 else       { path.lineTo (pt); }
             }
 
+            return path;
+        }
+
+        // Calcula os paths no buffer de trás e troca o front (double buffer).
+        void rebuildPaths()
+        {
+            const int back = 1 - front_;
+            auto& dst = buffers_[(size_t) back];
+            dst.a.clear();
+            dst.b.clear();
+            dst.c.clear();
+
+            if (hasData_ && getWidth() > 80 && getHeight() > 70)
+            {
+                const float left = 46.0f, right = (float) getWidth() - 12.0f;
+                const float top = 30.0f, bottom = (float) getHeight() - 22.0f;
+                const float minDb = (mode_ == Mode::Spectrum) ? -90.0f : -18.0f;
+                const float maxDb = (mode_ == Mode::Spectrum) ? 0.0f : 18.0f;
+
+                dst.a = buildCurvePath (a_, left, right, top, bottom, minDb, maxDb);
+                dst.b = buildCurvePath (b_, left, right, top, bottom, minDb, maxDb);
+
+                if (mode_ == Mode::Correction)
+                    dst.c = buildCurvePath (c_, left, right, top, bottom, minDb, maxDb);
+            }
+
+            front_ = back;
+        }
+
+        void stroke (juce::Graphics& g, const juce::Path& path,
+                     juce::Colour colour, float thickness) const
+        {
+            if (path.isEmpty())
+                return;
+
             g.setColour (colour);
             g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved));
         }
 
-        void drawLegend (juce::Graphics& g, juce::Colour colour, const juce::String& text, int x = 10) const
+        void drawLegend (juce::Graphics& g, juce::Colour colour,
+                         const juce::String& text, int x) const
         {
             g.setColour (colour);
             g.fillRoundedRectangle ((float) x, 8.0f, 12.0f, 4.0f, 2.0f);
@@ -164,7 +214,20 @@ namespace
         Mode mode_ = Mode::Spectrum;
         std::array<float, 31> a_ {}, b_ {}, c_ {};
         bool hasData_ = false;
+        PathBuffers buffers_[2];
+        int front_ = 0;
     };
+
+    juce::String autoEqModeName (AutoEqMode m)
+    {
+        switch (m)
+        {
+            case AutoEqMode::PEQ: return "PEQ";
+            case AutoEqMode::TEQ: return "TEQ";
+            case AutoEqMode::GEQ:
+            default:              return "GEQ";
+        }
+    }
 }
 
 AutoEqWindow* AutoEqWindow::instance_ = nullptr;
@@ -260,10 +323,12 @@ AutoEqWindow::~AutoEqWindow()
 
 void AutoEqWindow::closeButtonPressed()
 {
-    // Nunca bloqueia a UI (nada de sleep): para o timer e o Auto-Gain, faz
-    // panicStop atômico no ruído rosa, solta o Player, restaura o snapshot
-    // (canal RTA excluído da reativação de mix/on, permanece mutado) e agenda
-    // a destruição garantida na próxima volta da message loop.
+    // Nunca bloqueia a UI (nada de sleep): para TODOS os timers da janela,
+    // cancela o Auto-Gain (join de fatias de 5 ms), executa panicStop atômico
+    // INCONDICIONAL no ruído rosa (zera ganho/nível e desanexa o Player sem
+    // esperar fade-out), restaura o snapshot (canal de medição EXCLUÍDO da
+    // reativação de mix/on, permanece mutado) e agenda a destruição garantida
+    // na próxima volta da message loop via MessageManager::callAsync.
     safeShutdown();
     setVisible (false);
 
@@ -282,14 +347,17 @@ void AutoEqWindow::requestShutdown()
 
 void AutoEqWindow::reopen()
 {
-    // Estado limpo: volta à Etapa 1 (o modelo preserva saídas/modo escolhidos).
+    // Estado limpo: volta à Etapa 1 (Full Range padrão na abertura/reset).
     stopTimer();
     engine_.stop();
     lifecycle_.open();
     autoGainRunning_ = false;
     currentOutputIndex_ = 0;
-    fallbackConfirmed_ = false;
+    stage3ShowingResult_ = false;
+    lastMeasuredOutputIndex_ = -1;
     hasMeasurement_ = false;
+    lastAutoGainAppliedDb_ = -999.0;
+    model_.reset();
     showStage1();
     setVisible (true);
 }
@@ -306,12 +374,15 @@ void AutoEqWindow::cancelAutoGain()
 
 void AutoEqWindow::applyNoiseStoppedUi()
 {
-    // Reflete o desligamento no slider/label e não deixa o Timer religar nem
-    // sobrescrever o ganho (updateMeters só sincroniza com ruído ativo).
+    // Reflete o desligamento no slider/label. O slider de nível do ruído
+    // CONTINUA habilitado (controle manual livre, sem depender do Auto-Gain);
+    // o Timer não religa nada nem sobrescreve o nível enquanto estiver parado.
     if (noiseLevelSlider_ != nullptr)
     {
-        noiseLevelSlider_->setValue (0.0, juce::dontSendNotification);
-        noiseLevelSlider_->setEnabled (false);
+        // Mostra o setpoint manual (o que será usado ao religar), não 0:
+        // o controle de nível do ruído é independente do Auto-Gain.
+        noiseLevelSlider_->setValue ((double) manualNoiseLevel_, juce::dontSendNotification);
+        noiseLevelSlider_->setEnabled (true);
     }
 
     if (levelLabel_ != nullptr)
@@ -335,8 +406,10 @@ void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
 
 void AutoEqWindow::panicStopPinkNoise()
 {
-    cancelAutoGain();
+    // Silêncio atômico primeiro (zera ganho e desliga a injeção na callback de
+    // áudio sem esperar fade); depois cancela o Auto-Gain e sincroniza a UI.
     lifecycle_.panicStopPinkNoise();
+    cancelAutoGain();
     applyNoiseStoppedUi();
 }
 
@@ -414,18 +487,163 @@ void AutoEqWindow::handlePhantomToggle (bool on)
         onStatus (phantomStatus_);
 }
 
+//==============================================================================
+// Ganho manual do Input (microfone) e nível do ruído rosa (separados).
+//==============================================================================
+double AutoEqWindow::measurementGainForChannel (int ch) const
+{
+    if (! autoEqMeasurementGainAvailable (ch))
+        return 0.0;
+
+    if (onGetMeasurementGain)
+        return autoEqClampMeasurementGainDb (onGetMeasurementGain (ch));
+
+    return autoEqClampMeasurementGainDb (measurementGainDb_);
+}
+
+bool AutoEqWindow::applyMeasurementGainDb (double gainDb)
+{
+    const int ch = model_.rtaChannel();
+
+    if (! autoEqMeasurementGainAvailable (ch))
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "Ganho do Input indisponível: Aux estéreo não tem pré-amplificador."));
+        return false;
+    }
+
+    const double clamped = autoEqClampMeasurementGainDb (gainDb);
+    bool ok = true;
+
+    if (onSetMeasurementGain)
+        ok = onSetMeasurementGain (ch, clamped);
+
+    if (! ok)
+        return false;
+
+    measurementGainDb_ = clamped;
+
+    if (inputGainSlider_ != nullptr && ! inputGainSlider_->isMouseButtonDown()
+        && std::abs (inputGainSlider_->getValue() - clamped) > 0.001)
+        inputGainSlider_->setValue (clamped, juce::dontSendNotification);
+
+    return true;
+}
+
+void AutoEqWindow::refreshMeasurementGainControl()
+{
+    const int ch = model_.rtaChannel();
+    const bool available = autoEqMeasurementGainAvailable (ch);
+
+    if (inputGainLabel_ != nullptr)
+    {
+        inputGainLabel_->setText (
+            available ? juce::String::fromUTF8 ("Ganho do Input (microfone):")
+                      : juce::String::fromUTF8 ("Ganho do Input (microfone): — (sem pré)"),
+            juce::dontSendNotification);
+        inputGainLabel_->setColour (juce::Label::textColourId,
+                                    available ? MixerTheme::textSecondary : MixerTheme::amber);
+    }
+
+    if (inputGainSlider_ != nullptr)
+    {
+        inputGainSlider_->setEnabled (available);
+
+        if (available)
+            inputGainSlider_->setValue (measurementGainForChannel (ch), juce::dontSendNotification);
+        else
+            inputGainSlider_->setValue (0.0, juce::dontSendNotification);
+    }
+}
+
+void AutoEqWindow::addMeasurementGainRow (juce::Component* panel, int y)
+{
+    inputGainLabel_ = new juce::Label();
+    inputGainLabel_->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (inputGainLabel_);
+    inputGainLabel_->setBounds (20, y, 210, 26);
+
+    auto* slider = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
+    slider->setRange (autoEqMeasurementGainMinDb(), autoEqMeasurementGainMaxDb(), 0.5);
+    slider->setTextBoxIsEditable (false);
+    slider->setNumDecimalPlacesToDisplay (1);
+    slider->setTextValueSuffix (" dB");
+    slider->setColour (juce::Slider::textBoxTextColourId, MixerTheme::textPrimary);
+    slider->setTooltip (juce::String::fromUTF8 (
+        "Ganho manual do canal de medição (Input (microfone)) via /headamp/NN/gain "
+        "(-12..+60 dB), canal físico 1–16. Separado do nível do ruído rosa."));
+    slider->onValueChange = [this, slider]
+    {
+        if (autoEqMeasurementGainAvailable (model_.rtaChannel()))
+            applyMeasurementGainDb (slider->getValue());
+    };
+    inputGainSlider_ = slider;
+    panel->addAndMakeVisible (slider);
+    slider->setBounds (235, y, juce::jmax (180, juce::jmin (360, getWidth() - 260)), 26);
+
+    refreshMeasurementGainControl();
+}
+
+void AutoEqWindow::addNoiseLevelRow (juce::Component* panel, int y)
+{
+    auto* label = new juce::Label();
+    label->setText (juce::String::fromUTF8 ("Nível do ruído rosa:"), juce::dontSendNotification);
+    label->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (label);
+    label->setBounds (20, y, 180, 26);
+
+    auto* slider = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
+    slider->setRange (0.0, 1.0, 0.001);
+    slider->setTextBoxIsEditable (false);
+    slider->setNumDecimalPlacesToDisplay (3);
+    slider->setValue (lifecycle_.isNoiseActive() ? (double) lifecycle_.noise().level()
+                                                 : (double) manualNoiseLevel_,
+                      juce::dontSendNotification);
+    slider->setEnabled (true);   // SEMPRE manual, sem depender do Auto-Gain
+    slider->setColour (juce::Slider::textBoxTextColourId, MixerTheme::textPrimary);
+    slider->setTooltip (juce::String::fromUTF8 (
+        "Nível do ruído rosa (0..1), independente do ganho do Input e do Auto-Gain."));
+    slider->onValueChange = [safe = juce::Component::SafePointer<AutoEqWindow> (this), slider]
+    {
+        if (safe == nullptr)
+            return;
+
+        safe->manualNoiseLevel_ = autoEqClampNoiseLevel (slider->getValue());
+
+        if (safe->lifecycle_.isNoiseActive())
+            safe->lifecycle_.noise().setLevel (safe->manualNoiseLevel_);
+    };
+    noiseLevelSlider_ = slider;
+    panel->addAndMakeVisible (slider);
+    slider->setBounds (205, y, juce::jmax (180, juce::jmin (360, getWidth() - 230)), 26);
+}
+
+void AutoEqWindow::addBackButton (juce::Component* panel, int x, int y, int w, int h,
+                                  std::function<void()> onClick)
+{
+    auto* backBtn = new juce::TextButton (autoEqBackButtonLabel());
+    backBtn->setTooltip (juce::String::fromUTF8 ("Voltar à etapa anterior."));
+    backBtn->onClick = [onClick] { if (onClick) onClick(); };
+    panel->addAndMakeVisible (backBtn);
+    backBtn->setBounds (x, y, w, h);
+}
+
 void AutoEqWindow::startPinkNoise()
 {
     // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
     if (autoGainRunning_)
         cancelAutoGain();
 
-    lifecycle_.startNoise (0.25f, AutoEqLifecycle::kDefaultFadeIn);
+    // Nível do ruído rosa: controle manual independente (nunca alterado pelo
+    // Auto-Gain). Usa exatamente o setpoint manual (padrão inicial 0.25).
+    const float level = manualNoiseLevel_;
+    lifecycle_.startNoise (level, AutoEqLifecycle::kDefaultFadeIn);
 
     if (noiseLevelSlider_ != nullptr)
     {
-        noiseLevelSlider_->setValue (0.25, juce::dontSendNotification);
-        noiseLevelSlider_->setEnabled (false);   // liberado após o Auto-Gain
+        noiseLevelSlider_->setValue (level, juce::dontSendNotification);
+        noiseLevelSlider_->setEnabled (true);
     }
 
     if (levelLabel_ != nullptr)
@@ -433,7 +651,7 @@ void AutoEqWindow::startPinkNoise()
                               juce::dontSendNotification);
 
     if (measureBtn_ != nullptr)
-        measureBtn_->setEnabled (false);
+        measureBtn_->setEnabled (true);
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Ruído rosa ligado (fade-in 0,4 s)."));
@@ -445,7 +663,7 @@ void AutoEqWindow::advanceToStage (int stageNumber)
     {
         case 1: showStage1(); break;
         case 2: showStage2(); break;
-        case 3: showStage3(); break;
+        case 3: stage3ShowingResult_ = false; showStage3(); break;
         case 4: showStage4(); break;
         default: break;
     }
@@ -453,11 +671,13 @@ void AutoEqWindow::advanceToStage (int stageNumber)
 
 void AutoEqWindow::safeShutdown()
 {
-    // Idempotente: o lifecycle garante panicStop + detach + restore UMA vez
-    // (canal RTA excluído da reativação de mix/on pelo MainComponent).
+    // Idempotente no restore, mas o panicStop do ruído é SEMPRE executado
+    // (incondicional e atômico), mesmo se o shutdown já tiver rodado antes.
+    // Silencia primeiro; depois cancela o Auto-Gain e faz detach + restore.
     stopTimer();
+    lifecycle_.panicStopPinkNoise();
     cancelAutoGain();
-    lifecycle_.close();
+    lifecycle_.close();   // detach + restore seguro UMA vez (canal RTA mutado)
 }
 
 void AutoEqWindow::resized()
@@ -475,7 +695,10 @@ void AutoEqWindow::resized()
     {
         case Stage::Stage1: showStage1(); break;
         case Stage::Stage2: showStage2(); break;
-        case Stage::Stage3: showStage3(); break;
+        case Stage::Stage3:
+            if (stage3ShowingResult_) showStage3Result();
+            else                      showStage3();
+            break;
         case Stage::Stage4: showStage4(); break;
     }
 }
@@ -485,20 +708,24 @@ void AutoEqWindow::timerCallback()
     // Alimenta o motor com a captura real do canal RTA (microfone) e com a
     // referência do ruído rosa enviado (ring buffers lock-free do Player; a
     // leitura aqui só toca atomics, nada de lock/I/O na thread de áudio).
-    if (onFetchRtaSamples != nullptr)
+    // Somente nas Etapas 2/3 (RTA ao vivo / medidores).
+    if (stage_ == Stage::Stage2 || stage_ == Stage::Stage3)
     {
-        const int n = onFetchRtaSamples (rtaBuffer_.data(), (int) rtaBuffer_.size());
+        if (onFetchRtaSamples != nullptr)
+        {
+            const int n = onFetchRtaSamples (rtaBuffer_.data(), (int) rtaBuffer_.size());
 
-        if (n > 0)
-            engine_.analyzeBlock (rtaBuffer_.data(), n, 48000.0);
-    }
+            if (n > 0)
+                engine_.analyzeBlock (rtaBuffer_.data(), n, 48000.0);
+        }
 
-    if (onFetchReferenceSamples != nullptr)
-    {
-        const int n = onFetchReferenceSamples (refBuffer_.data(), (int) refBuffer_.size());
+        if (onFetchReferenceSamples != nullptr)
+        {
+            const int n = onFetchReferenceSamples (refBuffer_.data(), (int) refBuffer_.size());
 
-        if (n > 0)
-            engine_.analyzeReferenceBlock (refBuffer_.data(), n, 48000.0);
+            if (n > 0)
+                engine_.analyzeReferenceBlock (refBuffer_.data(), n, 48000.0);
+        }
     }
 
     updateMeters();
@@ -506,15 +733,12 @@ void AutoEqWindow::timerCallback()
 
 void AutoEqWindow::updateLiveGraph()
 {
-    if (graph_ == nullptr || (stage_ != Stage::Stage2 && stage_ != Stage::Stage3))
+    if (graph_ == nullptr || (stage_ != Stage::Stage2 && stage_ != Stage::Stage3)
+        || stage3ShowingResult_)
         return;
 
-    // FFT 1/3 de oitava a ~7 Hz (a cada 3 ticks de 20 Hz), não a cada tick.
-    ++liveGraphTick_;
-
-    if ((liveGraphTick_ % 3) != 0)
-        return;
-
+    // FFT 1/3 de oitava a cada tick do Timer de 30 Hz (curvas fluidas sem
+    // tocar na audio thread: os blocos vêm dos ring buffers lock-free).
     if (! engine_.updateLiveSpectrum())
         return;
 
@@ -522,9 +746,55 @@ void AutoEqWindow::updateLiveGraph()
         graph->setSpectrum (engine_.liveSentDb(), engine_.liveCapturedDb());
 }
 
+void AutoEqWindow::updateAutoGainProgress()
+{
+    if (! autoGainRunning_)
+        return;
+
+    const double db = engine_.autoGainGainDb();
+
+    // Auto-Gain atua SOMENTE no ganho do canal de medição (Input (microfone)).
+    // O nível do ruído rosa nunca é tocado (controle manual separado).
+    if (std::abs (db - lastAutoGainAppliedDb_) > 0.01)
+    {
+        lastAutoGainAppliedDb_ = db;
+        applyMeasurementGainDb (db);
+    }
+
+    if (! engine_.isMeasuring())
+    {
+        autoGainRunning_ = false;
+        const double finalDb = engine_.autoGainGainDb();
+        lastAutoGainAppliedDb_ = finalDb;
+        applyMeasurementGainDb (finalDb);
+
+        if (onStatus)
+        {
+            if (engine_.autoGainClipped())
+                onStatus (juce::String::fromUTF8 ("Auto-Gain abortado por clip: ganho do Input reduzido para ")
+                          + juce::String (finalDb, 1) + " dB.");
+            else
+                onStatus (juce::String::fromUTF8 ("Auto-Gain concluído: ganho do Input = ")
+                          + juce::String (finalDb, 1) + " dB.");
+        }
+    }
+}
+
 void AutoEqWindow::updateMeters()
 {
+    updateAutoGainProgress();
     updateLiveGraph();
+
+    // Sincroniza o slider de ganho do Input com o estado real (se o usuário
+    // não estiver arrastando e o Auto-Gain não estiver no comando).
+    if (inputGainSlider_ != nullptr && inputGainSlider_->isEnabled()
+        && ! inputGainSlider_->isMouseButtonDown() && ! autoGainRunning_)
+    {
+        const double db = measurementGainForChannel (model_.rtaChannel());
+
+        if (std::abs (db - inputGainSlider_->getValue()) > 0.01)
+            inputGainSlider_->setValue (db, juce::dontSendNotification);
+    }
 
     if (stage_ != Stage::Stage2)
         return;
@@ -548,39 +818,23 @@ void AutoEqWindow::updateMeters()
 
     const bool noiseActive = lifecycle_.isNoiseActive();
 
-    // Auto-Gain terminou: libera o ajuste manual do nível e o botão "Medir".
-    // Só vale se o ruído ainda estiver ligado — Desligar/Cancelar/Parar ruído
-    // deixam isNoiseActive()==false, então o Timer não religa nada.
-    if (autoGainRunning_ && ! engine_.isMeasuring())
-    {
-        autoGainRunning_ = false;
+    if (measureBtn_ != nullptr)
+        measureBtn_->setEnabled (noiseActive && ! autoGainRunning_);
 
-        if (noiseActive)
-        {
-            if (measureBtn_ != nullptr)
-                measureBtn_->setEnabled (true);
-
-            if (noiseLevelSlider_ != nullptr)
-            {
-                noiseLevelSlider_->setEnabled (true);
-                noiseLevelSlider_->setValue (lifecycle_.noise().level(), juce::dontSendNotification);
-            }
-        }
-    }
-
-    // Sincroniza o slider com o nível corrente (Auto-Gain muda o nível), mas
-    // NUNCA quando o ruído está desligado: Parar ruído/Desligar/Cancelar manda
-    // no ganho e o Timer não pode sobrescrever o 0 nem reabilitar o controle.
-    if (noiseLevelSlider_ != nullptr && noiseActive && ! autoGainRunning_
-        && noiseLevelSlider_->isEnabled()
+    // Sincroniza o slider do NÍVEL DO RUÍDO com o valor real, mas NUNCA quando
+    // o ruído está desligado (Parar ruído/Desligar/Cancelar manda no ganho).
+    if (noiseLevelSlider_ != nullptr && noiseActive
         && ! noiseLevelSlider_->isMouseButtonDown())
     {
-        noiseLevelSlider_->setValue (lifecycle_.noise().level(), juce::dontSendNotification);
+        const float lv = lifecycle_.noise().level();
+
+        if (std::abs ((double) lv - noiseLevelSlider_->getValue()) > 0.0005)
+            noiseLevelSlider_->setValue (lv, juce::dontSendNotification);
     }
 }
 
 //==============================================================================
-// Etapa 1: seleção da saída física, grupo, HPF/LPF e modo PEQ|GEQ|TEQ.
+// Etapa 1: seleção da saída física, Tipo, HPF/LPF, modo PEQ|GEQ|TEQ e Input.
 //==============================================================================
 void AutoEqWindow::showStage1()
 {
@@ -597,6 +851,8 @@ void AutoEqWindow::showStage1()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        inputGainSlider_ = nullptr;
+        inputGainLabel_ = nullptr;
         phantomToggle_ = nullptr;
         phantomStatusLabel_ = nullptr;
     }
@@ -631,11 +887,15 @@ void AutoEqWindow::showStage1()
     panel->addAndMakeVisible (outputBox);
     outputBox->setBounds (150, 56, 200, 26);
 
+    // "Tipo:": Full Range é o padrão na abertura e no reset
+    // (AutoEqModel::reset()).
     auto* groupLabel = new juce::Label();
-    groupLabel->setText (juce::String::fromUTF8 ("Papel do grupo:"), juce::dontSendNotification);
+    groupLabel->setText (autoEqTypeLabel(), juce::dontSendNotification);
     groupLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (groupLabel);
-    groupLabel->setBounds (380, 56, 130, 24);
+    groupLabel->setBounds (365, 56, 55, 24);
+
+    auto& out = model_.outputRef (currentOutputIndex_);
 
     auto* groupBox = new juce::ComboBox();
     groupBox->addItem (juce::String::fromUTF8 ("Sub"), 1);
@@ -643,19 +903,17 @@ void AutoEqWindow::showStage1()
     groupBox->addItem (juce::String::fromUTF8 ("Médio"), 3);
     groupBox->addItem (juce::String::fromUTF8 ("Agudo"), 4);
     groupBox->addItem (juce::String::fromUTF8 ("Full Range"), 5);
-    groupBox->setSelectedItemIndex ((int) model_.output (currentOutputIndex_).group + 1,
+    groupBox->setSelectedItemIndex (autoEqTypeComboIndex (out.group),
                                     juce::dontSendNotification);
     groupBox->onChange = [this, groupBox]
     {
         model_.outputRef (currentOutputIndex_).group =
-            (AutoEqOutput::Group) (groupBox->getSelectedItemIndex() - 1);
+            autoEqGroupForTypeComboIndex (groupBox->getSelectedItemIndex());
     };
     panel->addAndMakeVisible (groupBox);
-    groupBox->setBounds (520, 56, 150, 26);
+    groupBox->setBounds (425, 56, 170, 26);
 
     // HPF / LPF (desligados por padrão em Full Range).
-    auto& out = model_.outputRef (currentOutputIndex_);
-
     auto* hpfBtn = new juce::ToggleButton (juce::String::fromUTF8 ("HPF"));
     hpfBtn->setClickingTogglesState (true);
     hpfBtn->setToggleState (out.hpfOn, juce::dontSendNotification);
@@ -691,29 +949,29 @@ void AutoEqWindow::showStage1()
     // Aviso de verificação do USB Send do canal RTA (tap + Mute corta o sinal).
     auto* rtaNote = new juce::Label();
     rtaNote->setText (juce::String::fromUTF8 (
-        "Canal RTA: verifique se o USB Send está em tap \"+ Mute\" — nesse caso o "
+        "Input (microfone): verifique se o USB Send está em tap \"+ Mute\" — nesse caso o "
         "sinal de medição não chega ao app e a medição falha."),
         juce::dontSendNotification);
     rtaNote->setColour (juce::Label::textColourId, MixerTheme::amber);
     rtaNote->setMinimumHorizontalScale (0.8f);
     panel->addAndMakeVisible (rtaNote);
-    rtaNote->setBounds (20, 140, 650, 36);
+    rtaNote->setBounds (20, 134, 690, 36);
 
     // Modo PEQ | GEQ | TEQ (sincronizado com o seletor do painel de EQ da saída).
+    const auto currentMode = autoEqModeStore().modeFor (out.busIndex);
+    model_.setMode (currentMode);
+
     auto* modeLabel = new juce::Label();
     modeLabel->setText (juce::String::fromUTF8 ("Modo de EQ:"), juce::dontSendNotification);
     modeLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (modeLabel);
-    modeLabel->setBounds (20, 190, 120, 24);
+    modeLabel->setBounds (20, 184, 110, 24);
 
-    // Sincronizado com o seletor PEQ | GEQ | TEQ do painel de EQ da saída
-    // física (autoEqModeStore): a mesma escolha vale nos dois lugares.
     auto* modeBox = new juce::ComboBox();
     modeBox->addItem (juce::String::fromUTF8 ("PEQ"), 1);
     modeBox->addItem (juce::String::fromUTF8 ("GEQ"), 2);
     modeBox->addItem (juce::String::fromUTF8 ("TEQ"), 3);
-    modeBox->setSelectedId ((int) autoEqModeStore().modeFor (model_.output (currentOutputIndex_).busIndex) + 1,
-                            juce::dontSendNotification);
+    modeBox->setSelectedId ((int) currentMode + 1, juce::dontSendNotification);
     modeBox->onChange = [this, modeBox]
     {
         const auto m = (AutoEqMode) (modeBox->getSelectedId() - 1);
@@ -721,14 +979,14 @@ void AutoEqWindow::showStage1()
         autoEqModeStore().setModeFor (model_.output (currentOutputIndex_).busIndex, m);
     };
     panel->addAndMakeVisible (modeBox);
-    modeBox->setBounds (150, 190, 120, 26);
+    modeBox->setBounds (140, 184, 120, 26);
 
-    // Canal RTA (entrada de medição): canal físico com microfone de medição.
+    // Input (microfone): canal físico do microfone de medição.
     auto* rtaLabel = new juce::Label();
-    rtaLabel->setText (juce::String::fromUTF8 ("Canal RTA (medição):"), juce::dontSendNotification);
+    rtaLabel->setText (autoEqInputLabel() + ":", juce::dontSendNotification);
     rtaLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (rtaLabel);
-    rtaLabel->setBounds (20, 230, 160, 24);
+    rtaLabel->setBounds (20, 224, 140, 24);
 
     auto* rtaBox = new juce::ComboBox();
     for (int ch = 0; ch < 16; ++ch)
@@ -742,15 +1000,16 @@ void AutoEqWindow::showStage1()
         phantomStatus_.clear();
         refreshPhantomToggle();
         showPhantomStatus (juce::String(), false);
+        refreshMeasurementGainControl();
     };
     panel->addAndMakeVisible (rtaBox);
-    rtaBox->setBounds (190, 230, 140, 26);
+    rtaBox->setBounds (165, 224, 130, 26);
 
-    // +48V MANUAL ao lado do seletor de canal RTA (Etapa 1): nunca é acionado
-    // pelo AutoEQ. Só envia /headamp/NN/phantom (canal físico 1..16) no clique.
+    // +48V MANUAL ao lado do seletor do Input: nunca é acionado pelo AutoEQ.
+    // Só envia /headamp/NN/phantom (canal físico 1..16) no clique explícito.
     auto* phantomBtn = new juce::ToggleButton ("48V");
     phantomBtn->setTooltip (juce::String::fromUTF8 (
-        "Liga/desliga +48V manualmente no canal RTA via /headamp/NN/phantom (canal físico 1–16). "
+        "Liga/desliga +48V manualmente no Input (microfone) via /headamp/NN/phantom (canal físico 1–16). "
         "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
     phantomBtn->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
     phantomBtn->onClick = [this, phantomBtn]
@@ -759,7 +1018,7 @@ void AutoEqWindow::showStage1()
     };
     phantomToggle_ = phantomBtn;
     panel->addAndMakeVisible (phantomBtn);
-    phantomBtn->setBounds (340, 230, 80, 26);
+    phantomBtn->setBounds (300, 224, 70, 26);
 
     auto* phantomStatus = new juce::Label();
     phantomStatus->setFont (juce::Font (11.0f));
@@ -769,18 +1028,23 @@ void AutoEqWindow::showStage1()
     phantomStatus->setText (phantomStatus_, juce::dontSendNotification);
     phantomStatusLabel_ = phantomStatus;
     panel->addAndMakeVisible (phantomStatus);
-    phantomStatus->setBounds (20, 262, juce::jmax (200, getWidth() - 40), 36);
+    phantomStatus->setBounds (20, 254, juce::jmax (200, getWidth() - 40), 34);
+
+    // Controles manuais separados (visíveis/ajustáveis em TODAS as etapas):
+    // ganho do Input (microfone) e nível do ruído rosa, sem depender do Auto-Gain.
+    addMeasurementGainRow (panel, 296);
+    addNoiseLevelRow (panel, 330);
 
     auto* nextBtn = new juce::TextButton (juce::String::fromUTF8 ("Preparar e avançar →"));
     nextBtn->setTooltip (juce::String::fromUTF8 (
         "Snapshot do estado atual (mix/on dos 16 canais, EQ/HPF/Gate/Comp do canal "
-        "RTA e EQ por saída) antes de mutar os canais e preparar a medição. "
+        "de medição e EQ por saída) antes de mutar os canais e preparar a medição. "
         "+48V não é alterado automaticamente."));
     nextBtn->onClick = [this]
     {
-        // Snapshot + preparação (mute dos canais e EQ/HPF do RTA off) —
-        // implementado pelo MainComponent via OSC real. +48V só é alterado
-        // pelo botão manual 48V (nunca aqui).
+        // Snapshot + preparação (mute dos canais e EQ/HPF do canal de medição
+        // off) — implementado pelo MainComponent via OSC real. +48V só é
+        // alterado pelo botão manual 48V (nunca aqui).
         if (onPrepare)
             onPrepare();
 
@@ -792,10 +1056,12 @@ void AutoEqWindow::showStage1()
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
+
+    startTimerHz (kUiTimerHz);
 }
 
 //==============================================================================
-// Etapa 2: ruído rosa, Auto-Gain e medidores.
+// Etapa 2: ruído rosa, Auto-Gain (só no ganho do Input) e medidores.
 //==============================================================================
 void AutoEqWindow::showStage2()
 {
@@ -812,6 +1078,8 @@ void AutoEqWindow::showStage2()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        inputGainSlider_ = nullptr;
+        inputGainLabel_ = nullptr;
         phantomToggle_ = nullptr;
         phantomStatusLabel_ = nullptr;
     }
@@ -838,11 +1106,16 @@ void AutoEqWindow::showStage2()
     stopBtn->setBounds (200, 60, 120, 34);
 
     auto* agBtn = new juce::TextButton (juce::String::fromUTF8 ("Auto-Gain (~5 s)"));
+    agBtn->setTooltip (juce::String::fromUTF8 (
+        "Ajusta SOMENTE o ganho do canal de medição (Input (microfone)) em passos curtos; "
+        "aborta em clip. O nível do ruído rosa não é alterado."));
     agBtn->onClick = [this] { onAutoGain(); };
     panel->addAndMakeVisible (agBtn);
     agBtn->setBounds (330, 60, 170, 34);
 
     auto* cancelBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar / Cancelar"));
+    cancelBtn->setTooltip (juce::String::fromUTF8 (
+        "Cancela o Auto-Gain e para o ruído rosa imediatamente."));
     cancelBtn->onClick = [this] { onCancelAutoGain(); };
     panel->addAndMakeVisible (cancelBtn);
     cancelBtn->setBounds (510, 60, 160, 34);
@@ -871,22 +1144,22 @@ void AutoEqWindow::showStage2()
 
     auto* info = new juce::Label();
     info->setText (juce::String::fromUTF8 (
-        "O Auto-Gain sobe o nível em passos curtos e aborta em clip. Após o Auto-Gain, "
-        "o ajuste manual fica liberado e o botão \"Medir\" é exibido."),
+        "O Auto-Gain age exclusivamente no ganho do Input (microfone), em passos curtos, e "
+        "aborta em clip. O nível do ruído rosa e o ganho do Input têm controles manuais "
+        "separados, livres em todas as etapas."),
         juce::dontSendNotification);
     info->setFont (juce::Font (11.0f));
     info->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     info->setMinimumHorizontalScale (0.7f);
     panel->addAndMakeVisible (info);
-    info->setBounds (20, 148, juce::jmax (200, getWidth() - 40), 30);
+    info->setBounds (20, 146, juce::jmax (200, getWidth() - 40), 34);
 
-    // Canal RTA + botão 48V MANUAL também na Etapa 2. O canal é definido na
-    // Etapa 1 (snapshot/preparação usam o mesmo canal); aqui fica só visível.
+    // Input (microfone) + botão 48V manual também na Etapa 2.
     auto* rta2Label = new juce::Label();
-    rta2Label->setText (juce::String::fromUTF8 ("Canal RTA:"), juce::dontSendNotification);
+    rta2Label->setText (autoEqInputLabel() + ":", juce::dontSendNotification);
     rta2Label->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (rta2Label);
-    rta2Label->setBounds (20, 186, 90, 24);
+    rta2Label->setBounds (20, 186, 140, 24);
 
     auto* rta2Box = new juce::ComboBox();
     for (int ch = 0; ch < 16; ++ch)
@@ -896,11 +1169,11 @@ void AutoEqWindow::showStage2()
                             juce::dontSendNotification);
     rta2Box->setEnabled (false);   // alterado só na Etapa 1 (antes do snapshot)
     panel->addAndMakeVisible (rta2Box);
-    rta2Box->setBounds (115, 186, 150, 26);
+    rta2Box->setBounds (165, 186, 130, 26);
 
     auto* phantomBtn2 = new juce::ToggleButton ("48V");
     phantomBtn2->setTooltip (juce::String::fromUTF8 (
-        "Liga/desliga +48V manualmente no canal RTA via /headamp/NN/phantom (canal físico 1–16). "
+        "Liga/desliga +48V manualmente no Input (microfone) via /headamp/NN/phantom (canal físico 1–16). "
         "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
     phantomBtn2->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
     phantomBtn2->onClick = [this, phantomBtn2]
@@ -909,7 +1182,7 @@ void AutoEqWindow::showStage2()
     };
     phantomToggle_ = phantomBtn2;
     panel->addAndMakeVisible (phantomBtn2);
-    phantomBtn2->setBounds (280, 186, 80, 26);
+    phantomBtn2->setBounds (300, 186, 70, 26);
 
     auto* phantomStatus2 = new juce::Label();
     phantomStatus2->setFont (juce::Font (11.0f));
@@ -919,29 +1192,20 @@ void AutoEqWindow::showStage2()
     phantomStatus2->setText (phantomStatus_, juce::dontSendNotification);
     phantomStatusLabel_ = phantomStatus2;
     panel->addAndMakeVisible (phantomStatus2);
-    phantomStatus2->setBounds (20, 216, juce::jmax (200, getWidth() - 40), 34);
+    phantomStatus2->setBounds (20, 216, juce::jmax (200, getWidth() - 40), 30);
 
-    // Ajuste manual do nível do ruído rosa: liberado após o Auto-Gain.
+    // Ganho manual do Input e nível do ruído rosa: separados e sempre livres.
+    addMeasurementGainRow (panel, 250);
+    addNoiseLevelRow (panel, 284);
+
     levelLabel_ = new juce::Label();
-    levelLabel_->setText (juce::String::fromUTF8 ("Nível do ruído (ajuste manual):"),
-                          juce::dontSendNotification);
+    levelLabel_->setText (juce::String::fromUTF8 (
+        lifecycle_.isNoiseActive() ? "Nível do ruído: ligado" : "Nível do ruído: desligado"),
+        juce::dontSendNotification);
+    levelLabel_->setFont (juce::Font (11.0f));
     levelLabel_->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (levelLabel_);
-    levelLabel_->setBounds (20, 254, 220, 24);
-
-    noiseLevelSlider_ = new juce::Slider (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
-    noiseLevelSlider_->setRange (0.0, 1.0, 0.001);
-    noiseLevelSlider_->setValue (lifecycle_.noise().level());
-    noiseLevelSlider_->setTextBoxIsEditable (false);
-    noiseLevelSlider_->setEnabled (false);   // liberado após o Auto-Gain
-    noiseLevelSlider_->setColour (juce::Slider::textBoxTextColourId, MixerTheme::textPrimary);
-    noiseLevelSlider_->onValueChange = [safeLevel = juce::Component::SafePointer<AutoEqWindow> (this)]
-    {
-        if (safeLevel != nullptr && safeLevel->noiseLevelSlider_ != nullptr)
-            safeLevel->lifecycle_.noise().setLevel ((float) safeLevel->noiseLevelSlider_->getValue());
-    };
-    panel->addAndMakeVisible (noiseLevelSlider_);
-    noiseLevelSlider_->setBounds (250, 254, 300, 26);
+    levelLabel_->setBounds (20, 314, 300, 16);
 
     // Gráfico ao vivo: enviado (ruído rosa de referência) x captado (microfone),
     // 1/3 de oitava via pocketfft. Atualizado pelo timer a partir dos ring
@@ -953,32 +1217,47 @@ void AutoEqWindow::showStage2()
     graphHint->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     graphHint->setMinimumHorizontalScale (0.8f);
     panel->addAndMakeVisible (graphHint);
-    graphHint->setBounds (20, 288, 690, 18);
+    graphHint->setBounds (20, 334, 690, 18);
 
     graph_ = new AutoEqGraphComponent();
     panel->addAndMakeVisible (graph_);
-    graph_->setBounds (20, 308, juce::jmax (200, getWidth() - 40),
-                       juce::jmax (120, getHeight() - 372));
+    graph_->setBounds (20, 354, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (90, getHeight() - 420));
+
+    addBackButton (panel, getWidth() - 270, getHeight() - 56, 110, 36,
+                   [this]
+                   {
+                       // Voltar à configuração: silencia o ruído e cancela o
+                       // Auto-Gain na hora (nada continua soando na Etapa 1).
+                       lifecycle_.panicStopPinkNoise();
+                       cancelAutoGain();
+                       showStage1();
+                   });
 
     measureBtn_ = new juce::TextButton (juce::String::fromUTF8 ("Medir →"));
-    measureBtn_->setEnabled (false);
-    measureBtn_->onClick = [this] { showStage3(); };
+    measureBtn_->setEnabled (lifecycle_.isNoiseActive());
+    measureBtn_->onClick = [this]
+    {
+        stage3ShowingResult_ = false;
+        showStage3();
+    };
     panel->addAndMakeVisible (measureBtn_);
-    measureBtn_->setBounds (getWidth() - 140, getHeight() - 56, 120, 36);
+    measureBtn_->setBounds (getWidth() - 150, getHeight() - 56, 130, 36);
 
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 
-    startTimerHz (20);
+    startTimerHz (kUiTimerHz);
 }
 
 //==============================================================================
-// Etapa 3: medição sequencial por saída (fila multi-saída).
+// Etapa 3: medição da saída selecionada na Etapa 1.
 //==============================================================================
 void AutoEqWindow::showStage3()
 {
     stage_ = Stage::Stage3;
+    stage3ShowingResult_ = false;
 
     if (content_ != nullptr)
     {
@@ -991,6 +1270,8 @@ void AutoEqWindow::showStage3()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        inputGainSlider_ = nullptr;
+        inputGainLabel_ = nullptr;
         phantomToggle_ = nullptr;
         phantomStatusLabel_ = nullptr;
     }
@@ -998,27 +1279,42 @@ void AutoEqWindow::showStage3()
     auto* panel = new juce::Component();
 
     auto* title = new juce::Label();
-    title->setText (juce::String::fromUTF8 ("AutoEQ — Etapa 3: medição sequencial"),
+    title->setText (juce::String::fromUTF8 ("AutoEQ — Etapa 3: medição da saída selecionada"),
                     juce::dontSendNotification);
     title->setFont (juce::Font (16.0f, juce::Font::bold));
     title->setColour (juce::Label::textColourId, MixerTheme::textPrimary);
     panel->addAndMakeVisible (title);
-    title->setBounds (20, 16, 600, 28);
+    title->setBounds (20, 16, 700, 28);
 
-    auto* queueLabel = new juce::Label();
-    const auto& queue = model_.queue();
-    queueLabel->setText (juce::String::fromUTF8 ("Fila: ") + juce::String ((int) queue.size())
-                             + juce::String::fromUTF8 (" saída(s) — medida ")
-                             + juce::String (currentOutputIndex_ + 1),
-                         juce::dontSendNotification);
-    queueLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    panel->addAndMakeVisible (queueLabel);
-    queueLabel->setBounds (20, 56, 600, 24);
+    const int outIdx = juce::jlimit (0, model_.numOutputs() - 1, currentOutputIndex_);
+    const auto& out = model_.output (outIdx);
 
-    auto* measureBtn = new juce::TextButton (juce::String::fromUTF8 ("Medir próxima saída"));
-    measureBtn->onClick = [this] { onMeasureNext(); };
+    auto* selectedLabel = new juce::Label();
+    selectedLabel->setText (juce::String::fromUTF8 ("Saída selecionada na Etapa 1: ")
+                                + out.name
+                                + juce::String::fromUTF8 ("  ·  fila: ")
+                                + juce::String ((int) model_.queue().size())
+                                + juce::String::fromUTF8 (" saída(s)  ·  modo escolhido: ")
+                                + autoEqModeName (model_.mode()),
+                            juce::dontSendNotification);
+    selectedLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    selectedLabel->setMinimumHorizontalScale (0.7f);
+    panel->addAndMakeVisible (selectedLabel);
+    selectedLabel->setBounds (20, 52, juce::jmax (200, getWidth() - 40), 24);
+
+    // Botão explícito: mede SOMENTE a saída já selecionada na Etapa 1. A
+    // validação de divergência de EQ ocorre apenas no clique deste botão.
+    auto* measureBtn = new juce::TextButton (autoEqMeasureSelectedButtonLabel (out.name));
+    measureBtn->setTooltip (juce::String::fromUTF8 (
+        "Mede apenas a saída selecionada na Etapa 1. A verificação do tipo de EQ "
+        "(PEQ/GEQ/TEQ) ocorre somente aqui, no clique."));
+    measureBtn->onClick = [this] { onMeasureSelectedOutput(); };
     panel->addAndMakeVisible (measureBtn);
-    measureBtn->setBounds (20, 96, 200, 34);
+    measureBtn->setBounds (20, 84, 320, 34);
+
+    // Controles manuais separados em TODAS as etapas.
+    addMeasurementGainRow (panel, 128);
+    addNoiseLevelRow (panel, 162);
 
     auto* graphHint = new juce::Label();
     graphHint->setText (juce::String::fromUTF8 (
@@ -1028,32 +1324,37 @@ void AutoEqWindow::showStage3()
     graphHint->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     graphHint->setMinimumHorizontalScale (0.8f);
     panel->addAndMakeVisible (graphHint);
-    graphHint->setBounds (20, 146, 690, 20);
+    graphHint->setBounds (20, 196, 690, 18);
 
     // Gráfico comparativo (enviado x captado), atualizado ao vivo e a cada medição.
     graph_ = new AutoEqGraphComponent();
     panel->addAndMakeVisible (graph_);
-    graph_->setBounds (20, 174, juce::jmax (200, getWidth() - 40),
-                       juce::jmax (150, getHeight() - 290));
+    graph_->setBounds (20, 216, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (100, getHeight() - 286));
+
+    addBackButton (panel, 20, getHeight() - 56, 110, 36,
+                   [this] { showStage2(); });
 
     auto* nextBtn = new juce::TextButton (juce::String::fromUTF8 ("Avançar →"));
     nextBtn->onClick = [this] { showStage4(); };
     panel->addAndMakeVisible (nextBtn);
-    nextBtn->setBounds (getWidth() - 140, getHeight() - 56, 120, 36);
+    nextBtn->setBounds (getWidth() - 150, getHeight() - 56, 130, 36);
 
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 
-    startTimerHz (20);
+    startTimerHz (kUiTimerHz);
 }
 
 //==============================================================================
-// Etapa 4: Antes / Correção aplicada / Depois + 31 faders.
+// Etapa 3 — sub-estado: resultado da medição (OK / Refazer medição / Voltar).
+// Ao confirmar OK, o ruído rosa é parado automaticamente na MESMA ação.
 //==============================================================================
-void AutoEqWindow::showStage4()
+void AutoEqWindow::showStage3Result()
 {
-    stage_ = Stage::Stage4;
+    stage_ = Stage::Stage3;
+    stage3ShowingResult_ = true;
 
     if (content_ != nullptr)
     {
@@ -1066,6 +1367,100 @@ void AutoEqWindow::showStage4()
         levelLabel_ = nullptr;
         measureBtn_ = nullptr;
         noiseLevelSlider_ = nullptr;
+        inputGainSlider_ = nullptr;
+        inputGainLabel_ = nullptr;
+        phantomToggle_ = nullptr;
+        phantomStatusLabel_ = nullptr;
+    }
+
+    auto* panel = new juce::Component();
+
+    auto* title = new juce::Label();
+    title->setText (juce::String::fromUTF8 ("AutoEQ — Etapa 3: resultado da medição"),
+                    juce::dontSendNotification);
+    title->setFont (juce::Font (16.0f, juce::Font::bold));
+    title->setColour (juce::Label::textColourId, MixerTheme::textPrimary);
+    panel->addAndMakeVisible (title);
+    title->setBounds (20, 16, 700, 28);
+
+    const int measuredIdx = lastMeasuredOutputIndex_ >= 0
+                                ? lastMeasuredOutputIndex_
+                                : juce::jlimit (0, model_.numOutputs() - 1, currentOutputIndex_);
+
+    auto* resultLabel = new juce::Label();
+    resultLabel->setText (juce::String::fromUTF8 ("Medição concluída: ")
+                              + model_.output (measuredIdx).name
+                              + juce::String::fromUTF8 (
+                                    " — confirme OK para parar automaticamente o ruído rosa e "
+                                    "ir à Etapa 4. Refazer medição mede a mesma saída; "
+                                    "Voltar retorna à Etapa 2."),
+                          juce::dontSendNotification);
+    resultLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    resultLabel->setMinimumHorizontalScale (0.65f);
+    panel->addAndMakeVisible (resultLabel);
+    resultLabel->setBounds (20, 52, juce::jmax (200, getWidth() - 40), 28);
+
+    // Gráfico: Antes / Correção aplicada / Depois (estimada) da medição.
+    graph_ = new AutoEqGraphComponent();
+    panel->addAndMakeVisible (graph_);
+    graph_->setBounds (20, 84, juce::jmax (200, getWidth() - 40),
+                       juce::jmax (120, getHeight() - 214));
+
+    if (hasMeasurement_)
+        if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
+            graph->setCorrection (beforeErrorDb_, correctionDb_, afterErrorDb_);
+
+    // Controles manuais continuam visíveis/ajustáveis no sub-estado.
+    addMeasurementGainRow (panel, getHeight() - 126);
+    addNoiseLevelRow (panel, getHeight() - 92);
+
+    const int btnY = getHeight() - 56;
+
+    addBackButton (panel, 20, btnY, 110, 36,
+                   [this] { showStage2(); });
+
+    auto* reMeasureBtn = new juce::TextButton (autoEqResultReMeasureLabel());
+    reMeasureBtn->setTooltip (juce::String::fromUTF8 (
+        "Refazer a medição da mesma saída selecionada (o ruído rosa permanece ligado até OK)."));
+    reMeasureBtn->onClick = [this] { showStage3(); };
+    panel->addAndMakeVisible (reMeasureBtn);
+    reMeasureBtn->setBounds (getWidth() / 2 - 100, btnY, 200, 36);
+
+    auto* okBtn = new juce::TextButton (autoEqResultOkLabel());
+    okBtn->setTooltip (juce::String::fromUTF8 (
+        "Confirma a medição: para o ruído rosa automaticamente nesta ação e vai à Etapa 4."));
+    okBtn->onClick = [this] { confirmMeasurementResult(); };
+    panel->addAndMakeVisible (okBtn);
+    okBtn->setBounds (getWidth() - 150, btnY, 130, 36);
+
+    content_ = panel;
+    addAndMakeVisible (content_);
+    content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
+
+    startTimerHz (kUiTimerHz);
+}
+
+//==============================================================================
+// Etapa 4: Antes / Correção aplicada / Depois + 31 faders.
+//==============================================================================
+void AutoEqWindow::showStage4()
+{
+    stage_ = Stage::Stage4;
+    stage3ShowingResult_ = false;
+
+    if (content_ != nullptr)
+    {
+        removeChildComponent (content_);
+        delete content_;   // destrói também graph_/labels (filhos do painel)
+        content_ = nullptr;
+        graph_ = nullptr;
+        rmsLabel_ = nullptr;  clipLabel_ = nullptr;
+        snrLabel_ = nullptr;  xrunLabel_ = nullptr;
+        levelLabel_ = nullptr;
+        measureBtn_ = nullptr;
+        noiseLevelSlider_ = nullptr;
+        inputGainSlider_ = nullptr;
+        inputGainLabel_ = nullptr;
         phantomToggle_ = nullptr;
         phantomStatusLabel_ = nullptr;
     }
@@ -1084,8 +1479,8 @@ void AutoEqWindow::showStage4()
     const int areaW = juce::jmax (200, getWidth() - 40);
 
     // Gráfico sobreposto Antes (captado) / Correção aplicada / Depois (estimada).
-    const int graphY = 52;
-    const int graphH = juce::jlimit (150, 250, getHeight() - 430);
+    const int graphY = 50;
+    const int graphH = juce::jlimit (140, 240, getHeight() - 500);
     graph_ = new AutoEqGraphComponent();
     panel->addAndMakeVisible (graph_);
     graph_->setBounds (areaX, graphY, areaW, graphH);
@@ -1094,9 +1489,9 @@ void AutoEqWindow::showStage4()
         if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
             graph->setCorrection (beforeErrorDb_, correctionDb_, afterErrorDb_);
 
-    // 31 faders editáveis (correção por banda, -15..+15 dB).
-    const int faderH = 120;
-    const int rowY = graphY + graphH + 12;
+    // 31 faders editáveis (correção por banda, -15..+3 dB).
+    const int faderH = 110;
+    const int rowY = graphY + graphH + 10;
     const int spacing = areaW / 31;
     const int faderW = juce::jmax (10, juce::jmin (16, spacing - 6));
 
@@ -1149,10 +1544,15 @@ void AutoEqWindow::showStage4()
     panel->addAndMakeVisible (legend);
     legend->setBounds (areaX, labelsY + 2 * (labelRowH + 2) + 2, areaW, 18);
 
+    // Controles manuais separados em TODAS as etapas.
+    const int gainY = labelsY + 2 * (labelRowH + 2) + 24;
+    addMeasurementGainRow (panel, gainY);
+    addNoiseLevelRow (panel, gainY + 32);
+
     auto* abBtn = new juce::ToggleButton (juce::String::fromUTF8 ("A/B"));
     abBtn->setClickingTogglesState (true);
     panel->addAndMakeVisible (abBtn);
-    abBtn->setBounds (20, getHeight() - 60, 60, 28);
+    abBtn->setBounds (20, getHeight() - 56, 60, 28);
 
     auto* bypassBtn = new juce::ToggleButton (juce::String::fromUTF8 ("Bypass"));
     bypassBtn->setClickingTogglesState (true);
@@ -1166,31 +1566,28 @@ void AutoEqWindow::showStage4()
                                                       : "Correção reativada."));
     };
     panel->addAndMakeVisible (bypassBtn);
-    bypassBtn->setBounds (90, getHeight() - 60, 80, 28);
+    bypassBtn->setBounds (90, getHeight() - 56, 80, 28);
 
     auto* zeroBtn = new juce::TextButton (juce::String::fromUTF8 ("Zerar"));
     zeroBtn->onClick = [this] { onReset(); };
     panel->addAndMakeVisible (zeroBtn);
-    zeroBtn->setBounds (180, getHeight() - 60, 80, 28);
+    zeroBtn->setBounds (180, getHeight() - 56, 80, 28);
 
     auto* reBtn = new juce::TextButton (juce::String::fromUTF8 ("Re-medir"));
     reBtn->onClick = [this] { onReMeasure(); };
     panel->addAndMakeVisible (reBtn);
-    reBtn->setBounds (270, getHeight() - 60, 100, 28);
+    reBtn->setBounds (270, getHeight() - 56, 100, 28);
 
     auto* keepBtn = new juce::ToggleButton (juce::String::fromUTF8 ("Manter correção ao sair"));
     keepBtn->setClickingTogglesState (true);
     keepBtn->setToggleState (keepCorrection_, juce::dontSendNotification);
     keepBtn->onClick = [this, keepBtn] { keepCorrection_ = keepBtn->getToggleState(); };
     panel->addAndMakeVisible (keepBtn);
-    keepBtn->setBounds (380, getHeight() - 60, 175, 28);
+    keepBtn->setBounds (380, getHeight() - 56, 175, 28);
 
     // Voltar à Etapa 3 (medição), preservando a última medição/curvas.
-    auto* backBtn = new juce::TextButton (juce::String::fromUTF8 ("Voltar"));
-    backBtn->setTooltip (juce::String::fromUTF8 ("Voltar à Etapa 3 (medição sequencial)."));
-    backBtn->onClick = [this] { showStage3(); };
-    panel->addAndMakeVisible (backBtn);
-    backBtn->setBounds (565, getHeight() - 60, 70, 28);
+    addBackButton (panel, 565, getHeight() - 56, 70, 28,
+                   [this] { showStage3(); });
 
     // Kill-switch visível também na Etapa 4: para o ruído rosa na hora.
     auto* stopNoiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar ruído"));
@@ -1198,13 +1595,13 @@ void AutoEqWindow::showStage4()
         "Kill-switch: zera o ruído rosa e cancela o Auto-Gain imediatamente."));
     stopNoiseBtn->onClick = [this] { stopPinkNoise(); };
     panel->addAndMakeVisible (stopNoiseBtn);
-    stopNoiseBtn->setBounds (getWidth() - 120, getHeight() - 60, 120, 28);
+    stopNoiseBtn->setBounds (getWidth() - 120, getHeight() - 56, 120, 28);
 
     content_ = panel;
     addAndMakeVisible (content_);
     content_->setBounds (getLocalBounds());   // painel preenche a janela (senão 0x0 e tudo é clipado)
 
-    startTimerHz (20);
+    startTimerHz (kUiTimerHz);
 }
 
 //==============================================================================
@@ -1213,9 +1610,19 @@ void AutoEqWindow::showStage4()
 void AutoEqWindow::onSelectOutput (int outputIndex)
 {
     currentOutputIndex_ = juce::jlimit (0, model_.numOutputs() - 1, outputIndex);
+    model_.setMode (autoEqModeStore().modeFor (model_.output (currentOutputIndex_).busIndex));
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Saída selecionada: ") + model_.output (currentOutputIndex_).name);
+
+    // Reconstrói a Etapa 1 fora do callback do ComboBox para refletir Tipo,
+    // HPF/LPF e modo do novo output selecionado sem destruir o emissor.
+    juce::Component::SafePointer<AutoEqWindow> safe (this);
+    juce::MessageManager::callAsync ([safe]
+    {
+        if (safe != nullptr && safe->stage_ == Stage::Stage1)
+            safe->showStage1();
+    });
 }
 
 void AutoEqWindow::onAutoGain()
@@ -1223,18 +1630,34 @@ void AutoEqWindow::onAutoGain()
     if (autoGainRunning_)
         return;
 
+    const int ch = model_.rtaChannel();
+
+    if (! autoEqMeasurementGainAvailable (ch))
+    {
+        const auto msg = juce::String::fromUTF8 (
+            "Auto-Gain indisponível: o Input selecionado é o Aux estéreo (sem pré-amplificador). "
+            "Selecione um canal físico 1–16 ou ajuste o ganho manualmente.");
+        showPhantomStatus (msg, true);
+
+        if (onStatus)
+            onStatus (msg);
+
+        return;
+    }
+
     // Junta uma thread anterior já finalizada, se houver.
     if (autoGainThread_.joinable())
         autoGainThread_.join();
 
     autoGainRunning_ = true;
+    lastAutoGainAppliedDb_ = measurementGainForChannel (ch);
 
     if (measureBtn_ != nullptr)
         measureBtn_->setEnabled (false);
 
-    // Prepara o estado ANTES de lançar a thread: um Cancelar logo em seguida
-    // não é sobrescrito pelo início do runAutoGain().
-    engine_.beginAutoGain();
+    // Prepara o estado ANTES de lançar a thread (alvo = ganho do Input;
+    // um Cancelar logo em seguida não é sobrescrito pelo início do runAutoGain).
+    engine_.beginAutoGain (lastAutoGainAppliedDb_);
 
     // Roda em thread separada para não travar a UI (o Auto-Gain dorme em
     // fatias de 5 ms e o cancelamento faz join quase imediato).
@@ -1242,56 +1665,81 @@ void AutoEqWindow::onAutoGain()
     {
         engine_.runAutoGain (48000.0, 5.0);
     });
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 (
+            "Auto-Gain iniciado: ajustando apenas o ganho do Input (microfone). "
+            "O nível do ruído rosa não é alterado."));
 }
 
 void AutoEqWindow::onCancelAutoGain()
 {
-    // Cancela o Auto-Gain e desliga o ruído rosa DE VERDADE (fade-out 30 ms),
-    // atualizando slider/label sem o Timer religar nada.
+    // Cancela o Auto-Gain e desliga o ruído rosa DE VERDADE (kill-switch
+    // atômico), atualizando slider/label sem o Timer religar nada.
     stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Auto-Gain cancelado; ruído rosa desligado."));
 }
 
-void AutoEqWindow::onMeasureNext()
+void AutoEqWindow::onMeasureSelectedOutput()
 {
-    const auto& queue = model_.queue();
+    const int outIdx = currentOutputIndex_;
 
-    if (queue.isEmpty())
+    if (outIdx < 0 || outIdx >= model_.numOutputs())
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("Saída inválida para medição."));
+        return;
+    }
+
+    const auto& out = model_.output (outIdx);
+    const auto chosen = model_.mode();
+    const auto actual = autoEqModeStore().modeFor (out.busIndex);
+
+    // Validação de divergência de EQ: SOMENTE aqui, no clique do botão de
+    // medir a saída selecionada. Se já estiver correta, mede direto sem diálogo.
+    switch (autoEqEvaluateMeasureGate (outIdx, model_.numOutputs(), chosen, actual))
+    {
+        case AutoEqMeasureGate::InvalidOutput:
+            if (onStatus)
+                onStatus (juce::String::fromUTF8 ("Saída inválida para medição."));
+            return;
+
+        case AutoEqMeasureGate::ModeDiverged:
+            onShowManualFallback (out.name, outIdx, chosen, actual);
+            return;
+
+        case AutoEqMeasureGate::Ready:
+        default:
+            performMeasurement (outIdx);
+            return;
+    }
+}
+
+void AutoEqWindow::performMeasurement (int outputIndex)
+{
+    if (outputIndex < 0 || outputIndex >= model_.numOutputs())
         return;
 
-    const int outIdx = queue.getReference (juce::jlimit (0, (int) queue.size() - 1, currentOutputIndex_));
-    auto m = engine_.measureOutput (outIdx, 8.0);
+    auto m = engine_.measureOutput (outputIndex, 8.0);
 
     if (! m.ok)
     {
-        // Saída inválida/sem correção: fallback manual com 3 botões.
-        onShowManualFallback (model_.output (outIdx).name, m, outIdx);
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("Falha ao medir a saída selecionada."));
         return;
     }
 
-    // A MR18 não expõe EQ de saída (Main LR / Bus 1–6) nem a comutação
-    // PEQ|GEQ|TEQ por OSC confirmado: fora do PEQ nativo, o app pede a troca
-    // manual (fallback de 3 botões) antes de aplicar a correção. "Já mudei —
-    // Prosseguir" aplica a medição medida; a confirmação vale só para a
-    // saída atual (fallbackConfirmed_).
-    const auto mode = autoEqModeStore().modeFor (model_.output (outIdx).busIndex);
-
-    if (mode != AutoEqMode::PEQ && ! fallbackConfirmed_)
-    {
-        onShowManualFallback (m.outputName, m, outIdx);
-        return;
-    }
-
-    applyMeasurement (m, outIdx);
+    lastMeasuredOutputIndex_ = outputIndex;
+    applyMeasurement (m, outputIndex);
+    showStage3Result();   // tela de conclusão: OK / Refazer medição / Voltar
 }
 
-// Aplica os ganhos GEQ calculados ao modelo e atualiza o gráfico/fila.
+// Aplica os ganhos GEQ calculados ao modelo e guarda as curvas da Etapa 4.
 void AutoEqWindow::applyMeasurement (const AutoEqEngine::Measurement& m, int outputIndex)
 {
     for (int b = 0; b < 31; ++b)
         model_.setGeqGain (b, m.correctionDb[(size_t) b]);
 
-    // Guarda as curvas da Etapa 4 (Antes / Correção aplicada / Depois) e
-    // atualiza o gráfico ao vivo (enviado x captado) da Etapa 3, se visível.
+    // Guarda as curvas da Etapa 4 (Antes / Correção aplicada / Depois).
     hasMeasurement_ = true;
     sentDb_ = m.sentDb;
     capturedDb_ = m.capturedDb;
@@ -1299,12 +1747,9 @@ void AutoEqWindow::applyMeasurement (const AutoEqEngine::Measurement& m, int out
     correctionDb_ = m.correctionDb;
     afterErrorDb_ = m.afterErrorDb;
 
-    if (graph_ != nullptr)
+    if (graph_ != nullptr && ! stage3ShowingResult_)
         if (auto* graph = dynamic_cast<AutoEqGraphComponent*> (graph_))
             graph->setSpectrum (m.sentDb, m.capturedDb);
-
-    fallbackConfirmed_ = false;
-    ++currentOutputIndex_;
 
     if (onStatus)
         onStatus (juce::String::fromUTF8 ("Medição concluída: ") + m.outputName);
@@ -1313,35 +1758,43 @@ void AutoEqWindow::applyMeasurement (const AutoEqEngine::Measurement& m, int out
 }
 
 // Fallback manual: o firmware MR18 não expõe comutação PEQ|GEQ|TEQ nem EQ de
-// saída por OSC confirmado — o app pede a troca manual (identificando a
-// saída) e oferece 3 opções.
-void AutoEqWindow::onShowManualFallback (const juce::String& outputName,
-                                         AutoEqEngine::Measurement m, int outputIndex)
+// saída por OSC confirmado — no clique de medir, se o EQ da saída estiver
+// divergente do modo escolhido na Etapa 1, o app pede a troca manual.
+void AutoEqWindow::onShowManualFallback (const juce::String& outputName, int outputIndex,
+                                         AutoEqMode chosenMode, AutoEqMode outputMode)
 {
     auto opts = juce::MessageBoxOptions()
-                    .withTitle (juce::String::fromUTF8 ("AutoEQ — troca manual necessária"))
-                    .withMessage (juce::String::fromUTF8 (
-                        "A comutação PEQ | GEQ | TEQ da saída ")
-                                    + outputName
-                                    + juce::String::fromUTF8 (
-                        " não é suportada via OSC nesta versão do app.\n\n"
-                        "Troque o tipo de EQ manualmente no app/mesa oficial (ou use o PEQ "
-                        "nativo de 4 bandas do canal) e prossiga."))
-                    .withButton (juce::String::fromUTF8 ("Já mudei — Prosseguir"))
+                    .withTitle (juce::String::fromUTF8 ("AutoEQ — divergência no tipo de EQ"))
+                    .withMessage (juce::String::fromUTF8 ("A saída ")
+                                  + outputName
+                                  + juce::String::fromUTF8 (" está com o EQ em ")
+                                  + autoEqModeName (outputMode)
+                                  + juce::String::fromUTF8 (", diferente do modo escolhido na Etapa 1 (")
+                                  + autoEqModeName (chosenMode)
+                                  + juce::String::fromUTF8 (
+                                      ").\n\n"
+                                      "A comutação PEQ | GEQ | TEQ da saída não é suportada via OSC "
+                                      "nesta versão do app. Altere manualmente no app/mesa oficial e "
+                                      "prossiga, ou use o PEQ nativo de 4 bandas do canal."))
+                    .withButton (juce::String::fromUTF8 ("Já mudei — Medir"))
                     .withButton (juce::String::fromUTF8 ("Usar PEQ nativo"))
-                    .withButton (juce::String::fromUTF8 ("Cancelar"));
+                    .withButton (autoEqBackButtonLabel());
 
     juce::AlertWindow::showAsync (opts, [safe = juce::Component::SafePointer<AutoEqWindow> (this),
-                                         m, outputIndex] (int result)
+                                         outputIndex, chosenMode] (int result)
     {
-        if (safe == nullptr)
+        if (safe == nullptr || outputIndex < 0 || outputIndex >= safe->model_.numOutputs())
             return;
 
         switch (autoEqFallbackAction (result))
         {
-            case AutoEqFallbackAction::Proceed:      // "Já mudei — Prosseguir"
-                safe->fallbackConfirmed_ = true;
-                safe->applyMeasurement (m, outputIndex);
+            case AutoEqFallbackAction::Proceed:      // "Já mudei — Medir"
+                // Usuário confirmou a troca manual: sincroniza a saída alvo com
+                // o modo escolhido na Etapa 1 e mede a saída selecionada.
+                if (autoEqModeStore().modeFor (safe->model_.output (outputIndex).busIndex) != chosenMode)
+                    autoEqModeStore().setModeFor (safe->model_.output (outputIndex).busIndex, chosenMode);
+
+                safe->performMeasurement (outputIndex);
                 break;
 
             case AutoEqFallbackAction::UseNativePeq: // "Usar PEQ nativo"
@@ -1351,27 +1804,62 @@ void AutoEqWindow::onShowManualFallback (const juce::String& outputName,
 
                 if (safe->onStatus)
                     safe->onStatus (juce::String::fromUTF8 ("Modo PEQ nativo selecionado."));
+
+                safe->performMeasurement (outputIndex);
                 break;
 
-            case AutoEqFallbackAction::Cancel:       // "Cancelar" — nada a fazer.
+            case AutoEqFallbackAction::Cancel:       // "Voltar" — volta à Etapa 2 sem medir.
             default:
+                safe->showStage2();
                 break;
         }
     });
 }
 
-void AutoEqWindow::onReset()
+void AutoEqWindow::confirmMeasurementResult()
 {
-    for (int b = 0; b < 31; ++b)
-        model_.setGeqGain (b, 0.0);
+    // OK: para o ruído rosa AUTOMATICAMENTE na mesma ação (kill-switch atômico),
+    // sem esperar fade-out, e segue para a Etapa 4.
+    const bool silent = lifecycle_.confirmMeasurementOk();
+    cancelAutoGain();
+    applyNoiseStoppedUi();
 
     if (onStatus)
-        onStatus (juce::String::fromUTF8 ("Correção zerada (31 bandas)."));
+        onStatus (silent
+            ? juce::String::fromUTF8 ("Medição confirmada (OK): ruído rosa parado automaticamente.")
+            : juce::String::fromUTF8 ("Medição confirmada (OK)."));
+
+    stage3ShowingResult_ = false;
+    showStage4();
+}
+
+void AutoEqWindow::onReset()
+{
+    // Reset padrão: 31 bandas zeradas + todas as saídas de volta a Full Range
+    // (HPF/LPF desligados), mantendo o canal de Input e o modo.
+    model_.reset();
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("Correção zerada (31 bandas); Tipo = Full Range."));
+
+    // Reflete os faders zerados na Etapa 4 fora do callback do próprio botão
+    // (nunca destrói o emissor dentro do onClick).
+    juce::Component::SafePointer<AutoEqWindow> safe (this);
+    juce::MessageManager::callAsync ([safe]
+    {
+        if (safe != nullptr && safe->stage_ == Stage::Stage4)
+            safe->showStage4();
+    });
 }
 
 void AutoEqWindow::onReMeasure()
 {
-    currentOutputIndex_ = 0;
-    fallbackConfirmed_ = false;
+    // Re-medir é uma nova medição: se o ruído foi parado automaticamente no OK,
+    // religa o ruído rosa no setpoint manual antes de voltar à Etapa 3.
+    stage3ShowingResult_ = false;
+
+    if (! lifecycle_.isNoiseActive())
+        startPinkNoise();
+
     showStage3();
 }

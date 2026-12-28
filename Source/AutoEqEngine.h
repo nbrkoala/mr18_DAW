@@ -84,20 +84,27 @@ public:
     static std::array<float, 31> computeThirdOctaveBands (const float* samples, int n,
                                                            double sampleRate);
 
-    // ---------- Auto-Gain (~5 s) ----------
+    // ---------- Auto-Gain (~5 s) no GANHO DO CANAL DE MEDIÇÃO ----------
+    // Atua EXCLUSIVAMENTE no ganho do pré do Input (microfone) selecionado
+    // (/headamp/NN/gain, -12..+60 dB). NUNCA altera o nível do ruído rosa.
     struct AutoGainResult
     {
         bool ok = false;
-        float recommendedLevel = 0.0f;   // nível do ruído rosa (0..1)
+        double recommendedGainDb = 0.0;   // ganho do canal de medição (dB)
         bool clipped = false;
     };
 
     // Prepara o Auto-Gain na message thread (stopRequested=false, measuring=true)
     // ANTES de lançar a thread, para um cancelamento imediato não ser perdido.
-    void beginAutoGain();
+    void beginAutoGain (double startGainDb = -12.0);
 
-    // Sobe o nível do ruído rosa em passos curtos até ~5 s ou clip; aborta em clip.
+    // Sobe o ganho do canal de medição em passos curtos até ~5 s, alvo de RMS
+    // do captado, máximo do pré ou clip; aborta imediatamente em clip.
+    // O ganho corrente fica em autoGainGainDb() para a UI aplicar via OSC.
     AutoGainResult runAutoGain (double sampleRate, double seconds = 5.0);
+
+    double autoGainGainDb() const { return autoGainDb_.load (std::memory_order_acquire); }
+    bool autoGainClipped() const  { return autoGainClipped_.load (std::memory_order_acquire); }
 
     // ---------- Medição por saída ----------
     struct Measurement
@@ -120,7 +127,7 @@ public:
     Measurement measureOutput (int outputIndex, double seconds = 8.0);
 
     // ---------- Status (lidos pela UI) ----------
-    float rmsDb() const { return rmsDb_; }
+    float rmsDb() const { return rmsDb_.load (std::memory_order_relaxed); }
     bool clipped() const { return clip_.load (std::memory_order_relaxed); }
     float snrDb() const { return snrDb_; }
     bool xrun() const { return xrun_.load (std::memory_order_relaxed); }
@@ -130,7 +137,6 @@ public:
 
 private:
     AutoEqModel& model_;
-    PinkNoiseGenerator& noise_;
 
     std::atomic<bool> measuring_ { false };
     std::atomic<bool> stopRequested_ { false };
@@ -155,10 +161,14 @@ private:
     std::array<float, 31> liveSentDb_ { -120.0f };
     std::array<float, 31> liveCapturedDb_ { -120.0f };
 
-    float rmsDb_ = -120.0f;
+    std::atomic<float> rmsDb_ { -120.0f };
     std::atomic<bool> clip_ { false };
     float snrDb_ = 0.0f;
     std::atomic<bool> xrun_ { false };
+
+    // Ganho do canal de medição durante o Auto-Gain (lido pela UI via timer).
+    std::atomic<double> autoGainDb_ { -12.0 };
+    std::atomic<bool> autoGainClipped_ { false };
 
     void initFilters (double sampleRate);
     void updateRmsAndClip (const float* samples, int n);

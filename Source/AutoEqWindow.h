@@ -13,11 +13,15 @@
 
 // ============================================================================
 // Janela AutoEQ: não-modal, redimensionável, singleton (uma instância por app).
-// Fluxo: Etapa 1 (saída física, grupo, HPF/LPF, modo PEQ|GEQ|TEQ) → Etapa 2
-// (ruído rosa, Auto-Gain, medidores, gráfico enviado x captado) → Etapa 3
-// (medição sequencial por saída da fila, gráfico ao vivo) → Etapa 4 (Antes /
+// Fluxo: Etapa 1 (saída física, Tipo/Full Range, HPF/LPF, modo PEQ|GEQ|TEQ,
+// Input (microfone) e 48V manual) → Etapa 2 (ruído rosa, Auto-Gain só no
+// ganho do Input, medidores, gráfico enviado x captado) → Etapa 3 (botão
+// explícito que mede SOMENTE a saída selecionada na Etapa 1, com validação
+// tardia de PEQ|GEQ|TEQ no clique; tela de resultado com OK / Refazer
+// medição / Voltar; OK para o ruído rosa automaticamente) → Etapa 4 (Antes /
 // Correção aplicada / Depois, gráfico sobreposto, 31 faders, A/B, Bypass,
 // Zerar, Re-medir, Parar ruído, manter correção ao sair).
+// Voltar funcional em todas as etapas/sub-estados/diálogos (exceto Etapa 1).
 //
 // O ciclo de vida do ruído/restore fica em AutoEqLifecycle (testável sem GUI).
 // O shutdown é não-bloqueante: panicStop atômico no PinkNoise + detach do
@@ -65,6 +69,13 @@ public:
     std::function<bool (int ch)> onGetPhantom;
     std::function<bool (int ch, bool on)> onSetPhantom;
 
+    // Ganho do canal de medição (Input (microfone)): controle MANUAL separado
+    // do nível do ruído rosa. Único endereço OSC auditado: /headamp/NN/gain
+    // (pGain, Conv::Lin, -12..+60 dB), somente canais físicos 1..16.
+    // O Auto-Gain atua exclusivamente neste ganho (nunca no ruído rosa).
+    std::function<double (int ch)> onGetMeasurementGain;
+    std::function<bool (int ch, double gainDb)> onSetMeasurementGain;
+
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
 
@@ -96,15 +107,20 @@ private:
     void showStage1();
     void showStage2();
     void showStage3();
+    void showStage3Result();   // sub-estado: resultado da medição (OK/Refazer/Voltar)
     void showStage4();
 
     void onSelectOutput (int outputIndex);
     void onAutoGain();
     void onCancelAutoGain();
-    void onMeasureNext();
+    // Etapa 3: botão explícito mede SOMENTE a saída selecionada na Etapa 1.
+    // A validação de divergência de EQ ocorre apenas neste clique.
+    void onMeasureSelectedOutput();
+    void performMeasurement (int outputIndex);
     void applyMeasurement (const AutoEqEngine::Measurement& m, int outputIndex);
-    void onShowManualFallback (const juce::String& outputName,
-                               AutoEqEngine::Measurement m, int outputIndex);
+    void onShowManualFallback (const juce::String& outputName, int outputIndex,
+                               AutoEqMode chosenMode, AutoEqMode outputMode);
+    void confirmMeasurementResult();   // OK: para o ruído rosa e vai à Etapa 4
     void onReset();
     void onReMeasure();
 
@@ -120,9 +136,20 @@ private:
     void showPhantomStatus (const juce::String& text, bool warn);
     void refreshPhantomToggle();
 
+    // Ganho manual do Input (microfone) e nível do ruído rosa (separados).
+    // Visíveis/ajustáveis em TODAS as etapas.
+    double measurementGainForChannel (int ch) const;
+    bool applyMeasurementGainDb (double gainDb);
+    void refreshMeasurementGainControl();
+    void addMeasurementGainRow (juce::Component* panel, int y);
+    void addNoiseLevelRow (juce::Component* panel, int y);
+    void addBackButton (juce::Component* panel, int x, int y, int w, int h,
+                        std::function<void()> onClick);
+
     void timerCallback() override;
     void resized() override;
     void updateMeters();
+    void updateAutoGainProgress();
     void updateLiveGraph();
 
     static AutoEqWindow* instance_;
@@ -137,7 +164,8 @@ private:
     std::thread autoGainThread_;       // thread do Auto-Gain (join no cancelar/fechar)
     bool keepCorrection_ = true;
     bool bypass_ = false;
-    bool fallbackConfirmed_ = false;   // "Já mudei — Prosseguir" confirmado p/ a saída atual
+    bool stage3ShowingResult_ = false;  // sub-estado da Etapa 3 (resultado da medição)
+    int lastMeasuredOutputIndex_ = -1;
 
     // Última medição (curvas da Etapa 4: Antes / Correção aplicada / Depois).
     bool hasMeasurement_ = false;
@@ -156,7 +184,14 @@ private:
     juce::Label* xrunLabel_ = nullptr;
     juce::Label* levelLabel_ = nullptr;          // estado/nível do ruído rosa
     juce::TextButton* measureBtn_ = nullptr;
-    juce::Slider* noiseLevelSlider_ = nullptr;   // ajuste manual liberado após o Auto-Gain
+    juce::Slider* noiseLevelSlider_ = nullptr;   // nível do ruído (sempre manual/livre)
+    juce::Slider* inputGainSlider_ = nullptr;    // ganho do Input (microfone)
+    juce::Label* inputGainLabel_ = nullptr;
+
+    // Fallback local (quando os callbacks do MainComponent não estão ligados).
+    double measurementGainDb_ = 20.0;
+    float manualNoiseLevel_ = 0.25f;
+    double lastAutoGainAppliedDb_ = -999.0;
 
     // Gráfico comparativo (Etapa 2/3: enviado x captado; Etapa 4: 3 curvas).
     juce::Component* graph_ = nullptr;
@@ -171,5 +206,8 @@ private:
     static constexpr int kCaptureSize = 4096;
     std::vector<float> rtaBuffer_ { std::vector<float> ((size_t) kCaptureSize, 0.0f) };
     std::vector<float> refBuffer_ { std::vector<float> ((size_t) kCaptureSize, 0.0f) };
-    int liveGraphTick_ = 0;
+
+    // Timer da UI/RTA em 30 fps (faixa pedida 30–60 fps), independente da
+    // audio thread (ring buffers lock-free no Player).
+    static constexpr int kUiTimerHz = 30;
 };

@@ -87,6 +87,15 @@ public:
         panicStopPinkNoise();
     }
 
+    // Confirmação "OK" na tela de resultado da medição: para o ruído rosa
+    // automaticamente na MESMA ação (kill-switch atômico), sem esperar fade.
+    // Devolve true se o ruído ficou inativo.
+    bool confirmMeasurementOk()
+    {
+        panicStopPinkNoise();
+        return ! isNoiseActive();
+    }
+
     // Kill-switch incondicional: zera ganho/nível no mesmo bloco, cancela fade
     // e desanexa do Player (a callback de áudio deixa de injetar).
     void panicStopPinkNoise()

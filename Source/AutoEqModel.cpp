@@ -187,3 +187,20 @@ void AutoEqModel::restoreEq (int outputIndex, const AutoEqEqSnapshot& snap)
     outputs_.getReference (outputIndex).geqGains = snap.geqGains;
     sendChangeMessage();
 }
+
+void AutoEqModel::reset()
+{
+    for (int i = 0; i < numOutputs(); ++i)
+    {
+        auto& o = outputs_.getReference (i);
+        o.group = AutoEqOutput::Group::FullRange;
+        o.hpfOn = false;
+        o.hpfFreq = 80.0;
+        o.lpfOn = false;
+        o.lpfFreq = 16000.0;
+        o.geqGains.fill (0.0);
+    }
+
+    rebuildQueue();
+    sendChangeMessage();
+}

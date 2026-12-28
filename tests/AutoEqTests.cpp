@@ -946,6 +946,535 @@ static void testPhantomManualOnly()
            "único envio de pPhantom é no callback manual onSetPhantom");
 }
 
+static juce::String sourceFromTo (const juce::String& src,
+                                  const juce::String& startMarker,
+                                  const juce::String& endMarker)
+{
+    const int a = src.indexOf (startMarker);
+
+    if (a < 0)
+        return {};
+
+    const auto rest = src.substring (a);
+    const int b = rest.indexOf (endMarker);
+
+    if (b < 0)
+        return rest;
+
+    return rest.substring (0, b);
+}
+
+static int countOccurrences (const juce::String& haystack, const juce::String& needle)
+{
+    if (needle.isEmpty())
+        return 0;
+
+    int count = 0;
+    int pos = 0;
+
+    while (pos < haystack.length())
+    {
+        const int found = haystack.substring (pos).indexOf (needle);
+
+        if (found < 0)
+            break;
+
+        ++count;
+        pos += found + needle.length();
+    }
+
+    return count;
+}
+
+// ============================================================================
+// Teste 16: rótulos da Etapa 1 — "Tipo:" (Full Range padrão na abertura e no
+// reset) e "Input (microfone)" (antes "Papel do grupo:" / "Canal RTA").
+// ============================================================================
+static void testStage1LabelsAndFullRangeDefault()
+{
+    check (autoEqTypeLabel() == juce::String::fromUTF8 ("Tipo:"), "Etapa 1: rótulo 'Tipo:'");
+    check (autoEqInputLabel() == juce::String::fromUTF8 ("Input (microfone)"),
+           "Etapa 1: rótulo 'Input (microfone)'");
+
+    // Combo Tipo: 5 itens (Sub..Full Range); índice 4 = Full Range (5º item).
+    check (autoEqTypeComboIndex (AutoEqOutput::Group::FullRange) == 4,
+           "Tipo: Full Range = índice 4 (5º item)");
+    check (autoEqGroupForTypeComboIndex (4) == AutoEqOutput::Group::FullRange,
+           "Tipo: índice 4 → Full Range");
+    check (autoEqTypeComboIndex (AutoEqOutput::Group::Sub) == 0, "Tipo: Sub = índice 0");
+    check (autoEqGroupForTypeComboIndex (99) == AutoEqOutput::Group::FullRange,
+           "Tipo: índice inválido satura em Full Range");
+
+    // Abertura: todas as saídas em Full Range, HPF/LPF desligados.
+    AutoEqModel model;
+    bool allFull = true;
+
+    for (int i = 0; i < model.numOutputs(); ++i)
+        if (model.output (i).group != AutoEqOutput::Group::FullRange || model.output (i).hpfOn
+            || model.output (i).lpfOn)
+            allFull = false;
+
+    check (allFull, "abertura: todas as saídas em Full Range por padrão");
+
+    // Reset: volta a Full Range, HPF/LPF off e 31 bandas zeradas; mantém canal
+    // de medição e modo.
+    model.setRtaChannel (7);
+    model.setMode (AutoEqMode::TEQ);
+    model.setGeqGain (3, 5.0);
+    model.outputRef (1).group = AutoEqOutput::Group::Sub;
+    model.outputRef (1).hpfOn = true;
+    model.outputRef (1).lpfOn = true;
+
+    model.reset();
+
+    bool resetOk = true;
+
+    for (int i = 0; i < model.numOutputs(); ++i)
+    {
+        const auto& o = model.output (i);
+
+        if (o.group != AutoEqOutput::Group::FullRange || o.hpfOn || o.lpfOn)
+            resetOk = false;
+
+        for (int b = 0; b < 31; ++b)
+            if (! near (o.geqGains[(size_t) b], 0.0))
+                resetOk = false;
+    }
+
+    check (resetOk, "reset: todas as saídas em Full Range, HPF/LPF off, 31 bandas zeradas");
+    check (model.rtaChannel() == 7, "reset mantém o canal de medição");
+    check (model.mode() == AutoEqMode::TEQ, "reset mantém o modo PEQ|GEQ|TEQ");
+
+    // Regressão textual: a janela usa os novos rótulos/helpers e não os antigos.
+    const auto src = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (src.isNotEmpty(), "AutoEqWindow.cpp acessível para a regressão da Etapa 1");
+    check (! src.contains ("Papel do grupo"), "janela não usa mais 'Papel do grupo:'");
+    check (! src.contains (juce::String::fromUTF8 ("Canal RTA (medi")),
+           "janela não usa mais 'Canal RTA (medição)'");
+    check (src.contains ("groupLabel->setText (autoEqTypeLabel()"), "janela usa autoEqTypeLabel() em Tipo:");
+    check (src.contains ("rtaLabel->setText (autoEqInputLabel()"), "janela usa autoEqInputLabel() em Input (microfone)");
+    check (src.contains ("autoEqTypeComboIndex (out.group)"),
+           "combo Tipo usa o índice consistente (Full Range padrão)");
+    check (src.contains ("autoEqGroupForTypeComboIndex (groupBox->getSelectedItemIndex())"),
+           "onChange do Tipo mapeia índice 0..4 → Group");
+
+    const auto reopenBody = sourceFromTo (src, "void AutoEqWindow::reopen()",
+                                          "void AutoEqWindow::cancelAutoGain()");
+    check (reopenBody.contains ("model_.reset()"), "reopen() reseta o modelo (Full Range padrão)");
+
+    const auto resetBody = sourceFromTo (src, "void AutoEqWindow::onReset()",
+                                         "void AutoEqWindow::onReMeasure()");
+    check (resetBody.contains ("model_.reset()"), "Zerar/reset restaura Full Range");
+}
+
+// ============================================================================
+// Teste 17: panicStopPinkNoise() zera o áudio imediatamente mesmo após start
+// (inclusive com fade-in), desanexa o Player e é repetível; closeButtonPressed
+// não bloqueia e sempre executa o kill-switch + shutdown seguro.
+// ============================================================================
+static void testPanicStopPinkNoiseAfterStart()
+{
+    AutoEqLifecycle lc;
+    int detachCalls = 0;
+    lc.onDetach = [&] { ++detachCalls; };
+
+    lc.open();
+    lc.startNoise (0.8f, 0.0);
+    check (lc.isNoiseActive() && lc.isNoiseAttached(), "start: ruído ativo e anexado");
+
+    float peak = 0.0f;
+    for (int i = 0; i < 256; ++i)
+        peak = std::max (peak, std::abs (lc.noise().nextSample()));
+    check (peak > 0.0f, "start: gerador produz sinal");
+
+    lc.panicStopPinkNoise();
+    check (! lc.isNoiseActive(), "panicStopPinkNoise: ruído inativo");
+    check (! lc.isNoiseAttached(), "panicStopPinkNoise: desanexado do Player");
+    check (! lc.noise().isActive() && ! lc.noise().isEnabled() && ! lc.noise().isFading(),
+           "panicStopPinkNoise: gerador parado sem fade");
+    check (lc.noise().currentGain() == 0.0f && lc.noise().level() == 0.0f,
+           "panicStopPinkNoise: ganho e nível zerados");
+    check (lc.noise().nextSample() == 0.0f, "panicStopPinkNoise: silêncio na primeira amostra");
+    check (detachCalls == 1, "panicStopPinkNoise: detach imediato");
+
+    lc.noise().setLevel (1.0f);
+    bool allZero = true;
+    for (int i = 0; i < 4096; ++i)
+        if (lc.noise().nextSample() != 0.0f)
+            allZero = false;
+    check (allZero, "panicStopPinkNoise: continua em silêncio depois");
+
+    // Repetível: religa (mesmo com fade-in) e para de novo na primeira amostra.
+    lc.startNoise (0.5f, 0.1);
+    for (int i = 0; i < 32; ++i)
+        lc.noise().nextSample();
+    check (lc.isNoiseActive() && lc.isNoiseAttached(), "religou após panicStop (fade-in)");
+    lc.panicStopPinkNoise();
+    check (! lc.isNoiseActive() && ! lc.isNoiseAttached(), "segundo panicStop: inativo e desanexado");
+    check (lc.noise().nextSample() == 0.0f && lc.noise().currentGain() == 0.0f,
+           "segundo panicStop: silêncio imediato no meio do fade-in");
+    check (detachCalls == 2, "segundo panicStop: detach imediato");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (winSrc.isNotEmpty(), "AutoEqWindow.cpp acessível para a regressão de fechamento");
+
+    const auto panicBody = sourceFromTo (winSrc, "void AutoEqWindow::panicStopPinkNoise()",
+                                         "void AutoEqWindow::stopPinkNoise()");
+    check (panicBody.contains ("lifecycle_.panicStopPinkNoise()"),
+           "panicStopPinkNoise da janela chama o kill-switch do lifecycle");
+    check (panicBody.indexOf ("lifecycle_.panicStopPinkNoise()") < panicBody.indexOf ("cancelAutoGain()"),
+           "panicStop silencia o ruído antes de aguardar o Auto-Gain");
+
+    const auto safeBody = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
+                                        "void AutoEqWindow::resized()");
+    check (safeBody.contains ("stopTimer()"), "safeShutdown para todos os Timers");
+    check (safeBody.contains ("lifecycle_.panicStopPinkNoise()"),
+           "safeShutdown executa panicStop incondicional");
+    check (safeBody.contains ("cancelAutoGain()"), "safeShutdown cancela o Auto-Gain");
+    check (safeBody.contains ("lifecycle_.close()"), "safeShutdown faz close (detach + restore)");
+    check (safeBody.indexOf ("lifecycle_.panicStopPinkNoise()") < safeBody.indexOf ("cancelAutoGain()"),
+           "safeShutdown silencia antes do join do Auto-Gain");
+
+    const auto closeBody = sourceFromTo (winSrc, "void AutoEqWindow::closeButtonPressed()",
+                                         "void AutoEqWindow::requestShutdown()");
+    check (closeBody.contains ("safeShutdown()"), "closeButtonPressed chama safeShutdown()");
+    check (closeBody.contains ("setVisible (false)"), "closeButtonPressed esconde a janela");
+    check (closeBody.contains ("instance_ = nullptr"), "closeButtonPressed libera o singleton");
+    check (closeBody.contains ("MessageManager::callAsync"), "closeButtonPressed destrói via callAsync");
+    check (closeBody.contains ("delete dying"), "closeButtonPressed agenda delete");
+    check (! closeBody.contains ("Thread::sleep"), "closeButtonPressed não bloqueia a UI");
+}
+
+// ============================================================================
+// Teste 18: confirmação OK na tela de resultado para o ruído rosa na MESMA
+// ação (sem fade) e mantém "Refazer medição" e "Voltar" disponíveis.
+// ============================================================================
+static void testMeasurementOkStopsNoiseAndKeepsReMeasure()
+{
+    const auto labels = autoEqResultActionLabels();
+    check (labels.size() == 3, "tela de conclusão: 3 ações");
+    check (labels.contains (autoEqResultOkLabel())
+               && autoEqResultOkLabel() == juce::String::fromUTF8 ("OK"),
+           "tela de conclusão: OK");
+    check (labels.contains (autoEqResultReMeasureLabel())
+               && autoEqResultReMeasureLabel() == juce::String::fromUTF8 ("Refazer medição"),
+           "tela de conclusão: Refazer medição");
+    check (labels.contains (autoEqBackButtonLabel()), "tela de conclusão: Voltar");
+
+    AutoEqLifecycle lc;
+    int detachCalls = 0;
+    lc.onDetach = [&] { ++detachCalls; };
+    lc.open();
+    lc.startNoise (0.5f, 0.0);
+    for (int i = 0; i < 64; ++i)
+        lc.noise().nextSample();
+    check (lc.isNoiseActive(), "antes do OK: ruído rosa ativo");
+
+    const bool silent = lc.confirmMeasurementOk();
+    check (silent, "OK: confirma parada automática do ruído");
+    check (! lc.isNoiseActive() && ! lc.isNoiseAttached(),
+           "OK: ruído parado e desanexado na mesma ação");
+    check (lc.noise().nextSample() == 0.0f && lc.noise().currentGain() == 0.0f,
+           "OK: silêncio imediato (sem fade)");
+    check (detachCalls == 1, "OK: detach imediato");
+
+    // Refazer medição continua possível (religa o ruído) depois da parada.
+    lc.startNoise (0.5f, 0.0);
+    check (lc.isNoiseActive(), "Refazer medição: ruído pode ser religado");
+    lc.panicStopPinkNoise();
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    const auto resultBody = sourceFromTo (winSrc, "void AutoEqWindow::showStage3Result()",
+                                          "void AutoEqWindow::showStage4()");
+    check (resultBody.contains ("autoEqResultReMeasureLabel()"), "resultado tem botão Refazer medição");
+    check (resultBody.contains ("autoEqResultOkLabel()"), "resultado tem botão OK");
+    check (resultBody.contains ("addBackButton"), "resultado tem botão Voltar");
+    check (resultBody.contains ("reMeasureBtn->onClick = [this] { showStage3(); }"),
+           "Refazer medição volta à medição da mesma saída");
+
+    const auto confirmBody = sourceFromTo (winSrc, "void AutoEqWindow::confirmMeasurementResult()",
+                                           "void AutoEqWindow::onReset()");
+    check (confirmBody.contains ("lifecycle_.confirmMeasurementOk()"),
+           "OK usa o kill-switch do lifecycle");
+    check (confirmBody.contains ("applyNoiseStoppedUi()"), "OK atualiza a UI do ruído parado");
+    check (confirmBody.contains ("showStage4()"), "OK segue para a Etapa 4");
+
+    const auto perfBody = sourceFromTo (winSrc, "void AutoEqWindow::performMeasurement",
+                                        "void AutoEqWindow::applyMeasurement");
+    check (perfBody.contains ("showStage3Result()"), "medir abre a tela de conclusão/resultado");
+}
+
+// ============================================================================
+// Teste 19: separação entre ganho do canal de medição (Input (microfone)) e
+// nível do ruído rosa — o Auto-Gain atua SÓ no ganho do Input, nunca eleva o
+// ruído; aborto imediato em clip; Parar / Cancelar imediato.
+// ============================================================================
+static void testAutoGainSeparatesInputGainFromNoiseLevel()
+{
+    check (near (autoEqMeasurementGainMinDb(), -12.0), "ganho do Input: mínimo -12 dB");
+    check (near (autoEqMeasurementGainMaxDb(), 60.0), "ganho do Input: máximo +60 dB");
+    check (near (autoEqClampMeasurementGainDb (-99.0), -12.0), "ganho do Input clampeado em -12 dB");
+    check (near (autoEqClampMeasurementGainDb (999.0), 60.0), "ganho do Input clampeado em +60 dB");
+    check (autoEqMeasurementGainAvailable (0) && autoEqMeasurementGainAvailable (15),
+           "ganho disponível nos canais físicos 1..16");
+    check (! autoEqMeasurementGainAvailable (16) && ! autoEqMeasurementGainAvailable (-1),
+           "ganho indisponível no Aux estéreo/inválido");
+    check (near ((double) autoEqClampNoiseLevel (2.0), 1.0)
+               && near ((double) autoEqClampNoiseLevel (-1.0), 0.0),
+           "nível do ruído clampeado em 0..1");
+    check (paramDef (pGain).headamp && juce::String (paramDef (pGain).tail) == "gain"
+               && paramAddress (0, pGain) == "/headamp/01/gain",
+           "ganho do Input usa o endereço auditado /headamp/NN/gain (pGain)");
+
+    AutoEqModel model;
+    PinkNoiseGenerator noise;
+    noise.setLevel (0.3f);
+    noise.start (0.0);
+    for (int i = 0; i < 64; ++i)
+        noise.nextSample();
+    check (noise.isActive() && near (noise.level(), 0.3), "ruído rosa ligado em 0.3 antes do Auto-Gain");
+
+    AutoEqEngine engine (model, noise);
+    engine.beginAutoGain (-12.0);
+
+    // Sem sinal (rmsDb = -120), sobe o GANHO DO CANAL até o máximo do pré.
+    const auto ag = engine.runAutoGain (48000.0, 0.02);
+    check (ag.ok && ! ag.clipped, "Auto-Gain conclui sem clip");
+    check (ag.recommendedGainDb > -12.0 && near (ag.recommendedGainDb, 60.0, 0.01),
+           "Auto-Gain eleva o ganho do canal de medição até +60 dB");
+    check (near (engine.autoGainGainDb(), ag.recommendedGainDb),
+           "ganho corrente do Auto-Gain exposto à UI");
+    check (near (noise.level(), 0.3, 1e-6), "Auto-Gain NÃO altera o nível do ruído rosa");
+    check (noise.isActive() && near (noise.currentGain(), 1.0),
+           "ruído rosa segue ativo e com ganho próprio intacto");
+
+    // Clip: aborto imediato (sem esperar os 5 s) e recuo de um passo no ganho.
+    AutoEqEngine engine2 (model, noise);
+    engine2.beginAutoGain (10.0);
+    float loud[256];
+
+    for (int i = 0; i < 256; ++i)
+        loud[i] = (i % 2 == 0) ? 1.0f : -1.0f;
+
+    engine2.analyzeBlock (loud, 256, 48000.0);
+    check (engine2.clipped(), "clip detectado antes do Auto-Gain");
+
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    const auto clippedAg = engine2.runAutoGain (48000.0, 5.0);
+    const double elapsed = juce::Time::getMillisecondCounterHiRes() - t0;
+
+    check (clippedAg.clipped, "Auto-Gain marca clip");
+    check (elapsed < 250.0, "Auto-Gain aborta imediatamente em clip (não espera os 5 s)");
+    check (near (clippedAg.recommendedGainDb, 6.4, 0.01),
+           "clip: recua um passo no ganho do canal (10 - 3.6 = 6.4 dB)");
+    check (near (noise.level(), 0.3, 1e-6), "clip: nível do ruído rosa permanece intacto");
+
+    // Parar / Cancelar: stop() antes do runAutoGain não é sobrescrito.
+    AutoEqEngine engine3 (model, noise);
+    engine3.beginAutoGain (5.0);
+    engine3.stop();
+    const double t1 = juce::Time::getMillisecondCounterHiRes();
+    const auto cancelled = engine3.runAutoGain (48000.0, 5.0);
+    const double elapsedCancel = juce::Time::getMillisecondCounterHiRes() - t1;
+
+    check (! cancelled.ok, "Auto-Gain cancelado não reporta ok");
+    check (elapsedCancel < 250.0, "Parar / Cancelar retorna imediatamente");
+    check (near (cancelled.recommendedGainDb, 5.0, 0.01), "cancelado preserva o ganho corrente");
+    check (near (noise.level(), 0.3, 1e-6), "cancelado não altera o ruído rosa");
+
+    // Regressões textuais: motor, UI e Main.
+    const auto engSrc = readRepoSource ("Source/AutoEqEngine.cpp");
+    const auto agBody = sourceFromTo (engSrc, "AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain",
+                                      "std::array<float, 31> AutoEqEngine::computeThirdOctaveBands");
+    check (agBody.isNotEmpty(), "runAutoGain localizado no AutoEqEngine.cpp");
+    check (! agBody.contains ("setLevel"), "runAutoGain não mexe no nível do ruído rosa");
+    check (! agBody.contains ("noise_"), "runAutoGain não referencia o gerador de ruído");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (winSrc.contains ("Parar / Cancelar"), "janela tem botão Parar / Cancelar");
+
+    const auto agUi = sourceFromTo (winSrc, "void AutoEqWindow::updateAutoGainProgress()",
+                                    "void AutoEqWindow::updateMeters()");
+    check (agUi.contains ("applyMeasurementGainDb (db)")
+               && agUi.contains ("applyMeasurementGainDb (finalDb)"),
+           "UI do Auto-Gain aplica o ganho do canal de medição");
+    check (! agUi.contains ("setLevel"), "UI do Auto-Gain não altera o nível do ruído rosa");
+    check (winSrc.contains ("addMeasurementGainRow (panel"), "controle manual de ganho do Input presente");
+    check (winSrc.contains ("addNoiseLevelRow (panel"), "controle manual de nível do ruído presente");
+    check (countOccurrences (winSrc, "addMeasurementGainRow (panel") >= 5,
+           "ganho do Input visível nas 4 etapas + resultado da medição");
+    check (countOccurrences (winSrc, "addNoiseLevelRow (panel") >= 5,
+           "nível do ruído visível nas 4 etapas + resultado da medição");
+    check (! winSrc.contains ("noiseLevelSlider_->setEnabled (false)"),
+           "nível do ruído nunca fica desabilitado dependendo do Auto-Gain");
+
+    const auto mainSrc = readRepoSource ("Source/Main.cpp");
+    const auto gainCb = sourceFromTo (mainSrc, "win->onSetMeasurementGain", "win->reopen();");
+    check (gainCb.contains ("osc.sendParam (ch, pGain"),
+           "Main envia o ganho do Input por /headamp/NN/gain (pGain)");
+    check (gainCb.contains ("paramDef (pGain).lo") && gainCb.contains ("paramDef (pGain).hi"),
+           "Main clampa o ganho em -12..+60 dB");
+}
+
+// ============================================================================
+// Teste 20: Etapa 3 mede SOMENTE a saída selecionada na Etapa 1; a validação
+// de divergência PEQ|GEQ|TEQ ocorre apenas no clique do botão de medir (nunca
+// em "Medir próxima saída" nem ao abrir a etapa).
+// ============================================================================
+static void testEqValidationOnlyOnSelectedMeasureClick()
+{
+    check (autoEqEvaluateMeasureGate (-1, 7, AutoEqMode::GEQ, AutoEqMode::GEQ)
+               == AutoEqMeasureGate::InvalidOutput, "gate: saída inválida");
+    check (autoEqEvaluateMeasureGate (7, 7, AutoEqMode::GEQ, AutoEqMode::GEQ)
+               == AutoEqMeasureGate::InvalidOutput, "gate: saída fora da faixa");
+    check (autoEqEvaluateMeasureGate (0, 7, AutoEqMode::GEQ, AutoEqMode::GEQ)
+               == AutoEqMeasureGate::Ready, "gate: modo igual → pronto (mede direto)");
+    check (autoEqEvaluateMeasureGate (0, 7, AutoEqMode::GEQ, AutoEqMode::PEQ)
+               == AutoEqMeasureGate::ModeDiverged, "gate: GEQ vs PEQ → divergente");
+    check (autoEqEvaluateMeasureGate (2, 7, AutoEqMode::TEQ, AutoEqMode::PEQ)
+               == AutoEqMeasureGate::ModeDiverged, "gate: TEQ vs PEQ → divergente");
+    check (autoEqEvaluateMeasureGate (6, 7, AutoEqMode::PEQ, AutoEqMode::PEQ)
+               == AutoEqMeasureGate::Ready, "gate: PEQ == PEQ → pronto");
+
+    check (autoEqMeasureSelectedButtonLabel ("Bus 3")
+               == juce::String::fromUTF8 ("Medir saída selecionada: Bus 3"),
+           "botão explícito cita a saída selecionada");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (winSrc.isNotEmpty(), "AutoEqWindow.cpp acessível para a regressão da Etapa 3");
+    check (! winSrc.contains (juce::String::fromUTF8 ("Medir próxima saída")),
+           "janela não usa mais 'Medir próxima saída'");
+    check (! winSrc.contains ("onMeasureNext"), "janela não tem mais onMeasureNext");
+
+    const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
+                                  "void AutoEqWindow::showStage3()");
+    check (! s2.contains ("autoEqEvaluateMeasureGate"), "Etapa 2 não valida EQ antes do clique");
+    check (s2.contains ("measureBtn_->onClick = [this]"), "Etapa 2 tem botão Medir (navegação)");
+
+    const auto s3 = sourceFromTo (winSrc, "void AutoEqWindow::showStage3()",
+                                  "void AutoEqWindow::showStage3Result()");
+    check (s3.contains ("autoEqMeasureSelectedButtonLabel (out.name)"),
+           "Etapa 3 usa botão explícito da saída selecionada");
+    check (s3.contains ("onClick = [this] { onMeasureSelectedOutput(); }"),
+           "clique do botão mede a saída selecionada");
+    check (! s3.contains ("autoEqEvaluateMeasureGate"),
+           "Etapa 3 não valida EQ ao abrir (só no clique)");
+
+    const auto onMeasure = sourceFromTo (winSrc, "void AutoEqWindow::onMeasureSelectedOutput()",
+                                         "void AutoEqWindow::performMeasurement");
+    check (onMeasure.contains ("autoEqEvaluateMeasureGate (outIdx, model_.numOutputs(), chosen, actual)"),
+           "validação de EQ no clique usa o gate puro");
+    check (onMeasure.contains ("onShowManualFallback (out.name, outIdx, chosen, actual)"),
+           "divergente → fallback manual no clique");
+    check (onMeasure.contains ("performMeasurement (outIdx)"),
+           "correto → mede direto sem diálogo extra");
+
+    const auto fallback = sourceFromTo (winSrc, "void AutoEqWindow::onShowManualFallback",
+                                        "void AutoEqWindow::confirmMeasurementResult()");
+    check (fallback.contains (juce::String::fromUTF8 ("Já mudei — Medir")),
+           "diálogo oferece alterar novamente e medir");
+    check (fallback.contains ("autoEqBackButtonLabel()"), "diálogo tem Voltar");
+    check (fallback.contains ("showStage2()"), "Voltar no diálogo retorna à Etapa 2");
+    check (fallback.contains ("autoEqFallbackAction (result)"), "diálogo usa o mapeamento de 3 botões");
+}
+
+// ============================================================================
+// Teste 21: botão Voltar em todas as etapas/sub-estados/diálogos (exceto
+// Etapa 1) e closeButtonPressed() limpando o estado e mantendo o canal de
+// MEDIÇÃO fora da reativação de mix/on.
+// ============================================================================
+static void testBackButtonAndCloseKeepRtaMuted()
+{
+    check (autoEqBackButtonLabel() == juce::String::fromUTF8 ("Voltar"), "rótulo do botão Voltar");
+    check (autoEqBackStageTarget (1) == 0, "Etapa 1 não tem Voltar");
+    check (autoEqBackStageTarget (2) == 1, "Voltar da Etapa 2 → Etapa 1");
+    check (autoEqBackStageTarget (3) == 2, "Voltar da Etapa 3 → Etapa 2");
+    check (autoEqBackStageTarget (4) == 3, "Voltar da Etapa 4 → Etapa 3");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    const auto s1 = sourceFromTo (winSrc, "void AutoEqWindow::showStage1()",
+                                  "void AutoEqWindow::showStage2()");
+    const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
+                                  "void AutoEqWindow::showStage3()");
+    const auto s3 = sourceFromTo (winSrc, "void AutoEqWindow::showStage3()",
+                                  "void AutoEqWindow::showStage3Result()");
+    const auto s3r = sourceFromTo (winSrc, "void AutoEqWindow::showStage3Result()",
+                                   "void AutoEqWindow::showStage4()");
+    const auto s4 = sourceFromTo (winSrc, "void AutoEqWindow::showStage4()",
+                                  "void AutoEqWindow::onSelectOutput");
+
+    check (! s1.contains ("addBackButton"), "Etapa 1 não tem Voltar (retorno é início/fechamento)");
+    check (s2.contains ("addBackButton") && s2.contains ("showStage1()"),
+           "Etapa 2: Voltar funcional → Etapa 1");
+    check (s2.contains ("lifecycle_.panicStopPinkNoise()") && s2.contains ("cancelAutoGain()"),
+           "Voltar da Etapa 2 silencia e cancela o Auto-Gain");
+    check (s3.contains ("addBackButton") && s3.contains ("showStage2()"),
+           "Etapa 3: Voltar funcional → Etapa 2");
+    check (s3r.contains ("addBackButton") && s3r.contains ("showStage2()"),
+           "resultado da Etapa 3: Voltar funcional → Etapa 2");
+    check (s4.contains ("addBackButton") && s4.contains ("showStage3()"),
+           "Etapa 4: Voltar funcional → Etapa 3");
+
+    const auto fallback = sourceFromTo (winSrc, "void AutoEqWindow::onShowManualFallback",
+                                        "void AutoEqWindow::confirmMeasurementResult()");
+    check (fallback.contains ("withButton (autoEqBackButtonLabel())"),
+           "diálogo de fallback tem Voltar");
+
+    // close()/closeButtonPressed(): limpa estado e mantém o canal de MEDIÇÃO mutado.
+    AutoEqLifecycle lc;
+    int detachCalls = 0, restoreCalls = 0;
+    lc.onDetach = [&] { ++detachCalls; };
+    lc.onRestore = [&] { ++restoreCalls; };
+
+    std::array<bool, kNumChannels> mixOn;
+    mixOn.fill (true);
+    const int measurementCh = 8;
+    lc.setMixSnapshot (autoEqCaptureMixOn (mixOn, measurementCh));
+
+    lc.open();
+    lc.startNoise (0.6f, 0.0);
+    for (int i = 0; i < 128; ++i)
+        lc.noise().nextSample();
+    check (lc.isNoiseActive(), "fechar: ruído ativo antes");
+
+    const bool closed = lc.close();
+    check (closed, "fechar: close() executa uma vez");
+    check (! lc.isNoiseActive() && ! lc.isNoiseAttached(),
+           "fechar: ruído parado e Player desanexado");
+    check (lc.noise().nextSample() == 0.0f && lc.noise().currentGain() == 0.0f,
+           "fechar: silêncio imediato");
+    check (lc.isClosedOrDestroyed() && lc.isShutdownDone(),
+           "fechar: estado limpo e shutdown concluído");
+    check (detachCalls == 1, "fechar: detach do Player");
+    check (restoreCalls == 1, "fechar: restore seguro chamado");
+
+    const auto restored = lc.restoredMixOn();
+    check (! restored[(size_t) measurementCh],
+           "fechar: canal de MEDIÇÃO permanece MUTADO (fora de mix/on)");
+
+    bool othersOn = true;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+        if (ch != measurementCh && ! restored[(size_t) ch])
+            othersOn = false;
+    check (othersOn, "fechar: demais canais reativados");
+
+    check (! lc.close() && restoreCalls == 1, "fechar: idempotente (restore não repete)");
+
+    // Regressão textual: janela + Main preservam o canal de medição mutado.
+    const auto closeBody = sourceFromTo (winSrc, "void AutoEqWindow::closeButtonPressed()",
+                                         "void AutoEqWindow::requestShutdown()");
+    check (closeBody.contains ("safeShutdown()") && closeBody.contains ("MessageManager::callAsync"),
+           "closeButtonPressed: shutdown seguro + destruição assíncrona");
+
+    const auto mainSrc = readRepoSource ("Source/Main.cpp");
+    const auto restoreBody = sourceFromTo (mainSrc, "void restoreAutoEqSnapshot()",
+                                           "// Atualização pelo próprio app");
+    check (restoreBody.contains ("autoEqRestoreMixOnExcludingRta"),
+           "Main exclui o canal de medição da reativação de mix/on");
+    check (mainSrc.contains ("AutoEqWindow::requestCloseInstance()"),
+           "requestQuit fecha o AutoEQ pelo caminho seguro");
+}
+
 // ============================================================================
 static int runTests()
 {
@@ -967,6 +1496,12 @@ static int runTests()
     testThirdOctaveBandsAndClamp();
     testBandLabelsNoCollision();
     testPhantomManualOnly();
+    testStage1LabelsAndFullRangeDefault();
+    testPanicStopPinkNoiseAfterStart();
+    testMeasurementOkStopsNoiseAndKeepsReMeasure();
+    testAutoGainSeparatesInputGainFromNoiseLevel();
+    testEqValidationOnlyOnSelectedMeasureClick();
+    testBackButtonAndCloseKeepRtaMuted();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

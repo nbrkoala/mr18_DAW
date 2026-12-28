@@ -4748,6 +4748,32 @@ private:
             return true;
         };
 
+        // Ganho do canal de medição (Input (microfone)): controle manual
+        // separado do nível do ruído rosa. Único endereço OSC auditado:
+        // /headamp/NN/gain (pGain, Conv::Lin, -12..+60 dB), canal físico 1..16.
+        // O Auto-Gain da janela também aplica o ganho por este callback.
+        win->onGetMeasurementGain = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                    (int ch) -> double
+        {
+            if (safe == nullptr || ch < 0 || ch >= 16)
+                return 0.0;
+
+            return safe->session[ch].p[(size_t) pGain];
+        };
+
+        win->onSetMeasurementGain = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                    (int ch, double gainDb) -> bool
+        {
+            if (safe == nullptr || ch < 0 || ch >= 16)
+                return false;
+
+            const double v = juce::jlimit (paramDef (pGain).lo, paramDef (pGain).hi, gainDb);
+            safe->session[ch].p[(size_t) pGain] = v;
+            safe->osc.sendParam (ch, pGain, v);   // /headamp/NN/gain
+            safe->session.sendChangeMessage();
+            return true;
+        };
+
         win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)
         win->toFront (true);
     }

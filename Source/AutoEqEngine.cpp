@@ -50,8 +50,12 @@ namespace
 }
 
 AutoEqEngine::AutoEqEngine (AutoEqModel& model, PinkNoiseGenerator& noise)
-    : model_ (model), noise_ (noise)
+    : model_ (model)
 {
+    // O Auto-Gain atua exclusivamente no ganho do canal de medição (via UI/OSC);
+    // o nível do ruído rosa é controle manual separado e nunca é alterado aqui.
+    (void) noise;
+
     rtaLevels_.fill (kAutoEqFloorDb);
     liveSentDb_.fill (kAutoEqFloorDb);
     liveCapturedDb_.fill (kAutoEqFloorDb);
@@ -157,18 +161,22 @@ void AutoEqEngine::updateRmsAndClip (const float* samples, int n)
     }
 
     const float rms = std::sqrt ((float) (sumSq / (double) n));
-    rmsDb_ = linearToDbfs (rms);
+    rmsDb_.store (linearToDbfs (rms), std::memory_order_relaxed);
 
     // Clip: pico >= -0.1 dBFS (0.99).
     if (peak >= 0.99f)
         clip_.store (true, std::memory_order_relaxed);
 
     // SNR aproximado: nível RMS acima do piso (-90 dBFS de referência).
-    snrDb_ = rmsDb_ - (-90.0f);
+    snrDb_ = linearToDbfs (rms) - (-90.0f);
 }
 
-void AutoEqEngine::beginAutoGain()
+void AutoEqEngine::beginAutoGain (double startGainDb)
 {
+    // O alvo do Auto-Gain é o GANHO DO CANAL DE MEDIÇÃO (pré), não o ruído.
+    const double start = autoEqClampMeasurementGainDb (startGainDb);
+    autoGainDb_.store (start, std::memory_order_release);
+    autoGainClipped_.store (false, std::memory_order_release);
     stopRequested_.store (false, std::memory_order_release);
     clip_.store (false, std::memory_order_relaxed);
     autoGainPrepared_.store (true, std::memory_order_release);
@@ -177,50 +185,78 @@ void AutoEqEngine::beginAutoGain()
 
 AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, double seconds)
 {
-    (void) sampleRate;   // o nível do ruído é absoluto (0..1); a taxa só afeta o fade
+    (void) sampleRate;   // os passos são em dB do pré; a taxa não altera o alvo
 
     AutoGainResult result;
     result.ok = false;
-    result.recommendedLevel = 0.0f;
     result.clipped = false;
 
     // Chamada direta (testes / sem beginAutoGain): inicializa o estado aqui.
     // Quando a janela chamou beginAutoGain() antes de lançar a thread, preserva
-    // o stopRequested_ (um cancelamento imediato não pode ser sobrescrito).
+    // o stopRequested_ (um cancelamento imediato não pode ser sobrescrito) e o
+    // ganho inicial informado.
     if (! autoGainPrepared_.exchange (false, std::memory_order_acq_rel))
     {
+        autoGainClipped_.store (false, std::memory_order_release);
+        autoGainDb_.store (autoEqClampMeasurementGainDb (autoGainDb_.load (std::memory_order_acquire)),
+                           std::memory_order_release);
         stopRequested_.store (false, std::memory_order_release);
         measuring_.store (true, std::memory_order_release);
         clip_.store (false, std::memory_order_relaxed);
     }
 
+    const double minDb = autoEqMeasurementGainMinDb();
+    const double maxDb = autoEqMeasurementGainMaxDb();
     const int steps = 20;
+    const double stepDb = (maxDb - minDb) / (double) steps;   // 3,6 dB por passo
     const double stepMs = juce::jmax (1.0, seconds * 1000.0 / (double) steps);
-    float level = 0.01f;
-    noise_.setLevel (level);
+    double gainDb = autoEqClampMeasurementGainDb (autoGainDb_.load (std::memory_order_acquire));
+    bool clippedAbort = false;
 
-    for (int s = 0; s < steps; ++s)
+    // Alvo de nível de entrada: ~-18 dBFS RMS. Ao atingi-lo sem clip, para de
+    // subir (não precisa espremer o pré até o máximo).
+    constexpr float kTargetCapturedRmsDb = -18.0f;
+
+    for (int s = 0; s < steps && ! clippedAbort; ++s)
     {
         if (stopRequested_.load (std::memory_order_acquire))
             break;
 
-        // Passo curto de subida; aborto imediato em clip.
+        // Aborto IMEDIATO em clip no início do passo: recua um passo e para.
         if (clip_.load (std::memory_order_relaxed))
         {
-            result.clipped = true;
-            level = juce::jmax (0.0f, level - 0.05f);
+            clippedAbort = true;
+            gainDb = juce::jmax (minDb, gainDb - stepDb);
+            autoGainDb_.store (gainDb, std::memory_order_release);
             break;
         }
 
-        level = juce::jmin (1.0f, level + 0.045f);
-        noise_.setLevel (level);
+        const float captured = rmsDb_.load (std::memory_order_relaxed);
+
+        if (captured > -90.0f && captured >= kTargetCapturedRmsDb)
+            break;   // alvo de captação atingido sem clip
+
+        if (gainDb >= maxDb - 0.001)
+            break;   // já está no máximo do pré
+
+        gainDb = juce::jmin (maxDb, gainDb + stepDb);
+        autoGainDb_.store (gainDb, std::memory_order_release);
 
         // Dorme em fatias curtas (5 ms) para que stop()/cancelar interrompa
         // o ciclo quase imediatamente, sem esperar o passo inteiro (~250 ms).
+        // O clip é verificado em cada fatia (aborto imediato).
         int remainingMs = (int) stepMs;
 
         while (remainingMs > 0 && ! stopRequested_.load (std::memory_order_acquire))
         {
+            if (clip_.load (std::memory_order_relaxed))
+            {
+                clippedAbort = true;
+                gainDb = juce::jmax (minDb, gainDb - stepDb);
+                autoGainDb_.store (gainDb, std::memory_order_release);
+                break;
+            }
+
             const int slice = juce::jmin (remainingMs, 5);
             juce::Thread::sleep (slice);
             remainingMs -= slice;
@@ -229,20 +265,19 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
         if (stopRequested_.load (std::memory_order_acquire))
             break;
 
-        if (onProgress)
+        if (! clippedAbort && onProgress)
             onProgress (2, (double) (s + 1) / (double) steps,
-                        juce::String::fromUTF8 ("Auto-Gain: nível ")
-                            + juce::String (linearToDbfs (level, -90.0f), 1) + " dB");
+                        juce::String::fromUTF8 ("Auto-Gain (ganho do Input): ")
+                            + juce::String (gainDb, 1) + " dB");
     }
 
     const bool stopped = stopRequested_.load (std::memory_order_acquire);
-    result.ok = ! stopped;
-    result.recommendedLevel = level;
-    result.clipped = result.clipped || clip_.load (std::memory_order_relaxed);
 
-    // Cancelado: não sobrescreve o nível do ruído (o desligamento já foi pedido).
-    if (! stopped)
-        noise_.setLevel (result.clipped ? juce::jmax (0.0f, level - 0.05f) : level);
+    // Nota: o nível do ruído rosa NUNCA é alterado aqui (controle separado).
+    result.ok = ! stopped;
+    result.clipped = clippedAbort || (clip_.load (std::memory_order_relaxed) && ! stopped);
+    result.recommendedGainDb = autoGainDb_.load (std::memory_order_acquire);
+    autoGainClipped_.store (result.clipped, std::memory_order_release);
 
     measuring_.store (false, std::memory_order_release);
     return result;
