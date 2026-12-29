@@ -24,13 +24,13 @@
 // Biquad (direta II transposta) usado pelos filtros de 1/3 de oitava.
 struct AutoEqBiquad { float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f; };
 
-// Limites da correção AutoEQ: cortes até -15 dB (fixo); o reforço (boost) é
-// CONFIGURÁVEL até o teto físico OSC de +15 dB, com padrão SEGURO de +3 dB
-// (evita realimentação acústica e estouro de headroom). O limite ativo vem do
-// AutoEqModel::maxBoostDb() e é passado a autoEqComputeCorrection(); o valor
-// abaixo é apenas o padrão seguro quando nenhum limite é informado.
-inline constexpr float kAutoEqMaxBoostDb = 3.0f;    // padrão seguro (+3 dB)
-inline constexpr float kAutoEqMaxCutDb   = 15.0f;   // corte fixo (-15 dB)
+// Limites da correção AutoEQ: faixa física COMPLETA do GEQ da mesa, -15..+15 dB
+// (corte e reforço). NÃO há trava artificial em +3 dB — o limite nativo de
+// reforço é +15 dB (teto físico OSC), confirmado em hardware (MR18V2 fw 1.26).
+// autoEqComputeCorrection() clampeia a [-kAutoEqMaxCutDb, maxBoostDb]; o padrão
+// é a faixa completa. O AutoEqModel::maxBoostDb() também é +15 dB por padrão.
+inline constexpr float kAutoEqMaxBoostDb = 15.0f;   // limite nativo de reforço (+15 dB)
+inline constexpr float kAutoEqMaxCutDb   = 15.0f;   // corte (-15 dB)
 inline constexpr float kAutoEqFloorDb    = -120.0f;
 
 // Curvas resultantes da comparação enviado (ruído rosa) x captado (microfone):
@@ -48,8 +48,8 @@ struct AutoEqCurveCorrection
     bool hasCaptured = false;
 };
 
-// `maxBoostDb` = limite de reforço ativo (padrão seguro +3 dB; até +15 dB no
-// teto físico OSC). O corte é fixo em -15 dB.
+// `maxBoostDb` = limite de reforço ativo (faixa física completa do GEQ da mesa:
+// padrão +15 dB; corte fixo -15 dB. Sem trava artificial em +3 dB).
 AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sentDb,
                                                const std::array<float, 31>& capturedDb,
                                                float maxBoostDb = kAutoEqMaxBoostDb);

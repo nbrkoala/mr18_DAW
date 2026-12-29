@@ -12,11 +12,12 @@
 // Frequências centrais padrão das 1/3 de oitava (20 Hz .. 20 kHz).
 extern const double kGeqFreqs[31];
 
-// Limites de boost/corte da correção AutoEQ. O GEQ nativo/FX da mesa aceita
-// fisicamente -15..+15 dB; o REFORÇO (boost) é configurável até o teto físico
-// +15 dB, com padrão SEGURO de +3 dB (evita realimentação/headroom). O corte é
-// fixo em -15 dB. A correção é clampeada a [-15, maxBoostDb].
-inline constexpr float kAutoEqBoostDefaultDb     = 3.0f;   // padrão seguro (+3 dB)
+// Limites de boost/corte da correção AutoEQ. O GEQ nativo/FX da mesa aceita a
+// faixa física completa -15..+15 dB — NÃO há trava artificial em +3 dB. O
+// limite de reforço nativo é +15 dB (teto físico OSC) e o corte é -15 dB. A
+// correção é clampeada a [-15, +15] dB. (O seletor "Reforço máx." foi removido;
+// maxBoostDb() fica no teto físico +15 dB por padrão.)
+inline constexpr float kAutoEqBoostDefaultDb     = 15.0f;  // limite nativo (+15 dB)
 inline constexpr float kAutoEqBoostPhysicalMaxDb = 15.0f;  // teto físico OSC (+15 dB)
 inline constexpr float kAutoEqCutDb              = 15.0f;  // corte (fixo, -15 dB)
 
@@ -596,8 +597,8 @@ struct AutoEqFxApplyStep
 };
 
 // Sequência completa de aplicação direta no slot FX (tipo → bandas → masters →
-// insert sel → insert on). Clamps de correção do AutoEQ (-15 dB cut até
-// `maxBoostDb` de reforço, padrão +3 / máx +15) aplicados antes da escala OSC;
+// insert sel → insert on). Clamps de correção do AutoEQ (faixa nativa completa
+// -15..+15 dB; `maxBoostDb` padrão +15) aplicados antes da escala OSC;
 // masters sempre flat (0 dB).
 inline std::vector<AutoEqFxApplyStep> autoEqBuildFxApplySteps (int fxSlotOneBased,
                                                                AutoEqFxMode mode,
@@ -612,7 +613,7 @@ inline std::vector<AutoEqFxApplyStep> autoEqBuildFxApplySteps (int fxSlotOneBase
     // 1) Tipo do engine do slot.
     steps.push_back ({ autoEqFxTypeAddress (slot), (float) autoEqFxTypeForMode (mode), true });
 
-    // 2) Bandas (corte -15 dB fixo; reforço até `maxBoostDb`, clamp +3..+15).
+    // 2) Bandas (corte -15 dB fixo; reforço até `maxBoostDb`, clamp -15..+15).
     const auto clampGain = [maxBoostDb] (float db)
     {
         return juce::jlimit (-kAutoEqCutDb, juce::jlimit (0.0f, kAutoEqBoostPhysicalMaxDb, maxBoostDb), db);
@@ -884,7 +885,7 @@ inline std::vector<AutoEqNativeStep> autoEqBuildNativeApplySteps (int busIndex,
     std::vector<AutoEqNativeStep> steps;
     steps.reserve (33);
 
-    // Reforço clampeado ao limite configurado (padrão +3, máx físico +15 dB).
+    // Reforço clampeado ao limite da faixa nativa (padrão +15 dB = teto OSC).
     const float boost = juce::jlimit (0.0f, kAutoEqBoostPhysicalMaxDb, maxBoostDb);
 
     for (int b = 0; b < 31; ++b)
@@ -1265,11 +1266,11 @@ public:
     double geqGain (int band) const;
     void setGeqGain (int band, double gainDb);
 
-    // ---------- Reforço máximo de boost (configurável) ----------
-    // Limite de reforço (dB) da correção AutoEQ. Padrão SEGURO +3 dB; teto
-    // físico OSC +15 dB (corte fixo -15 dB). Presets típicos: +3/+6/+12/+15.
-    // `reset()` NÃO o altera (como o modo); uma NOVA janela (após fechar no X)
-    // volta ao padrão seguro +3 dB.
+    // ---------- Limite de reforço (faixa nativa completa) ----------
+    // Limite de reforço (dB) da correção AutoEQ: a faixa física COMPLETA do GEQ
+    // da mesa, -15..+15 dB (padrão +15 dB — sem trava artificial em +3 dB; o
+    // seletor "Reforço máx." da Etapa 4 foi removido). `setMaxBoostDb` mantém-se
+    // como API de teste/integração. `reset()` NÃO o altera (como o modo).
     float maxBoostDb() const { return maxBoostDb_; }
     void setMaxBoostDb (float db);   // clampeia a [0, kAutoEqBoostPhysicalMaxDb]
 
@@ -1286,7 +1287,7 @@ private:
     int rtaChannel_ = 16;   // canal 17 (aux estéreo / candidato a RTA) por padrão
     AutoEqMode mode_ = AutoEqMode::GEQ;
     bool active_ = false;
-    float maxBoostDb_ = kAutoEqBoostDefaultDb;   // reforço máx. (padrão seguro +3 dB)
+    float maxBoostDb_ = kAutoEqBoostDefaultDb;   // limite de reforço (padrão +15 dB = faixa nativa)
     juce::Array<int> queue_;   // índices de outputs_ na ordem da fila
 
     void rebuildQueue();

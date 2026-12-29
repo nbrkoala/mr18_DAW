@@ -1846,7 +1846,9 @@ void AutoEqWindow::showStage2()
     graph_->setBounds (20, 354, juce::jmax (200, W - 40),
                        juce::jmax (90, H - 420));
 
-    addBackButton (panel, W - 270, H - 56, 110, 36,
+    // Voltar SEMPRE no canto inferior esquerdo (mesma posição das Etapas 3/4),
+    // alinhado à linha do botão de ação à direita — evita "saltos" entre telas.
+    addBackButton (panel, 20, H - 56, 110, 36,
                    [this]
                    {
                        // Voltar à configuração: silencia o ruído e cancela o
@@ -2115,8 +2117,9 @@ void AutoEqWindow::showStage4()
     const int areaX = 20;
     const int areaW = juce::jmax (200, W - 40);
 
-    // Limite de reforço ATIVO (configurável; padrão seguro +3 dB, teto OSC +15 dB).
-    const double boostMax = (double) model_.maxBoostDb();
+    // Faixa nativa do GEQ da mesa: -15 dB (corte) a +15 dB (reforço) — sem trava
+    // artificial. maxBoostDb() é o teto físico (+15 dB) por padrão.
+    const double boostMax = (double) model_.maxBoostDb();   // +15 dB (teto físico OSC)
 
     // Seletor de curva do gráfico (só Dual): L ou R.
     if (dual)
@@ -2179,7 +2182,7 @@ void AutoEqWindow::showStage4()
         for (int b = 0; b < 31; ++b)
         {
             auto* slider = new juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox);
-            slider->setRange (-15.0, boostMax, 0.5);   // corte -15 dB; reforço até boostMax (+3..+15)
+            slider->setRange (-15.0, boostMax, 0.5);   // faixa nativa -15..+15 dB (sem trava +3)
             slider->setValue (side == 0 ? (double) fxCorrL_[(size_t) b]
                                         : (double) fxCorrR_[(size_t) b]);
             slider->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
@@ -2228,8 +2231,8 @@ void AutoEqWindow::showStage4()
     auto* legend = new juce::Label();
     legend->setText (juce::String::fromUTF8 (
         "Antes = resposta captada relativa à referência · Correção aplicada = 31 faders "
-        "(reforço máx. +") + juce::String (boostMax, 0) + juce::String::fromUTF8 (
-        " dB / corte até -15 dB) · Depois = antes + correção (estimada)."),
+        "(faixa nativa -15 dB a +") + juce::String (boostMax, 0) + juce::String::fromUTF8 (
+        " dB) · Depois = antes + correção (estimada)."),
         juce::dontSendNotification);
     legend->setFont (juce::Font (10.5f));
     legend->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
@@ -2242,9 +2245,11 @@ void AutoEqWindow::showStage4()
     addMeasurementGainRow (panel, gainY);
     addNoiseLevelRow (panel, gainY + 32);
 
-    // Faixa persistente de status da mesa + duas linhas de controles/ ações.
+    // Faixa persistente de status da mesa + duas linhas de controles/ações +
+    // Voltar NO canto inferior esquerdo (mesma posição das Etapas 2/3/3-result).
+    // Rodapé em 3 linhas: badge → A/B + auxiliares → Voltar + ações.
     const int badgeY = H - 110;
-    const int abRowY = H - 82;
+    const int abRowY = H - 88;
     const int actionsY = H - 44;
 
     // Badge/faixa persistente: "Mesa: ..." (atualizado em Aplicar, Aplicar e
@@ -2256,7 +2261,7 @@ void AutoEqWindow::showStage4()
     deskBadge->setOpaque (true);
     deskBadge->setInterceptsMouseClicks (false, false);
     panel->addAndMakeVisible (deskBadge);
-    deskBadge->setBounds (areaX, badgeY, areaW, 22);
+    deskBadge->setBounds (areaX, badgeY, areaW, 16);
     deskStatusLabel_ = deskBadge;
 
     // Seletor A/B EXCLUSIVO em dois segmentos (substitui o checkbox "A/B"):
@@ -2303,7 +2308,9 @@ void AutoEqWindow::showStage4()
     reBtn->setBounds (552, abRowY, 84, 30);
 
     // Voltar à Etapa 3 (medição), preservando a última medição/curvas.
-    addBackButton (panel, W - 110, abRowY, 90, 30,
+    // POSIÇÃO FIXA (20, H-56) — idêntica às Etapas 2/3/3-result (sem saltos
+    // entre telas); a linha de ações à direita continua em actionsY.
+    addBackButton (panel, 20, H - 56, 110, 36,
                    [this] { maybeRestoreOnNavigate(); showStage3(); });
 
     // Manter correção ao sair (se desmarcado, Aplicar e fechar restaura).
@@ -2320,55 +2327,9 @@ void AutoEqWindow::showStage4()
             onStatus (autoEqDeskStatusLabel (deskStatus_));
     };
     panel->addAndMakeVisible (keepBtn);
-    keepBtn->setBounds (20, actionsY, 190, 30);
-
-    // Reforço máximo de boost (configurável): padrão SEGURO +3 dB, teto físico
-    // OSC +15 dB. Presets +3/+6/+12/+15. Ao trocar, clampeia as correções
-    // existentes ao novo limite e reconstrói a Etapa 4 (faixa dos faders +
-    // legenda + próxima medição passam a usar o limite ativo).
-    auto* boostLabel = new juce::Label();
-    boostLabel->setText (juce::String::fromUTF8 ("Reforço máx.:"), juce::dontSendNotification);
-    boostLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    boostLabel->setBounds (220, actionsY + 5, 92, 20);
-    panel->addAndMakeVisible (boostLabel);
-
-    auto* boostBox = new juce::ComboBox();
-    boostBox->addItem ("+3 dB", 3);
-    boostBox->addItem ("+6 dB", 6);
-    boostBox->addItem ("+12 dB", 12);
-    boostBox->addItem ("+15 dB", 15);
-    boostBox->setSelectedId (juce::jlimit (3, 15, (int) std::lround (model_.maxBoostDb())),
-                             juce::dontSendNotification);
-    boostBox->setTooltip (juce::String::fromUTF8 (
-        "Limite máximo de REFORÇO (boost) da correção. Padrão seguro +3 dB (evita "
-        "realimentação/headroom); o GEQ da mesa aceita até +15 dB (teto físico OSC). "
-        "O corte é fixo em -15 dB. Trocar clampeia as correções atuais e a próxima "
-        "medição usa o novo limite (Re-medir para aplicar)."));
-    boostBox->onChange = [this, boostBox]
-    {
-        model_.setMaxBoostDb ((float) boostBox->getSelectedId());
-
-        // Clampeia as correções existentes ao novo limite (mantém coerência
-        // faders × range) e sincroniza o store GEQ do modelo.
-        const float lim = model_.maxBoostDb();
-        for (int b = 0; b < 31; ++b)
-        {
-            fxCorrL_[(size_t) b] = juce::jlimit (-15.0f, lim, fxCorrL_[(size_t) b]);
-            fxCorrR_[(size_t) b] = juce::jlimit (-15.0f, lim, fxCorrR_[(size_t) b]);
-            model_.setGeqGain (b, (double) fxCorrL_[(size_t) b]);
-        }
-
-        // Reconstrói a Etapa 4 fora do callback do combo (nunca destrói o
-        // emissor dentro do onChange): nova faixa dos faders + legenda.
-        juce::Component::SafePointer<AutoEqWindow> safe (this);
-        juce::MessageManager::callAsync ([safe]
-        {
-            if (safe != nullptr && safe->stage_ == Stage::Stage4)
-                safe->showStage4();
-        });
-    };
-    panel->addAndMakeVisible (boostBox);
-    boostBox->setBounds (315, actionsY, 88, 28);
+    // Deslocado à direita: o canto inferior esquerdo (20, H-56) é do Voltar,
+    // em posição fixa em todas as etapas.
+    keepBtn->setBounds (140, actionsY, 190, 30);
 
     // Aplicar (aplica/envia sem fechar, permitindo comparar em A/B) e
     // Aplicar e fechar (substitui o antigo botão de parar ruído no canto
@@ -3120,7 +3081,7 @@ void AutoEqWindow::refreshFxReadbackSnapshot()
 }
 
 // Sequência completa de aplicação direta no slot FX: tipo do engine → bandas
-// (clamp +3/-15 dB) → masters flat → insert sel → insert on na saída
+// (clamp -15/+15 dB) → masters flat → insert sel → insert on na saída
 // selecionada. Badge honesto: contagem de comandos enviados ou endereço EXATO
 // falho; confirmação por readback (tipo + insert on) dentro de 3 s.
 void AutoEqWindow::applyFxToDesk (bool restoring)
@@ -3297,6 +3258,14 @@ void AutoEqWindow::abortNativeFlow (const juce::String& msg)
     nativeVerifyPending_ = false;
     nativeMeasureAfterReady_ = false;
 
+    // Restore seguro em ERRO: se a mesa PODE ter sido alterada (já enviámos
+    // passos de flat — nativeDeskModified_), devolve o snapshot lido antes de
+    // abortar (eq/mode + eq/on + 31 bandas; religa o insert se foi desligado
+    // para medir). Idempotente: com nativeDeskModified_ falso nada é feito
+    // (ex.: timeout de snapshot — nesse caso nada foi escrito na mesa).
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeDeskModified_ && ! nativeApplied_)
+        restoreNativeToDesk();
+
     if (onStatus)
         onStatus (msg);
 }
@@ -3306,6 +3275,14 @@ void AutoEqWindow::startNativeMeasureFlow()
 {
     if (nativeFlow_ != NativeFlow::Idle && nativeFlow_ != NativeFlow::Ready)
         return;   // já em andamento
+
+    // Nunca fotografa uma mesa que SABEMOS que alterámos: se uma tentativa
+    // anterior deixou o GEQ flat sem aplicar (nativeDeskModified_), restaura o
+    // snapshot primeiro — caso contrário o novo snapshot capturaria o flat e o
+    // EQ original da saída se perderia. restoreNativeToDesk() já devolve o
+    // fluxo a Idle; a sequência recomeça limpa logo abaixo.
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeDeskModified_ && ! nativeApplied_)
+        restoreNativeToDesk();
 
     const int bus = nativeBusIndex();
     nativeSnapshot_ = AutoEqNativeSnapshot {};
@@ -3394,7 +3371,12 @@ void AutoEqWindow::advanceNativeFlow()
                                            0.0f, true);
 
                     // Zerar para flat + readback (confirmar antes do ruído).
+                    // A mesa é marcada como MODIFICADA já no ENVIO do flat (não
+                    // só na confirmação): se o readback falhar/estourar o timeout,
+                    // abortNativeFlow restaura o snapshot — a mesa nunca fica
+                    // flat sem restauração garantida.
                     safe->nativeFlow_ = NativeFlow::FlatZero;
+                    safe->nativeDeskModified_ = true;
                     safe->nativeDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + 3000.0;
 
                     for (const auto& s : autoEqBuildNativeFlatSteps (safe->nativeSnapshot_.busIndex))
@@ -3407,7 +3389,10 @@ void AutoEqWindow::advanceNativeFlow()
             }
 
             // Sem insert (ou já perguntado nesta saída): zerar para flat.
+            // Marcada como MODIFICADA já no ENVIO (ver comentário no caminho
+            // assíncrono do diálogo de insert): timeout → abort restaura.
             nativeFlow_ = NativeFlow::FlatZero;
+            nativeDeskModified_ = true;
             nativeDeadlineMs_ = now + 3000.0;
 
             for (const auto& s : autoEqBuildNativeFlatSteps (nativeSnapshot_.busIndex))
@@ -3598,8 +3583,10 @@ void AutoEqWindow::verifyNativeApply()
 // estado lido; religa o insert se foi desligado para medir. Idempotente.
 void AutoEqWindow::restoreNativeToDesk()
 {
-    if (nativeFlow_ == NativeFlow::Snapshot || nativeFlow_ == NativeFlow::FlatZero)
-        nativeFlow_ = NativeFlow::Idle;   // aborta a sequência de medição em curso
+    // Aborta QUALQUER estado da sequência de medição: após restaurar, a mesa
+    // NÃO está mais flat — uma nova medição precisa recomeçar pelo snapshot
+    // (nunca medir sobre um desk restaurado com o fluxo antigo em "Ready").
+    nativeFlow_ = NativeFlow::Idle;
 
     if (! nativeDeskModified_)
     {

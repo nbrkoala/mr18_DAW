@@ -168,7 +168,7 @@ void AutoEqModel::setGeqGain (int band, double gainDb)
 
 void AutoEqModel::setMaxBoostDb (float db)
 {
-    // Clampeia ao teto físico OSC (+15 dB); padrão seguro +3 dB.
+    // Clampeia ao teto físico OSC (+15 dB); padrão = faixa nativa (+15 dB).
     const float clamped = juce::jlimit (0.0f, kAutoEqBoostPhysicalMaxDb, db);
 
     if (std::abs (clamped - maxBoostDb_) > 0.0001f)   // tolerância (sem == float)

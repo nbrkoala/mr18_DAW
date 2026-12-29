@@ -437,12 +437,13 @@ static void testEngine()
     check (m.outputName == "Main LR", "medição nome = Main LR");
     check (m.busIndex == -1, "medição busIndex = -1");
 
-    // Correção limitada: cortes até -15 dB, reforços até +3 dB.
+    // Correção limitada à faixa NATIVA COMPLETA: cortes até -15 dB, reforços
+    // até +15 dB (sem trava artificial em +3).
     bool withinLimit = true;
     for (int b = 0; b < 31; ++b)
-        if (m.correctionDb[(size_t) b] < -15.0f || m.correctionDb[(size_t) b] > 3.0f)
+        if (m.correctionDb[(size_t) b] < -15.0f || m.correctionDb[(size_t) b] > 15.0f)
             withinLimit = false;
-    check (withinLimit, "correção limitada a [-15, +3] dB");
+    check (withinLimit, "correção limitada à faixa nativa [-15, +15] dB");
 
     // Medição de saída inválida.
     auto mBad = engine.measureOutput (99, 0.001);
@@ -656,7 +657,8 @@ static void testLifecycleStage2ToStage4StopAndClose()
 
 // ============================================================================
 // Teste 13: análise espectral 1/3 de oitava com sinal real (enviado x captado)
-// via pocketfft + clamp de reforço em +3 dB (corte até -15 dB).
+// via pocketfft + clamp da faixa nativa -15/+15 dB (reforço até +15, corte até
+// -15; sem trava artificial em +3).
 // ============================================================================
 static void testThirdOctaveBandsAndClamp()
 {
@@ -715,23 +717,24 @@ static void testThirdOctaveBandsAndClamp()
     check (allFloor, "silêncio → todas as bandas no piso");
 
     // Clamp de correção: referência plana; captado com dip profundo em uma
-    // banda e pico grande em outra (média zero) → +3 dB máx e -15 dB mín.
+    // banda e pico grande em outra (média zero) → +15 dB máx e -15 dB mín
+    // (faixa nativa completa do GEQ da mesa).
     std::array<float, 31> sentFlat {};
     std::array<float, 31> captured {};
     sentFlat.fill (-20.0f);
     captured.fill (-20.0f);
-    captured[0] = -60.0f;    // dip profundo → pede reforço > +3 dB
+    captured[0] = -60.0f;    // dip profundo → pede reforço > +15 dB
     captured[30] = 20.0f;    // pico grande → pede corte > 15 dB
 
     const auto corr = autoEqComputeCorrection (sentFlat, captured);
     check (corr.hasSent && corr.hasCaptured, "curva: enviado e captado detectados");
-    check (near (corr.correctionDb[0], +3.0, 0.01), "reforço saturado no clamp de +3 dB");
+    check (near (corr.correctionDb[0], +15.0, 0.01), "reforço saturado no clamp nativo de +15 dB");
     check (near (corr.correctionDb[30], -15.0, 0.01), "corte saturado no clamp de -15 dB");
 
     bool within = true;
     for (int b = 0; b < 31; ++b)
     {
-        if (corr.correctionDb[(size_t) b] > 3.0f + 0.001f
+        if (corr.correctionDb[(size_t) b] > 15.0f + 0.001f
             || corr.correctionDb[(size_t) b] < -15.0f - 0.001f)
             within = false;
 
@@ -744,18 +747,18 @@ static void testThirdOctaveBandsAndClamp()
         if (corr.afterDb[(size_t) b] < kAutoEqFloorDb - 0.01f)
             within = false;
     }
-    check (within, "todas as bandas dentro de [-15, +3] e Depois = Antes + correção");
+    check (within, "todas as bandas dentro de [-15, +15] e Depois = Antes + correção");
 
-    // Banda sem nenhum sinal captado (piso) pede reforço máximo (+3 dB).
+    // Banda sem nenhum sinal captado (piso) pede reforço máximo (+15 dB nativo).
     std::array<float, 31> capturedFloor {};
     for (int b = 0; b < 31; ++b)
         capturedFloor[(size_t) b] = (b == 17) ? -20.0f : kAutoEqFloorDb;
     const auto corrFloor = autoEqComputeCorrection (sentFlat, capturedFloor);
     bool boostClamped = true;
     for (int b = 0; b < 31; ++b)
-        if (b != 17 && ! near (corrFloor.correctionDb[(size_t) b], +3.0, 0.01))
+        if (b != 17 && ! near (corrFloor.correctionDb[(size_t) b], +15.0, 0.01))
             boostClamped = false;
-    check (boostClamped, "bandas no piso (sem captação) saturam em +3 dB, nunca mais");
+    check (boostClamped, "bandas no piso (sem captação) saturam em +15 dB (teto nativo)");
 
     // Engine ao vivo: bloco de referência (enviado) + bloco captado reais.
     AutoEqModel model;
@@ -775,9 +778,9 @@ static void testThirdOctaveBandsAndClamp()
     check (m.targetDb[(size_t) 10] == m.sentDb[(size_t) 10], "measureOutput: alvo = referência enviada");
     bool boostOk = true;
     for (int b = 0; b < 31; ++b)
-        if (m.correctionDb[(size_t) b] > 3.0f + 0.001f || m.correctionDb[(size_t) b] < -15.0f - 0.001f)
+        if (m.correctionDb[(size_t) b] > 15.0f + 0.001f || m.correctionDb[(size_t) b] < -15.0f - 0.001f)
             boostOk = false;
-    check (boostOk, "measureOutput: correção respeita clamp [-15, +3] dB");
+    check (boostOk, "measureOutput: correção respeita a faixa nativa [-15, +15] dB");
 }
 
 // ============================================================================
@@ -1269,6 +1272,42 @@ static void testAutoGainSeparatesInputGainFromNoiseLevel()
            "clip: recua um passo no ganho do canal (10 - 3.6 = 6.4 dB)");
     check (near (noise.level(), 0.3, 1e-6), "clip: nível do ruído rosa permanece intacto");
 
+    // ---- AutoGain BIDIRECIONAL: sinal ALTO sem clip → DIMINUI o ganho ----
+    // Sino 1 kHz A=0.5 → RMS ≈ -9 dBFS (ACIMA da faixa de histerese [-21, -15])
+    // e pico 0.5 (SEM clip). Partindo de +30 dB, o ganho deve CAIR (não subir).
+    AutoEqEngine engine4 (model, noise);
+    engine4.beginAutoGain (30.0);
+    float hot[256];
+
+    for (int i = 0; i < 256; ++i)
+        hot[(size_t) i] = 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi
+                                                   * 1000.0 * (double) i / 48000.0);
+
+    engine4.analyzeBlock (hot, 256, 48000.0);
+    check (! engine4.clipped (), "sinal alto A=0.5 não dispara clip (pico 0.5 < 0.99)");
+
+    const auto hotAg = engine4.runAutoGain (48000.0, 0.02);
+    check (hotAg.ok && ! hotAg.clipped, "Auto-Gain em sinal alto conclui sem clip");
+    check (hotAg.recommendedGainDb < 26.0,
+           "sinal ALTO (RMS ~-9 dBFS > -15): DIMINUI o ganho (bidirecional, partia de +30)");
+    check (near (noise.level(), 0.3, 1e-6), "sinal alto: nível do ruído rosa intacto");
+
+    // DENTRO da faixa de histerese (RMS ≈ -18 dBFS = alvo): CONVERGE — o ganho
+    // inicial é preservado (nem sobe nem desce).
+    AutoEqEngine engine5 (model, noise);
+    engine5.beginAutoGain (12.0);
+    float okLevel[256];
+
+    for (int i = 0; i < 256; ++i)
+        okLevel[(size_t) i] = 0.178f * (float) std::sin (2.0 * juce::MathConstants<double>::pi
+                                                         * 1000.0 * (double) i / 48000.0);
+
+    engine5.analyzeBlock (okLevel, 256, 48000.0);
+    const auto convAg = engine5.runAutoGain (48000.0, 0.02);
+    check (convAg.ok && ! convAg.clipped, "Auto-Gain dentro da faixa conclui sem clip");
+    check (near (convAg.recommendedGainDb, 12.0, 0.01),
+           "RMS ~-18 dBFS (dentro de [-21, -15]): convergie, ganho intacto");
+
     // Parar / Cancelar: stop() antes do runAutoGain não é sobrescrito.
     AutoEqEngine engine3 (model, noise);
     engine3.beginAutoGain (5.0);
@@ -1289,6 +1328,12 @@ static void testAutoGainSeparatesInputGainFromNoiseLevel()
     check (agBody.isNotEmpty(), "runAutoGain localizado no AutoEqEngine.cpp");
     check (! agBody.contains ("setLevel"), "runAutoGain não mexe no nível do ruído rosa");
     check (! agBody.contains ("noise_"), "runAutoGain não referencia o gerador de ruído");
+    check (agBody.contains ("kTargetRmsDb") && agBody.contains ("kDeadbandDb"),
+           "runAutoGain BIDIRECIONAL: alvo -18 dBFS + deadband de histerese ±3 dB");
+    check (agBody.contains ("gainDb - stepDb") && agBody.contains ("gainDb + stepDb"),
+           "runAutoGain BIDIRECIONAL: caminhos de DIMINUIR e AUMENTAR ganho");
+    check (! agBody.contains ("juce::MessageManager") && ! agBody.contains ("std::mutex"),
+           "runAutoGain: zero UI/lock na thread do Auto-Gain (só atomics + sleep)");
 
     const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
     check (winSrc.contains ("Parar / Cancelar"), "janela tem botão Parar / Cancelar");
@@ -2285,14 +2330,14 @@ static void testNativeOutputGeq()
     // ---- Plano de APLICAR (34 passos: 31 bandas + mode + on) ----
     std::array<float, 31> gains {};
     gains.fill (0.0f);
-    gains[0] = 10.0f;    // clamp → +3
+    gains[0] = 20.0f;    // clamp → +15 (teto nativo)
     gains[1] = -20.0f;   // clamp → -15
     gains[17] = -6.0f;
 
     const auto apply = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, gains);
     check (apply.size() == 33, "aplicar: 33 passos");
     check (apply[0].address == "/lr/geq/20" && ! apply[0].asInt, "1º = banda 0 (float)");
-    check (near ((double) apply[0].value, 0.6, 1e-4), "banda 0 clampeada +3 → 0.6");
+    check (near ((double) apply[0].value, 1.0, 1e-4), "banda 0 clampeada +15 (nativo) → 1.0");
     check (near ((double) apply[1].value, 0.0), "banda 1 clampeada -15 → 0.0");
     check (apply[31].address == "/lr/eq/mode" && apply[31].asInt
                && (int) apply[31].value == 1, "32º = eq/mode = GEQ (int)");
@@ -2381,14 +2426,14 @@ static void testNativeOutputGeq()
     check (autoEqDestinationLabel (AutoEqDestination::SlotFX) == juce::String::fromUTF8 ("Slot FX"),
            "rótulo destino Slot FX");
 
-    // ---- Regressão: limites +3/-15 do AutoEQ preservados no plano de aplicar
-    // (o GEQ nativo aceita -15..+15, mas a correção do AutoEQ é limitada a
-    // +3/-15 antes de quantizar). ----
+    // ---- Regressão: faixa NATIVA COMPLETA -15/+15 no plano de aplicar (o
+    // GEQ nativo aceita -15..+15; NÃO há trava artificial em +3 — o reforço
+    // padrão é +15 dB antes de quantizar). ----
     std::array<float, 31> huge {};
     huge.fill (99.0f);
     const auto applyHuge = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge);
-    check (near ((double) applyHuge[0].value, 0.6, 1e-4),
-           "ganho absurdo clampeia no reforço máx. +3 dB → 0.6");
+    check (near ((double) applyHuge[0].value, 1.0, 1e-4),
+           "ganho absurdo clampeia no reforço nativo +15 dB → 1.0");
     std::array<float, 31> low {};
     low.fill (-99.0f);
     const auto applyLow = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, low);
@@ -2471,6 +2516,48 @@ static void testNativeGeqWiring()
     check (winHdr.contains ("onSendEqSet") && winHdr.contains ("onRequestOutputEqState")
                && winHdr.contains ("NativeFlow"),
            "Janela.h: callbacks nativos + estado da sequência");
+
+    // ---- Ciclo "faixa nativa completa": seletor Reforço máx. REMOVIDO ----
+    check (! winSrc.contains ("Reforço máx") && ! winSrc.contains ("boostBox")
+               && ! winSrc.contains ("boostLabel"),
+           "Janela: seletor 'Reforço máx.' removido (sem combo/estado/callback)");
+
+    const auto s4 = sourceFromTo (winSrc, "void AutoEqWindow::showStage4()",
+                                  "void AutoEqWindow::onSelectOutput");
+    check (s4.contains ("setRange (-15.0, boostMax, 0.5)"),
+           "Etapa 4: faders na faixa nativa -15..+15 (sem trava +3)");
+    check (s4.contains ("faixa nativa -15 dB a +") && ! s4.contains ("+3 dB fixo")
+               && ! s4.contains ("reforço máx."),
+           "Etapa 4: textos citam a faixa nativa (nunca '+3 dB fixo')");
+
+    // ---- Voltar em POSIÇÃO FIXA (20, H-56) nas etapas 2/3/3-result/4 ----
+    check (countOccurrences (winSrc, "addBackButton (panel, 20, H - 56, 110, 36") >= 3,
+           "Janela: Voltar em (20, H-56) nas Etapas 2/3/4 (posição idêntica)");
+    const auto s3r = sourceFromTo (winSrc, "void AutoEqWindow::showStage3Result()",
+                                   "void AutoEqWindow::showStage4()");
+    check (s3r.contains ("btnY = H - 56") && s3r.contains ("addBackButton (panel, 20, btnY"),
+           "Janela: Etapa 3-result Voltar em (20, H-56)");
+
+    // ---- Restore seguro em ERRO/cancelamento (abortNativeFlow) ----
+    const auto abortBody = sourceFromTo (winSrc, "void AutoEqWindow::abortNativeFlow",
+                                         "void AutoEqWindow::startNativeMeasureFlow");
+    check (abortBody.contains ("restoreNativeToDesk()"),
+           "Janela: abortNativeFlow RESTAURA o snapshot se a mesa foi alterada");
+
+    const auto flowBody = sourceFromTo (winSrc, "void AutoEqWindow::advanceNativeFlow",
+                                        "bool AutoEqWindow::nativeFlatConfirmed");
+    check (countOccurrences (flowBody, "nativeDeskModified_ = true") >= 3,
+           "Janela: mesa marcada como modificada JÁ no envio do flat (timeout restaura)");
+
+    const auto startBody = sourceFromTo (winSrc, "void AutoEqWindow::startNativeMeasureFlow",
+                                         "void AutoEqWindow::advanceNativeFlow");
+    check (startBody.contains ("restoreNativeToDesk()"),
+           "Janela: novo fluxo RESTAURA antes de fotografar mesa já alterada");
+
+    const auto restoreBody = sourceFromTo (winSrc, "void AutoEqWindow::restoreNativeToDesk()",
+                                           "void AutoEqWindow::updateNativeBadge()");
+    check (restoreBody.contains ("nativeFlow_ = NativeFlow::Idle"),
+           "Janela: restore devolve o fluxo a Idle (nunca mede sobre desk restaurado)");
 }
 
 // ============================================================================
@@ -2487,12 +2574,13 @@ static void testNativeGeqWiring()
 static void testBenchCorrections()
 {
     // ---- (1) Sinal da correção: correctionDb = targetDb - measuredDb ----
+    // Faixa nativa COMPLETA: reforço padrão +15 dB (sem trava artificial em +3).
     std::array<float, 31> sent {}, captured {};
     sent.fill (-20.0f);       // referência plana -> targetShape ~ 0
     captured.fill (-20.0f);
     captured[10] = -14.0f;    // pico (+6 dB relativo) -> deve CORTAR
-    captured[20] = -26.0f;    // vale (-6 dB relativo) -> deve REFORÇAR (teto +3)
-    captured[5]  = -60.0f;    // vale profundo -> satura em +3 dB
+    captured[20] = -26.0f;    // vale (-6 dB relativo) -> deve REFORÇAR (+6, dentro da faixa)
+    captured[5]  = -60.0f;    // vale profundo -> satura em +15 dB (teto nativo)
     captured[25] = 20.0f;     // pico grande -> satura em -15 dB
 
     const auto c = autoEqComputeCorrection (sent, captured);
@@ -2509,16 +2597,16 @@ static void testBenchCorrections()
     check (std::abs (c.afterErrorDb[10]) < 0.5f,
            "Depois (banda 10, sem clamp) ~ 0 (residual plano)");
 
-    // Banda 20 (vale): deviation=-6 -> reforço +6 clampado em +3.
-    check (near (c.correctionDb[20], 3.0, 0.01),
-           "vale -> REFORÇO limitado a +3 dB (kAutoEqMaxBoostDb)");
+    // Banda 20 (vale): deviation=-6 -> reforço +6 (DENTRO da faixa nativa, sem clamp).
+    check (near (c.correctionDb[20], 6.0, 0.01),
+           "vale -> REFORÇO +6 dB (faixa nativa completa, sem trava +3)");
     check (near (c.afterErrorDb[20], c.beforeErrorDb[20] + c.correctionDb[20], 0.01),
-           "Depois = Antes + Correção (banda 20, clampado)");
-    check (c.afterErrorDb[20] < -2.0f,
-           "vale clampado deixa residual negativo (não reforça além de +3)");
+           "Depois = Antes + Correção (banda 20)");
+    check (std::abs (c.afterErrorDb[20]) < 0.5f,
+           "vale dentro da faixa -> residual ~ 0 (corrigido por completo)");
 
-    // Clamps de pico/vale profundos.
-    check (near (c.correctionDb[5], 3.0, 0.01), "vale profundo satura em +3 dB");
+    // Clamps de pico/vale profundos (faixa nativa -15/+15).
+    check (near (c.correctionDb[5], 15.0, 0.01), "vale profundo satura em +15 dB (teto nativo)");
     check (near (c.correctionDb[25], -15.0, 0.01), "pico grande satura em -15 dB");
 
     // Banda plana: correção/Antes/Depois ~ 0.
@@ -2572,47 +2660,48 @@ static void testBenchCorrections()
                "Etapa 3: medição nativa roda snapshot->insert->flat->confirmar");
     }
 
-    // ---- (5) Limite de boost CONFIGURÁVEL: clamp em +3 dB (padrão) e +15 dB ----
+    // ---- (5) Faixa NATIVA COMPLETA -15/+15: padrão +15 (sem trava em +3);
+    // o parâmetro maxBoostDb permanece como API (limite menor continua válido). ----
     {
-        // Vale profundo (desvio ~ -39) → pede reforço grande, clampado ao limite.
+        // Vale profundo (desvio ~ -40) → pede reforço grande, clampado ao teto.
         std::array<float, 31> s2 {}, c2 {};
         s2.fill (-20.0f);
         c2.fill (-20.0f);
         c2[10] = -60.0f;
 
-        // Padrão (+3 dB): clampa em +3.
+        // Padrão (+15 dB = faixa nativa): clampa no teto físico OSC.
         const auto cDefault = autoEqComputeCorrection (s2, c2);
-        check (near (cDefault.correctionDb[10], 3.0, 0.01),
-               "boost padrão (+3 dB): vale profundo clampado em +3 dB");
+        check (near (cDefault.correctionDb[10], 15.0, 0.01),
+               "padrão (faixa nativa +15 dB): vale profundo clampado em +15 dB");
+        check (near (kAutoEqMaxBoostDb, 15.0), "kAutoEqMaxBoostDb = +15 dB (sem trava artificial em +3)");
+        check (near (kAutoEqBoostDefaultDb, 15.0), "kAutoEqBoostDefaultDb = +15 dB (teto físico OSC)");
 
-        // Configurado (+15 dB): o mesmo vale agora chega a +15 (teto físico OSC).
+        // Limite explícito +15: idêntico ao padrão (faixa nativa).
         const auto cMax = autoEqComputeCorrection (s2, c2, 15.0f);
         check (near (cMax.correctionDb[10], 15.0, 0.01),
-               "boost configurado (+15 dB): vale atinge +15 dB (teto físico OSC)");
-        check (cMax.correctionDb[10] > cDefault.correctionDb[10] + 11.0f,
-               "+15 dB permite reforço muito maior que o +3 dB padrão");
+               "limite +15 dB explícito: vale atinge +15 dB (teto físico OSC)");
 
-        // Intermediário (+6 dB) e preset.
+        // Intermediário (+6 dB): a API de limite menor continua válida.
         const auto c6 = autoEqComputeCorrection (s2, c2, 6.0f);
-        check (near (c6.correctionDb[10], 6.0, 0.01), "boost configurado (+6 dB): clampa em +6");
+        check (near (c6.correctionDb[10], 6.0, 0.01), "limite menor (+6 dB) ainda clampeia em +6");
 
-        // Corte PERMANECE fixo em -15 dB independentemente do boost.
+        // Corte PERMANECE fixo em -15 dB independentemente do limite de reforço.
         std::array<float, 31> cPeak {};
         cPeak.fill (-20.0f);
         cPeak[10] = 40.0f;   // pico grande → corte
         const auto cPeakMax = autoEqComputeCorrection (s2, cPeak, 15.0f);
         check (near (cPeakMax.correctionDb[10], -15.0, 0.01),
-               "corte fixo em -15 dB mesmo com boost +15 dB");
+               "corte fixo em -15 dB mesmo com limite de reforço +15 dB");
 
         // Plano de aplicação nativo: ganho absurdo clampeia ao limite ativo → osc01.
         std::array<float, 31> huge {};
         huge.fill (99.0f);
-        const auto applyDef = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge);        // padrão +3
-        const auto apply15 = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge, 15.0f);  // +15
-        check (near ((double) applyDef[0].value, 0.6, 1e-4),
-               "plano aplicar padrão (+3): 99 dB → 0.6 osc01 = round((3+15)*2)/60");
-        check (near ((double) apply15[0].value, 1.0, 1e-4),
-               "plano aplicar +15: 99 dB → 1.0 osc01 = round((15+15)*2)/60");
+        const auto applyDef = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge);        // padrão +15
+        const auto apply6 = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge, 6.0f);    // +6
+        check (near ((double) applyDef[0].value, 1.0, 1e-4),
+               "plano aplicar padrão (+15): 99 dB → 1.0 osc01 = round((15+15)*2)/60");
+        check (near ((double) apply6[0].value, 0.7, 1e-4),
+               "plano aplicar +6: 99 dB → 0.7 osc01 = round((6+15)*2)/60");
 
         // Conversão osc01 (explícita): -15→0, 0→0.5, +3→0.6, +15→1, quantização 0,5 dB.
         check (near ((double) autoEqNativeGeqDbToOsc01 (-15.0f), 0.0), "osc01: -15 dB → 0.0");
@@ -2623,26 +2712,24 @@ static void testBenchCorrections()
                "osc01: 0.3 dB quantiza na grade 0,5 dB (31/60)");
         check (near ((double) autoEqNativeGeqOsc01ToDb (1.0f), 15.0), "osc01→dB: 1.0 → +15 dB");
 
-        // Setter do modelo: clampeia a [0, +15] e aceita os presets.
+        // Setter do modelo: clampeia a [0, +15]; padrão = faixa nativa (+15).
         AutoEqModel m;
-        check (near ((double) m.maxBoostDb(), 3.0), "modelo: boost padrão = +3 dB (seguro)");
-        m.setMaxBoostDb (15.0f);
-        check (near ((double) m.maxBoostDb(), 15.0), "setMaxBoostDb(15) → +15 dB");
+        check (near ((double) m.maxBoostDb(), 15.0), "modelo: limite de reforço padrão = +15 dB (nativo)");
+        m.setMaxBoostDb (6.0f);
+        check (near ((double) m.maxBoostDb(), 6.0), "setMaxBoostDb(6) → +6 dB (API mantém limites menores)");
         m.setMaxBoostDb (99.0f);
         check (near ((double) m.maxBoostDb(), 15.0), "setMaxBoostDb(99) clampeia em +15 (teto OSC)");
         m.setMaxBoostDb (-5.0f);
         check (near ((double) m.maxBoostDb(), 0.0), "setMaxBoostDb(-5) clampeia em 0");
-        m.setMaxBoostDb (6.0f);
-        check (near ((double) m.maxBoostDb(), 6.0), "preset +6 dB");
-        m.setMaxBoostDb (12.0f);
-        check (near ((double) m.maxBoostDb(), 12.0), "preset +12 dB");
-
-        // reset() NÃO altera o boost (mantido como o modo); modelo novo = +3 seguro.
         m.setMaxBoostDb (15.0f);
+        check (near ((double) m.maxBoostDb(), 15.0), "setMaxBoostDb(15) → +15 dB");
+
+        // reset() NÃO altera o limite (mantido como o modo); modelo novo = +15 nativo.
+        m.setMaxBoostDb (6.0f);
         m.reset();
-        check (near ((double) m.maxBoostDb(), 15.0), "reset() mantém o boost configurável");
+        check (near ((double) m.maxBoostDb(), 6.0), "reset() mantém o limite de reforço");
         AutoEqModel m2;
-        check (near ((double) m2.maxBoostDb(), 3.0), "modelo novo volta ao padrão seguro +3 dB");
+        check (near ((double) m2.maxBoostDb(), 15.0), "modelo novo = +15 dB (faixa nativa completa)");
     }
 }
 

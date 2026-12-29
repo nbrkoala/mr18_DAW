@@ -211,24 +211,31 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
         clip_.store (false, std::memory_order_relaxed);
     }
 
-    const double minDb = autoEqMeasurementGainMinDb();
-    const double maxDb = autoEqMeasurementGainMaxDb();
+    const double minDb = autoEqMeasurementGainMinDb();   // -12 dB (limite do pré)
+    const double maxDb = autoEqMeasurementGainMaxDb();   // +60 dB (limite do pré)
     const int steps = 20;
     const double stepDb = (maxDb - minDb) / (double) steps;   // 3,6 dB por passo
     const double stepMs = juce::jmax (1.0, seconds * 1000.0 / (double) steps);
     double gainDb = autoEqClampMeasurementGainDb (autoGainDb_.load (std::memory_order_acquire));
     bool clippedAbort = false;
 
-    // Alvo de nível de entrada: ~-18 dBFS RMS. Ao atingi-lo sem clip, para de
-    // subir (não precisa espremer o pré até o máximo).
-    constexpr float kTargetCapturedRmsDb = -18.0f;
+    // ---- AutoGain BIDIRECIONAL ----
+    // Converge o RMS de entrada a ~-18 dBFS com uma faixa de histerese (deadband)
+    // de ±3 dB (evita oscilação): SINAL ALTO (acima da faixa) ou CLIP → DIMINUI o
+    // ganho; SINAL BAIXO (abaixo da faixa) ou sem sinal → AUMENTA; DENTRO da
+    // faixa → converge (para). Roda em thread própria (autoGainThread_), lendo só
+    // atomics (rmsDb_/clip_) escritos pela thread de áudio — ZERO I/O, rede, lock
+    // ou alocação na thread de áudio. O ganho alvo (autoGainDb_) é aplicado via
+    // OSC pela message thread (updateAutoGainProgress), nunca aqui.
+    constexpr float kTargetRmsDb = -18.0f;   // alvo de captação (RMS dBFS)
+    constexpr float kDeadbandDb  =  3.0f;    // histerese: converge em [-21, -15]
 
     for (int s = 0; s < steps && ! clippedAbort; ++s)
     {
         if (stopRequested_.load (std::memory_order_acquire))
             break;
 
-        // Aborto IMEDIATO em clip no início do passo: recua um passo e para.
+        // CLIP: DIMINUI imediatamente e para (nunca empurra o pré para o clip).
         if (clip_.load (std::memory_order_relaxed))
         {
             clippedAbort = true;
@@ -239,18 +246,31 @@ AutoEqEngine::AutoGainResult AutoEqEngine::runAutoGain (double sampleRate, doubl
 
         const float captured = rmsDb_.load (std::memory_order_relaxed);
 
-        if (captured > -90.0f && captured >= kTargetCapturedRmsDb)
-            break;   // alvo de captação atingido sem clip
+        if (captured > kTargetRmsDb + kDeadbandDb)
+        {
+            // Sinal ALTO (acima da faixa): DIMINUI o ganho (bidirecional).
+            if (gainDb <= minDb + 0.001)
+                break;   // já está no mínimo do pré e ainda está alto
+            gainDb = juce::jmax (minDb, gainDb - stepDb);
+        }
+        else if (captured < kTargetRmsDb - kDeadbandDb)
+        {
+            // Sinal BAIXO (abaixo da faixa) ou SEM SINAL (<= -90): AUMENTA o ganho.
+            if (gainDb >= maxDb - 0.001)
+                break;   // já está no máximo do pré e ainda está baixo/sem sinal
+            gainDb = juce::jmin (maxDb, gainDb + stepDb);
+        }
+        else
+        {
+            // DENTRO da faixa de histerese: convergiu, para de ajustar.
+            break;
+        }
 
-        if (gainDb >= maxDb - 0.001)
-            break;   // já está no máximo do pré
-
-        gainDb = juce::jmin (maxDb, gainDb + stepDb);
         autoGainDb_.store (gainDb, std::memory_order_release);
 
-        // Dorme em fatias curtas (5 ms) para que stop()/cancelar interrompa
-        // o ciclo quase imediatamente, sem esperar o passo inteiro (~250 ms).
-        // O clip é verificado em cada fatia (aborto imediato).
+        // Dorme em fatias curtas (5 ms) para que stop()/cancelar interrompa o
+        // ciclo quase imediatamente e o sinal estabilize antes da próxima leitura.
+        // O clip é verificado em cada fatia (redução imediata).
         int remainingMs = (int) stepMs;
 
         while (remainingMs > 0 && ! stopRequested_.load (std::memory_order_acquire))
@@ -395,7 +415,8 @@ AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sent
 {
     AutoEqCurveCorrection c;
 
-    // Limite de reforço ativo (padrão seguro +3 dB; teto físico OSC +15 dB).
+    // Limite de reforço ativo (faixa física completa do GEQ da mesa: -15..+15 dB;
+    // padrão +15 dB — sem trava artificial em +3 dB).
     const float boostLimit = juce::jlimit (0.0f, 15.0f, maxBoostDb);
 
     // Médias das bandas válidas (acima do piso) para comparar FORMA espectral,
@@ -439,14 +460,14 @@ AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sent
         if (c.hasCaptured)
         {
             // Banda no piso (sem sinal captado) exige reforço máximo: desvio
-            // grande o bastante para saturar no clamp de boost (+3..+15 dB).
+            // grande o bastante para saturar no clamp de boost (até +15 dB).
             const float capturedShape = captured > kAutoEqFloorDb + 1.0f
                 ? (captured - meanCaptured) : -60.0f;
             deviation = capturedShape - targetShape;
         }
 
-        // Ganho de GEQ = alvo - medido (= -desvio), clampeado aos limites do
-        // AutoEQ (corte -15 dB fixo / reforço até boostLimit, padrão +3 dB).
+        // Ganho de GEQ = alvo - medido (= -desvio), clampeado à faixa física
+        // completa (-15 dB de corte / reforço até boostLimit, padrão +15 dB).
         // ESTA é a correção gravada na mesa: pico → ganho negativo (corte);
         // vale → ganho positivo (reforço limitado a boostLimit). Equivale a
         // correctionDb = targetDb - measuredDb.
@@ -503,8 +524,8 @@ AutoEqEngine::Measurement AutoEqEngine::measureOutput (int outputIndex, double s
             captured[(size_t) b] = rtaLevels_[(size_t) b];
     }
 
-    // Reforço máximo ativo (configurável no AutoEqModel; padrão seguro +3 dB,
-    // teto físico OSC +15 dB). O corte é fixo em -15 dB.
+    // Limite de reforço ativo (AutoEqModel::maxBoostDb(); padrão = faixa nativa
+    // +15 dB, teto físico OSC). O corte é fixo em -15 dB.
     const auto corr = autoEqComputeCorrection (m.hasSent ? sent : std::array<float, 31>{},
                                                captured,
                                                (float) model_.maxBoostDb());
