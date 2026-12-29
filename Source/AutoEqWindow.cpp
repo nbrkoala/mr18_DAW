@@ -1706,22 +1706,17 @@ void AutoEqWindow::showStage2()
 
     auto* noiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Ligar ruído rosa"));
     noiseBtn->setTooltip (juce::String::fromUTF8 (
-        destination_ == AutoEqDestination::NativeGEQ
-            ? "Prepara o GEQ nativo da saída (snapshot → insert → flat → readback) e liga o ruído rosa."
-            : "Liga o ruído rosa (fade-in 0,4 s)."));
+        "Liga o ruído rosa no primeiro clique (injeção local no Player, fade-in 0,4 s). "
+        "A preparação do GEQ nativo (snapshot → insert → flat → readback) acontece ao "
+        "iniciar a medição (Etapa 3) e gateia só a captura — nunca o ruído."));
     noiseBtn->onClick = [this]
     {
-        // Destino nativo: prepara o GEQ da saída (snapshot → insert → flat →
-        // readback) e SÓ ENTÃO liga o ruído rosa (nunca presumir flat).
-        if (destination_ == AutoEqDestination::NativeGEQ && nativeDestinationAllowed())
-        {
-            nativeMeasureAfterReady_ = false;
-            startNativeMeasureFlow();
-        }
-        else
-        {
-            startPinkNoise();
-        }
+        // O ruído rosa é injeção LOCAL no Player: liga sempre no primeiro
+        // clique (independe de OSC/readback/console). O zerar-para-flat do GEQ
+        // nativo (snapshot → insert → flat → readback) roda ao iniciar a
+        // medição (Etapa 3) e gateia APENAS a captura, nunca o ruído — assim
+        // não há "cliques repetidos" nem ruído travado por readback lento.
+        startPinkNoise();
     };
     panel->addAndMakeVisible (noiseBtn);
     noiseBtn->setBounds (20, 60, 170, 34);

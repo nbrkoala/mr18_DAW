@@ -68,7 +68,7 @@ AutoEqModel::AutoEqModel()
 {
     // Etapa 1: lista apenas saídas físicas reais (Main LR + Aux 1–6 / Bus 1–6).
     outputs_.add (AutoEqOutput{ juce::String::fromUTF8 ("Main LR"), true, -1, true,
-                                AutoEqOutput::Group::FullRange, false, 80.0, false, 16000.0, {} });
+                                AutoEqOutput::Group::FullRange, false, 20.0, false, 20000.0, {} });
 
     for (int i = 0; i < 6; ++i)
     {
@@ -78,9 +78,9 @@ AutoEqModel::AutoEqModel()
         o.enabled = true;
         o.group = AutoEqOutput::Group::FullRange;
         o.hpfOn = false;
-        o.hpfFreq = 80.0;
+        o.hpfFreq = 20.0;        // HPF padrão = 20 Hz
         o.lpfOn = false;
-        o.lpfFreq = 16000.0;
+        o.lpfFreq = 20000.0;     // LPF padrão = 20000 Hz
         o.geqGains.fill (0.0);
         outputs_.add (o);
     }
@@ -195,9 +195,9 @@ void AutoEqModel::reset()
         auto& o = outputs_.getReference (i);
         o.group = AutoEqOutput::Group::FullRange;
         o.hpfOn = false;
-        o.hpfFreq = 80.0;
+        o.hpfFreq = 20.0;        // HPF padrão = 20 Hz
         o.lpfOn = false;
-        o.lpfFreq = 16000.0;
+        o.lpfFreq = 20000.0;     // LPF padrão = 20000 Hz
         o.geqGains.fill (0.0);
     }
 

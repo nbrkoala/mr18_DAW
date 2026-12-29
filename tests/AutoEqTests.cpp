@@ -2474,6 +2474,106 @@ static void testNativeGeqWiring()
 }
 
 // ============================================================================
+// Teste 27: correções da bancada (2026-12-28) —
+//  (1) sinal da correção: correctionDb = targetDb - measuredDb (pico -> corte,
+//      vale -> reforço limitado a +3 dB), Antes = desvio medido, Depois = Antes
+//      + Correção (residual ~ 0 quando não clampado);
+//  (2) padrões da Etapa 1: HPF = 20 Hz e LPF = 20000 Hz (construtor + reset);
+//  (3) VU meter oscila já na Etapa 1 (onFetchRtaSamples usa o canal VIVO da
+//      janela, não o autoEqRtaChannel defasado);
+//  (4) ruído rosa no PRIMEIRO clique (botão da Etapa 2 chama startPinkNoise
+//      direto; a preparação nativa gateia a MEDIÇÃO, não o ruído).
+// ============================================================================
+static void testBenchCorrections()
+{
+    // ---- (1) Sinal da correção: correctionDb = targetDb - measuredDb ----
+    std::array<float, 31> sent {}, captured {};
+    sent.fill (-20.0f);       // referência plana -> targetShape ~ 0
+    captured.fill (-20.0f);
+    captured[10] = -14.0f;    // pico (+6 dB relativo) -> deve CORTAR
+    captured[20] = -26.0f;    // vale (-6 dB relativo) -> deve REFORÇAR (teto +3)
+    captured[5]  = -60.0f;    // vale profundo -> satura em +3 dB
+    captured[25] = 20.0f;     // pico grande -> satura em -15 dB
+
+    const auto c = autoEqComputeCorrection (sent, captured);
+
+    // Banda 10 (pico): capturedShape=+6, deviation=+6, correction=-6 (corte).
+    check (c.correctionDb[10] < -5.0f && c.correctionDb[10] > -7.0f,
+           "pico -> correção é CORTE (negativo), ~ -6 dB");
+    check (near (c.beforeErrorDb[10], 6.0, 0.5),
+           "Antes = desvio MEDIDO (pico é POSITIVO - curva captada, não a correção)");
+    check (near (c.correctionDb[10], -6.0, 0.5),
+           "correctionDb = targetDb - measuredDb (banda 10: 0 - 6 = -6)");
+    check (near (c.afterErrorDb[10], c.beforeErrorDb[10] + c.correctionDb[10], 0.01),
+           "Depois = Antes + Correção (banda 10)");
+    check (std::abs (c.afterErrorDb[10]) < 0.5f,
+           "Depois (banda 10, sem clamp) ~ 0 (residual plano)");
+
+    // Banda 20 (vale): deviation=-6 -> reforço +6 clampado em +3.
+    check (near (c.correctionDb[20], 3.0, 0.01),
+           "vale -> REFORÇO limitado a +3 dB (kAutoEqMaxBoostDb)");
+    check (near (c.afterErrorDb[20], c.beforeErrorDb[20] + c.correctionDb[20], 0.01),
+           "Depois = Antes + Correção (banda 20, clampado)");
+    check (c.afterErrorDb[20] < -2.0f,
+           "vale clampado deixa residual negativo (não reforça além de +3)");
+
+    // Clamps de pico/vale profundos.
+    check (near (c.correctionDb[5], 3.0, 0.01), "vale profundo satura em +3 dB");
+    check (near (c.correctionDb[25], -15.0, 0.01), "pico grande satura em -15 dB");
+
+    // Banda plana: correção/Antes/Depois ~ 0.
+    check (std::abs (c.correctionDb[0]) < 0.5f && std::abs (c.beforeErrorDb[0]) < 0.5f
+               && std::abs (c.afterErrorDb[0]) < 0.5f,
+           "banda plana -> correção/Antes/Depois ~ 0");
+
+    // ---- (2) Padrões da Etapa 1: HPF = 20 Hz, LPF = 20000 Hz ----
+    {
+        AutoEqModel m;
+        check (near (m.output (0).hpfFreq, 20.0), "Main LR: HPF padrão = 20 Hz");
+        check (near (m.output (0).lpfFreq, 20000.0), "Main LR: LPF padrão = 20000 Hz");
+        check (near (m.output (3).hpfFreq, 20.0), "Bus: HPF padrão = 20 Hz");
+        check (near (m.output (3).lpfFreq, 20000.0), "Bus: LPF padrão = 20000 Hz");
+        check (! m.output (0).hpfOn && ! m.output (0).lpfOn,
+               "HPF/LPF desligados por padrão (Full Range)");
+
+        m.outputRef (2).hpfFreq = 999.0;
+        m.outputRef (2).lpfFreq = 111.0;
+        m.reset();
+        check (near (m.output (2).hpfFreq, 20.0), "reset: HPF volta a 20 Hz");
+        check (near (m.output (2).lpfFreq, 20000.0), "reset: LPF volta a 20000 Hz");
+    }
+
+    // ---- (3) VU meter na Etapa 1: onFetchRtaSamples usa o canal VIVO ----
+    {
+        const auto mainSrc = readRepoSource ("Source/Main.cpp");
+        const auto fetch = sourceFromTo (mainSrc, "win->onFetchRtaSamples",
+                                         "win->onFetchReferenceSamples");
+        check (fetch.contains ("getRtaChannel()"),
+               "Main: onFetchRtaSamples lê o canal atual da janela (VU já na Etapa 1)");
+        check (fetch.contains ("AutoEqWindow::getExistingInstance()"),
+               "Main: obtém a janela viva dentro de onFetchRtaSamples");
+    }
+
+    // ---- (4) Ruído rosa no primeiro clique (Etapa 2 -> startPinkNoise) ----
+    {
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
+                                      "void AutoEqWindow::showStage3()");
+        check (s2.contains ("noiseBtn->onClick") && s2.contains ("startPinkNoise();"),
+               "Etapa 2: 'Ligar ruído rosa' chama startPinkNoise direto (1º clique)");
+        check (! s2.contains ("startNativeMeasureFlow"),
+               "Etapa 2: botão de ruído NÃO gateia com a sequência nativa");
+
+        // A preparação nativa (snapshot->flat->readback) continua gateando a
+        // MEDIÇÃO (dispatch da Etapa 3), não o ruído.
+        const auto s3 = sourceFromTo (winSrc, "void AutoEqWindow::startMeasurementForCurrentMode",
+                                      "void AutoEqWindow::onMeasureDual");
+        check (s3.contains ("startNativeMeasureFlow") && s3.contains ("NativeFlow::Ready"),
+               "Etapa 3: medição nativa roda snapshot->insert->flat->confirmar");
+    }
+}
+
+// ============================================================================
 static int runTests()
 {
     testMenuOrder();
@@ -2505,6 +2605,7 @@ static int runTests()
     testFxSlotDirectApply();
     testNativeOutputGeq();
     testNativeGeqWiring();
+    testBenchCorrections();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

@@ -29,9 +29,9 @@ struct AutoEqOutput
     Group group = Group::FullRange;
 
     bool hpfOn = false;
-    double hpfFreq = 80.0;
+    double hpfFreq = 20.0;       // HPF padrão = 20 Hz (Full Range: sem corte)
     bool lpfOn = false;
-    double lpfFreq = 16000.0;
+    double lpfFreq = 20000.0;    // LPF padrão = 20000 Hz (Full Range: sem corte)
 
     // 31 ganhos GEQ (bandas padrão de 1/3 de oitava, 25 Hz .. 20 kHz).
     std::array<double, 31> geqGains {};   // todos 0.0 por padrão

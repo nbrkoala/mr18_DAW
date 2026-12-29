@@ -428,22 +428,32 @@ AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sent
         const float targetShape = (c.hasSent && sent > kAutoEqFloorDb + 1.0f)
             ? (sent - meanSent) : 0.0f;
 
-        float error = 0.0f;
+        // Desvio MEDIDO em relação ao alvo ("Antes"): positivo = captado mais
+        // quente que o alvo naquela banda (a sala ressoa ali → o GEQ deve CORTAR).
+        float deviation = 0.0f;
 
         if (c.hasCaptured)
         {
-            // Banda no piso (sem sinal captado) exige reforço máximo: erro
+            // Banda no piso (sem sinal captado) exige reforço máximo: desvio
             // grande o bastante para saturar no clamp de +3 dB.
             const float capturedShape = captured > kAutoEqFloorDb + 1.0f
                 ? (captured - meanCaptured) : -60.0f;
-            error = targetShape - capturedShape;
+            deviation = capturedShape - targetShape;
         }
 
-        c.beforeErrorDb[(size_t) b] = error;
-        c.correctionDb[(size_t) b] = juce::jlimit (-kAutoEqMaxCutDb, kAutoEqMaxBoostDb, error);
-        c.afterErrorDb[(size_t) b] = juce::jlimit (-60.0f, 60.0f, error + c.correctionDb[(size_t) b]);
+        // Ganho de GEQ = alvo - medido (= -desvio), clampeado aos limites do
+        // AutoEQ (corte -15 dB / reforço +3 dB). ESTA é a correção gravada na
+        // mesa: pico → ganho negativo (corte); vale → ganho positivo (reforço
+        // limitado a +3 dB). Equivale a correctionDb = targetDb - measuredDb.
+        const float correction = juce::jlimit (-kAutoEqMaxCutDb, kAutoEqMaxBoostDb, -deviation);
 
-        const float after = captured + c.correctionDb[(size_t) b];
+        c.beforeErrorDb[(size_t) b] = deviation;               // Antes  = desvio medido
+        c.correctionDb[(size_t) b] = correction;               // Correção = alvo - medido
+        c.afterErrorDb[(size_t) b] =                           // Depois = Antes + Correção (residual ≈ 0)
+            juce::jlimit (-60.0f, 60.0f, deviation + correction);
+
+        // Nível absoluto estimado depois da correção.
+        const float after = captured + correction;
         c.afterDb[(size_t) b] = juce::jmax (kAutoEqFloorDb, after);
     }
 

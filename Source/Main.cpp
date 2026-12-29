@@ -4712,13 +4712,25 @@ private:
 
         // Captura do canal RTA: Player::copyRtaSamples lê só atomics do ring
         // buffer (seguro na message thread; nada de lock/I/O na thread de áudio).
+        // Usa SEMPRE o canal de medição atualmente selecionado na janela
+        // (model_.rtaChannel()) — assim o VU meter oscila já na ETAPA 1 (ao
+        // escolher o canal + ativar 48V), e não só a partir da Etapa 2 (quando
+        // autoEqRtaChannel seria atualizado só então).
         win->onFetchRtaSamples = [safe = juce::Component::SafePointer<MainComponent> (this)]
                                  (float* dest, int n) -> int
         {
             if (safe == nullptr || dest == nullptr || n <= 0)
                 return 0;
 
-            safe->player.copyRtaSamples (safe->autoEqRtaChannel, dest, n);
+            int ch = safe->autoEqRtaChannel;
+
+            if (auto* w = AutoEqWindow::getExistingInstance())
+                ch = w->getRtaChannel();   // canal vivo escolhido na Etapa 1
+
+            if (ch < 0 || ch >= kNumChannels)
+                ch = safe->autoEqRtaChannel;
+
+            safe->player.copyRtaSamples (ch, dest, n);
             return n;
         };
 
