@@ -140,6 +140,16 @@ public:
     std::function<void (const juce::String& snapshot)> onPersistNativeSnapshot;
     std::function<void ()> onClearNativeSnapshot;
 
+    // -----------------------------------------------------------------------
+    // Bloqueio modal por etapa da janela principal (segurança + comparativo
+    // A/B): true nas Etapas 1–3 (a interação com a janela principal do MR18
+    // DAW fica bloqueada — overlay na message thread, SEM runModalLoop e sem
+    // I/O/lock/aloc na thread de áudio); false na Etapa 4 (liberada para
+    // play/pause e comparativo A/B) e IMEDIATAMENTE ao fechar (X / Aplicar e
+    // fechar / Quit / erro), junto com o restore do snapshot.
+    // -----------------------------------------------------------------------
+    std::function<void (bool mainLocked)> onMainLockChanged;
+
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
 
@@ -206,6 +216,13 @@ private:
     // VU meter do Input: pico/hold/clip lidos dos atomics do engine na
     // message thread (Timer 30 Hz), nunca na audio callback.
     void updateVuMeter();
+
+    // Bloqueio/liberação da janela principal por etapa (Etapas 1–3 bloqueadas;
+    // Etapa 4 liberada; fechar restaura imediatamente). Message thread.
+    void notifyMainLock();
+    // Gate do "Pink noise": exige ao menos uma saída selecionada (Main LR ou
+    // Bus ativo) — ver autoEqPinkNoiseGateOpen.
+    bool pinkNoiseGateOpen() const;
 
     // Limpa o painel de conteúdo e zera TODOS os ponteiros de widgets.
     void destroyContent();
@@ -380,10 +397,9 @@ private:
     juce::Slider* inputGainSlider_ = nullptr;    // ganho do Input (microfone)
     juce::Label* inputGainLabel_ = nullptr;
     juce::Component* vuMeter_ = nullptr;         // VU meter de pico/hold/CLIP do Input
-    juce::ToggleButton* pinkNoiseToggle_ = nullptr;  // botão ÚNICO "Pink noise" (Etapa 2)
+    juce::TextButton* pinkNoiseToggle_ = nullptr;    // botão ÚNICO "Pink noise" (Etapa 2)
     juce::TextButton* autoGainBtn_ = nullptr;        // "Auto-Gain" (toggle cancela em andamento)
     juce::Label* stage2InfoLabel_ = nullptr;         // informativo ↔ aviso de clip (âmbar)
-    juce::Colour pinkToggleIdleTextColour_ {};       // cor padrão do texto do toggle (repouso)
     juce::Colour autoGainBtnIdleColour_ {};          // cores padrão do Auto-Gain (repouso)
     juce::Colour autoGainBtnIdleTextColour_ {};
 
@@ -412,8 +428,10 @@ private:
     // Gráfico comparativo (Etapa 2/3: enviado x captado; Etapa 4: 3 curvas).
     juce::Component* graph_ = nullptr;
 
-    // +48V manual (Etapa 1/2).
-    juce::ToggleButton* phantomToggle_ = nullptr;
+    // +48V manual (Etapa 1/2): botão de ESTADO dedicado (TextButton toggle —
+    // desligado esmaecido, ligado vermelho nítido); desabilitado sem pré ou
+    // com o Input em Off.
+    juce::TextButton* phantomToggle_ = nullptr;
     juce::Label* phantomStatusLabel_ = nullptr;
     std::array<bool, 16> phantomOn_ {};     // fallback local se onGetPhantom não estiver ligado
     juce::String phantomStatus_;

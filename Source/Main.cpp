@@ -3523,6 +3523,14 @@ public:
 
     void resized() override
     {
+        // Overlay de bloqueio do AutoEQ: acompanha o tamanho do conteúdo
+        // (somente message thread; nunca toca a audio thread).
+        if (autoEqLockOverlay_ != nullptr)
+        {
+            autoEqLockOverlay_->setBounds (getLocalBounds());
+            autoEqLockLabel_->setBounds (0, 0, getWidth(), 26);
+        }
+
         auto r = getLocalBounds().reduced (10);
 
         if (alertText.isNotEmpty())
@@ -4710,6 +4718,18 @@ private:
                 safe->restoreAutoEqSnapshot();
         };
 
+        // Bloqueio modal por etapa (segurança + comparativo A/B): Etapas 1–3
+        // bloqueiam a interação com a janela principal (overlay transparente
+        // que consome cliques/foco — SEM runModalLoop, sem I/O/lock/aloc na
+        // thread de áudio); Etapa 4 libera (play/pause + A/B); fechar (X /
+        // Aplicar e fechar / Quit / erro) restaura IMEDIATAMENTE.
+        win->onMainLockChanged = [safe = juce::Component::SafePointer<MainComponent> (this)]
+        (bool locked)
+        {
+            if (safe != nullptr)
+                safe->setAutoEqMainLock (locked);
+        };
+
         // Captura do canal RTA: Player::copyRtaSamples lê só atomics do ring
         // buffer (seguro na message thread; nada de lock/I/O na thread de áudio).
         // Usa SEMPRE o canal de medição atualmente selecionado na janela
@@ -4725,10 +4745,17 @@ private:
             int ch = safe->autoEqRtaChannel;
 
             if (auto* w = AutoEqWindow::getExistingInstance())
-                ch = w->getRtaChannel();   // canal vivo escolhido na Etapa 1
+            {
+                const int live = w->getRtaChannel();   // canal vivo escolhido na Etapa 1
+
+                if (live < 0)
+                    return 0;   // Input em Off: NENHUMA leitura de microfone
+
+                ch = live;
+            }
 
             if (ch < 0 || ch >= kNumChannels)
-                ch = safe->autoEqRtaChannel;
+                return 0;
 
             safe->player.copyRtaSamples (ch, dest, n);
             return n;
@@ -4779,10 +4806,11 @@ private:
 
         // Troca de canal (Etapa 1) / reabertura: pede a LEITURA do +48V do
         // canal (query OSC /headamp/NN/phantom). Nunca dispara SET automático.
+        // Input em Off (ch < 0) ou canal sem pré (Aux estéreo): nada é pedido.
         win->onRequestPhantomState = [safe = juce::Component::SafePointer<MainComponent> (this)]
                                      (int ch)
         {
-            if (safe == nullptr)
+            if (safe == nullptr || ch < 0 || ch >= 16)
                 return;
 
             safe->osc.requestPhantomState (ch);
@@ -5016,6 +5044,55 @@ private:
     std::array<bool, kNumChannels> autoEqMixOnSnapshot {};
     std::array<double, kNumParams> autoEqRtaParams {};
     int autoEqRtaChannel = 16;
+
+    // Gancho de bloqueio/liberação da janela principal por etapa do AutoEQ
+    // (overlay mínimo na message thread — sem runModalLoop, sem I/O/lock/
+    // alocação na thread de áudio). Etapas 1–3: overlay transparente consome
+    // cliques e foco; Etapa 4: liberado (play/pause + comparativo A/B).
+    juce::Component* autoEqLockOverlay_ = nullptr;
+    juce::Label* autoEqLockLabel_ = nullptr;
+
+    // -----------------------------------------------------------------------
+    // Bloqueio/liberação da interação com a janela principal (chamado pelo
+    // callback onMainLockChanged da AutoEqWindow — message thread). Fechar
+    // (X / Aplicar e fechar / Quit / erro) dispara false IMEDIATAMENTE.
+    // -----------------------------------------------------------------------
+    void setAutoEqMainLock (bool locked)
+    {
+        if (locked)
+        {
+            if (autoEqLockOverlay_ == nullptr)
+            {
+                autoEqLockOverlay_ = new juce::Component();
+                autoEqLockOverlay_->setInterceptsMouseClicks (true, true);
+                autoEqLockOverlay_->setWantsKeyboardFocus (true);
+                addAndMakeVisible (autoEqLockOverlay_);
+
+                autoEqLockLabel_ = new juce::Label();
+                autoEqLockLabel_->setText (juce::String::fromUTF8 (
+                    "AutoEQ — janela principal bloqueada nas Etapas 1–3 (medição em "
+                    "andamento). A Etapa 4 libera play/pause e o comparativo A/B."),
+                    juce::dontSendNotification);
+                autoEqLockLabel_->setFont (juce::Font (11.5f, juce::Font::bold));
+                autoEqLockLabel_->setColour (juce::Label::textColourId, MixerTheme::amber);
+                autoEqLockLabel_->setColour (juce::Label::backgroundColourId, MixerTheme::well);
+                autoEqLockLabel_->setJustificationType (juce::Justification::centred);
+                autoEqLockLabel_->setInterceptsMouseClicks (false, false);
+                autoEqLockOverlay_->addAndMakeVisible (autoEqLockLabel_);
+            }
+
+            autoEqLockOverlay_->setBounds (getLocalBounds());
+            autoEqLockLabel_->setBounds (0, 0, getWidth(), 26);
+            autoEqLockOverlay_->toFront (false);
+        }
+        else if (autoEqLockOverlay_ != nullptr)
+        {
+            removeChildComponent (autoEqLockOverlay_);
+            delete autoEqLockOverlay_;
+            autoEqLockOverlay_ = nullptr;
+            autoEqLockLabel_ = nullptr;
+        }
+    }
 
     void takeAutoEqSnapshot()
     {

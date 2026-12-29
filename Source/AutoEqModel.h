@@ -383,6 +383,18 @@ inline juce::String autoEqStage2InfoText()
         "controles manuais separados, livres em todas as etapas.");
 }
 
+// Tooltip do botão "Pink noise" (toggle estilo Auto-Gain): exige saída
+// selecionada (Main LR ou Bus ativo); 1º clique liga, 2º clique para.
+inline juce::String autoEqPinkNoiseTooltip()
+{
+    return juce::String::fromUTF8 (
+        "Ruído rosa (injeção local no Player): 1º clique LIGA no primeiro "
+        "clique (fade-in 0,4 s); 2º clique PARA (kill-switch imediato). Exige "
+        "uma saída selecionada (Main LR ou Bus ativo). A preparação do GEQ "
+        "nativo (snapshot → insert → flat → readback) acontece ao iniciar a "
+        "medição (Etapa 3) e gateia só a captura — nunca o ruído.");
+}
+
 // Tooltips do botão Auto-Gain (Etapa 2): repouso e "em andamento" — o botão
 // PERMANECE visível durante todo o ajuste (fundo âmbar; clique cancela).
 inline juce::String autoEqAutoGainTooltip()
@@ -1334,12 +1346,17 @@ public:
     void restoreEq (int outputIndex, const AutoEqEqSnapshot& snap);
 
     // Reset padrão (abertura/reset): todas as saídas voltam a Full Range, HPF/
-    // LPF desligados e 31 bandas GEQ zeradas. Mantém canal RTA e modo.
+    // LPF desligados, 31 bandas GEQ zeradas E o Input (microfone) vai a Off
+    // (-1): leitura/medição de microfone ficam bloqueadas até a escolha
+    // explícita de um canal. Mantém o modo.
     void reset();
 
 private:
     juce::Array<AutoEqOutput> outputs_;
-    int rtaChannel_ = 16;   // canal 17 (aux estéreo / candidato a RTA) por padrão
+    // Canal de medição (Input (microfone)): -1 = Off (padrão — bloqueia
+    // leitura/medição até escolha explícita), 0..15 = canais físicos 1..16,
+    // 16 = Aux estéreo (sem pré-amplificador).
+    int rtaChannel_ = -1;
     AutoEqMode mode_ = AutoEqMode::GEQ;
     bool active_ = false;
     float maxBoostDb_ = kAutoEqBoostDefaultDb;   // limite de reforço (padrão +15 dB = faixa nativa)
@@ -1347,3 +1364,22 @@ private:
 
     void rebuildQueue();
 };
+
+// ============================================================================
+// Gate do "Pink noise": só permite ligar o ruído rosa se houver ao menos uma
+// saída selecionada — Main LR (busIndex -1) sempre conta; um Bus precisa estar
+// ativo (enabled). Sem saída selecionada, o botão fica bloqueado com dica e,
+// se a seleção for esvaziada com o ruído ativo, a janela desliga
+// imediatamente com panicStopPinkNoise(). Pura e testável.
+// ============================================================================
+inline bool autoEqPinkNoiseGateOpen (const AutoEqModel& m, int selectedOutputIndex)
+{
+    if (m.numOutputs() <= 0)
+        return false;
+
+    if (selectedOutputIndex < 0 || selectedOutputIndex >= m.numOutputs())
+        return false;
+
+    const auto& out = m.output (selectedOutputIndex);
+    return out.busIndex < 0 || out.enabled;   // Main LR ou Bus ativo
+}

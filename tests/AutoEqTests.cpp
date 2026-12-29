@@ -132,13 +132,15 @@ static void testRtaChannel()
 {
     AutoEqModel model;
 
-    check (model.rtaChannel() == 16, "canal RTA padrão = 16 (aux estéreo)");
+    // Input (microfone) padrão OFF: leitura/medição de microfone bloqueadas
+    // até a escolha explícita de um canal (abertura/reset/reentrada).
+    check (model.rtaChannel() == -1, "Input padrão = Off (-1)");
 
     model.setRtaChannel (8);
-    check (model.rtaChannel() == 8, "canal RTA = 8");
+    check (model.rtaChannel() == 8, "canal RTA = 8 (escolha explícita)");
 
     model.setRtaChannel (-5);
-    check (model.rtaChannel() == 0, "canal RTA clampeado a 0");
+    check (model.rtaChannel() == -1, "canal RTA clampeado a Off (-1)");
 
     model.setRtaChannel (100);
     check (model.rtaChannel() == 17, "canal RTA clampeado a 17");
@@ -1045,7 +1047,7 @@ static void testStage1LabelsAndFullRangeDefault()
     }
 
     check (resetOk, "reset: todas as saídas em Full Range, HPF/LPF off, 31 bandas zeradas");
-    check (model.rtaChannel() == 7, "reset mantém o canal de medição");
+    check (model.rtaChannel() == -1, "reset coloca o Input (microfone) em Off");
     check (model.mode() == AutoEqMode::TEQ, "reset mantém o modo PEQ|GEQ|TEQ");
 
     // Regressão textual: a janela usa os novos rótulos/helpers e não os antigos.
@@ -2747,9 +2749,10 @@ static void testBenchCorrections()
         const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
         const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
                                       "void AutoEqWindow::showStage3()");
-        check (s2.contains ("Pink noise") && s2.contains ("juce::ToggleButton")
-                       && s2.contains ("setClickingTogglesState (true)"),
-               "Etapa 2: botão ÚNICO toggle 'Pink noise' (1º clique liga, 2º para)");
+        check (s2.contains ("new juce::TextButton (juce::String::fromUTF8 (\"Pink noise\"))")
+                       && s2.contains ("setClickingTogglesState (true)")
+                       && s2.contains ("buttonOnColourId") && s2.contains ("textColourOnId"),
+               "Etapa 2: toggle ÚNICO 'Pink noise' = TextButton estilo Auto-Gain (sem caixa de seleção)");
         check (s2.contains ("refreshPinkNoiseToggle()"),
                "Etapa 2: toggle sincronizado com o lifecycle (destaque de ativo)");
         check (! s2.contains ("fromUTF8 (\"Parar ruído\")")
@@ -2817,6 +2820,97 @@ static void testBenchCorrections()
                                           "//==============================================================================\n// Etapa 1:");
         check (meters.contains ("! engine_.clipped ()"),
                "Etapa 2: 'Medir →' bloqueado com clip ativo (pronto só sem clip)");
+    }
+
+    // ---- (7) Input padrão Off + gate de saída no Pink noise + estados
+    // Pink noise/48V + bloqueio/liberação da janela principal por etapa. ----
+    {
+        // Gate puro: Main LR sempre conta; Bus precisa estar ATIVO (enabled);
+        // seleção inválida bloqueia.
+        AutoEqModel gm;
+        check (autoEqPinkNoiseGateOpen (gm, 0), "gate Pink noise: Main LR selecionada → aberto");
+        check (autoEqPinkNoiseGateOpen (gm, 3), "gate Pink noise: Bus ativo → aberto");
+        gm.outputRef (3).enabled = false;
+        check (! autoEqPinkNoiseGateOpen (gm, 3), "gate Pink noise: Bus inativo → BLOQUEADO");
+        check (! autoEqPinkNoiseGateOpen (gm, -1) && ! autoEqPinkNoiseGateOpen (gm, 99),
+               "gate Pink noise: seleção inválida → BLOQUEADO");
+
+        // Input Off: leitura E medição de microfone bloqueadas (dispatcher +
+        // perform, que cobre a medição automática pós-flat e o botão da Etapa 3).
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto startMeas = sourceFromTo (winSrc, "void AutoEqWindow::startMeasurementForCurrentMode",
+                                             "void AutoEqWindow::onMeasureDual");
+        check (startMeas.contains ("rtaChannel() < 0") && startMeas.contains ("em Off"),
+               "Medição bloqueada com Input em Off (dispatcher)");
+        const auto perfMeas = sourceFromTo (winSrc, "void AutoEqWindow::performMeasurement",
+                                            "void AutoEqWindow::applyMeasurement");
+        check (perfMeas.contains ("rtaChannel() < 0"),
+               "Medição bloqueada com Input em Off (performMeasurement)");
+
+        // Pink noise: gate no start + auto-stop (panicStop) se a seleção
+        // esvaziarem com o ruído ativo.
+        const auto startNoise = sourceFromTo (winSrc, "void AutoEqWindow::startPinkNoise()",
+                                              "void AutoEqWindow::advanceToStage");
+        check (startNoise.contains ("pinkNoiseGateOpen()"),
+               "Pink noise: gate de saída selecionada no start");
+        const auto meters2 = sourceFromTo (winSrc, "void AutoEqWindow::updateMeters()",
+                                           "//==============================================================================\n// Etapa 1:");
+        check (meters2.contains ("panicStopPinkNoise()") && meters2.contains ("pinkNoiseGateOpen()"),
+               "Pink noise: seleção esvaziada com ruído ativo → panicStop imediato");
+
+        // 48V: botão de ESTADO dedicado (TextButton toggle; ligado = vermelho
+        // nítido; desligado = esmaecido) + Off no seletor de Input +
+        // desabilitado sem pré (Input Off / Aux estéreo). Readback preservado.
+        const auto s1 = sourceFromTo (winSrc, "void AutoEqWindow::showStage1()",
+                                      "void AutoEqWindow::showStage2()");
+        check (s1.contains ("new juce::TextButton (\"48V\")") && s1.contains ("setClickingTogglesState (true)")
+                       && s1.contains ("MixerTheme::danger"),
+               "Etapa 1: 48V = botão de estado (desligado esmaecido / ligado vermelho)");
+        check (s1.contains ("addItem (juce::String::fromUTF8 (\"Off\"), 0)"),
+               "Etapa 1: seletor de Input tem 'Off' (id 0 → canal -1)");
+        const auto s2b = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
+                                       "void AutoEqWindow::showStage3()");
+        check (s2b.contains ("new juce::TextButton (\"48V\")")
+                       && s2b.contains ("addItem (juce::String::fromUTF8 (\"Off\"), 0)"),
+               "Etapa 2: 48V de estado + 'Off' no combo (mesmo padrão)");
+        const auto refreshPh = sourceFromTo (winSrc, "void AutoEqWindow::refreshPhantomToggle()",
+                                             "void AutoEqWindow::refreshPhantomChannelStatus()");
+        check (refreshPh.contains ("setEnabled (ch >= 0 && ch < 16)"),
+               "48V desabilitado sem pré (Input Off / Aux estéreo)");
+        check (winSrc.contains ("model_.rtaChannel() >= 0 && onRequestPhantomState"),
+               "48V: leitura só pedida com canal válido (sem pedido com Input Off)");
+
+        // Bloqueio/liberação por etapa: Etapas 1–3 BLOQUEADAS; Etapa 4
+        // LIBERADA; fechar (X/Quit/erro) restaura IMEDIATAMENTE.
+        const auto winHdr = readRepoSource ("Source/AutoEqWindow.h");
+        check (winHdr.contains ("onMainLockChanged"),
+               "Janela: callback de bloqueio/liberação da janela principal");
+        check (countOccurrences (winSrc, "notifyMainLock();") >= 4,
+               "notifyMainLock() em todas as etapas (1/2/3/4)");
+        const auto notify = sourceFromTo (winSrc, "void AutoEqWindow::notifyMainLock()",
+                                          "void AutoEqWindow::updateVuMeter()");
+        check (notify.contains ("stage_ != Stage::Stage4") && notify.contains ("onMainLockChanged"),
+               "Regra: Etapas 1–3 bloqueadas; Etapa 4 liberada (play/pause + A/B)");
+        const auto shutdown = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
+                                            "void AutoEqWindow::resized()");
+        check (shutdown.contains ("onMainLockChanged (false)"),
+               "Fechar (X/Aplicar e fechar/Quit/erro) restaura interatividade imediatamente");
+
+        // Main.cpp: overlay de bloqueio (message thread; consome cliques/foco;
+        // SEM runModalLoop) + captura RTA devolve 0 com Input em Off.
+        const auto mainSrc = readRepoSource ("Source/Main.cpp");
+        check (mainSrc.contains ("win->onMainLockChanged = ") && mainSrc.contains ("setAutoEqMainLock"),
+               "Main: gancho de bloqueio/liberação por etapa ligado à janela AutoEQ");
+        const auto lockBody = sourceFromTo (mainSrc, "void setAutoEqMainLock (bool locked)",
+                                            "void takeAutoEqSnapshot()");
+        check (lockBody.contains ("setInterceptsMouseClicks (true, true)")
+                       && lockBody.contains ("setWantsKeyboardFocus (true)")
+                       && ! lockBody.contains ("runModalLoop"),
+               "Main: overlay consome cliques/foco — SEM runModalLoop síncrono");
+        const auto fetch = sourceFromTo (mainSrc, "win->onFetchRtaSamples",
+                                         "win->onFetchReferenceSamples");
+        check (fetch.contains ("live < 0") && fetch.contains ("return 0"),
+               "Main: Input em Off → captura RTA devolve 0 (sem leitura de microfone)");
     }
 }
 

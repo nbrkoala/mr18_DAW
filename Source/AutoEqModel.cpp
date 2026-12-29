@@ -98,7 +98,9 @@ int AutoEqModel::indexOfBus (int busIndex) const
 
 void AutoEqModel::setRtaChannel (int ch)
 {
-    rtaChannel_ = juce::jlimit (0, 17, ch);
+    // -1 = Off (Input sem canal escolhido — leitura/medição bloqueadas);
+    // 0..15 = canais físicos 1..16; 16 = Aux estéreo.
+    rtaChannel_ = juce::jlimit (-1, 17, ch);
     sendChangeMessage();
 }
 
@@ -212,6 +214,10 @@ void AutoEqModel::reset()
         o.lpfFreq = 20000.0;     // LPF padrão = 20000 Hz
         o.geqGains.fill (0.0);
     }
+
+    // Input (microfone) sempre volta a OFF: leitura/medição de microfone ficam
+    // bloqueadas até a escolha explícita de um canal (abertura/reset/reentrada).
+    rtaChannel_ = -1;
 
     rebuildQueue();
     sendChangeMessage();

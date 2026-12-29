@@ -604,7 +604,9 @@ void AutoEqWindow::reopen()
     showStage1();
 
     // Leitura do +48V do canal de medição ao (re)abrir: query OSC, nunca SET.
-    if (onRequestPhantomState)
+    // Input em Off (padrão do reset): não há canal que suportar pré — nada é
+    // pedido/envidado (o botão 48V fica desabilitado/esmaecido).
+    if (model_.rtaChannel() >= 0 && onRequestPhantomState)
         onRequestPhantomState (model_.rtaChannel());
 
     setVisible (true);
@@ -737,9 +739,18 @@ void AutoEqWindow::showPhantomStatus (const juce::String& text, bool warn)
 
 void AutoEqWindow::refreshPhantomToggle()
 {
-    if (phantomToggle_ != nullptr)
-        phantomToggle_->setToggleState (phantomStateForChannel (model_.rtaChannel()),
-                                        juce::dontSendNotification);
+    if (phantomToggle_ == nullptr)
+        return;
+
+    const int ch = model_.rtaChannel();
+
+    // Estado REAL conhecido (readback confirmado > último enviado/cacheado).
+    phantomToggle_->setToggleState (phantomStateForChannel (ch), juce::dontSendNotification);
+
+    // Desabilitado/esmaecido quando não há pré-amplificador: Input em Off (-1)
+    // ou canal sem pré (Aux estéreo). O visual ligado/desligado (vermelho
+    // nítido x esmaecido) é pintado pelo próprio botão (buttonOnColourId).
+    phantomToggle_->setEnabled (ch >= 0 && ch < 16);
 }
 
 // Status sincero do +48V do canal atual: distingue confirmação de hardware
@@ -747,6 +758,18 @@ void AutoEqWindow::refreshPhantomToggle()
 void AutoEqWindow::refreshPhantomChannelStatus()
 {
     const int ch = model_.rtaChannel();
+
+    // Input em Off: não há canal de microfone — nada a ler/acionar no +48V.
+    if (ch < 0)
+    {
+        phantomShownValid_ = false;
+        showPhantomStatus (juce::String::fromUTF8 (
+            "Input (microfone) em Off: selecione um canal na Etapa 1 para ler/"
+            "acionar o +48V (leitura e medição de microfone ficam bloqueadas)."),
+            false);
+        return;
+    }
+
     const bool on = phantomStateForChannel (ch);
     bool confirmed = false;
 
@@ -768,6 +791,11 @@ void AutoEqWindow::refreshPhantomReadbackUi()
         return;
 
     const int ch = model_.rtaChannel();
+
+    // Input em Off: não há canal que suportar pré — nada a ressincronizar.
+    if (ch < 0)
+        return;
+
     const bool on = phantomStateForChannel (ch);
     bool confirmed = false;
 
@@ -880,7 +908,8 @@ void AutoEqWindow::refreshMeasurementGainControl()
     {
         inputGainLabel_->setText (
             available ? juce::String::fromUTF8 ("Ganho do Input (microfone):")
-                      : juce::String::fromUTF8 ("Ganho do Input (microfone): — (sem pré)"),
+                      : (ch < 0 ? juce::String::fromUTF8 ("Ganho do Input (microfone): — (Input Off)")
+                                : juce::String::fromUTF8 ("Ganho do Input (microfone): — (sem pré)")),
             juce::dontSendNotification);
         inputGainLabel_->setColour (juce::Label::textColourId,
                                     available ? MixerTheme::textSecondary : MixerTheme::amber);
@@ -981,6 +1010,18 @@ void AutoEqWindow::addBackButton (juce::Component* panel, int x, int y, int w, i
 
 void AutoEqWindow::startPinkNoise()
 {
+    // Gate de saída selecionada: sem Main LR/Bus ativo o ruído NÃO liga (a
+    // dica clara vai na linha de status; o botão fica bloqueado no UI).
+    if (! pinkNoiseGateOpen())
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "Selecione uma saída (Main LR ou Bus) na Etapa 1 para ligar o "
+                "ruído rosa."));
+
+        return;
+    }
+
     // Reinício limpo: se havia Auto-Gain rodando, cancela antes.
     if (autoGainRunning_)
         cancelAutoGain();
@@ -1035,6 +1076,12 @@ void AutoEqWindow::advanceToStage (int stageNumber)
 
 void AutoEqWindow::safeShutdown()
 {
+    // Fechamento (X / Aplicar e fechar / Quit / erro): a interação com a
+    // janela principal é RESTAURADA IMEDIATAMENTE (remove o overlay do
+    // MainComponent) — antes de qualquer outro passo do shutdown.
+    if (onMainLockChanged)
+        onMainLockChanged (false);
+
     // Idempotente no restore, mas o panicStop do ruído é SEMPRE executado
     // (incondicional e atômico), mesmo se o shutdown já tiver rodado antes.
     // Silencia primeiro; depois cancela o Auto-Gain e faz detach + restore.
@@ -1416,11 +1463,43 @@ void AutoEqWindow::refreshPinkNoiseToggle()
     if (pinkNoiseToggle_->getToggleState() != on)
         pinkNoiseToggle_->setToggleState (on, juce::dontSendNotification);
 
-    // Destaque inequívoco de ativo: texto VERDE + check na caixinha (o toggle
-    // em si é desenhado pelo LookAndFeel_V4). Repouso = cor padrão capturada
-    // na criação (JUCE 7: ToggleButton expõe apenas textColourId).
-    pinkNoiseToggle_->setColour (juce::ToggleButton::textColourId,
-                                 on ? MixerTheme::meterGreen : pinkToggleIdleTextColour_);
+    // Indicador de ativo no RÓTULO (além da troca inequívoca de cor: fundo
+    // verde + texto escuro via buttonOnColourId/textColourOnId do TextButton).
+    const auto want = on ? juce::String::fromUTF8 ("Pink noise ●")
+                         : juce::String::fromUTF8 ("Pink noise");
+
+    if (pinkNoiseToggle_->getButtonText() != want)
+        pinkNoiseToggle_->setButtonText (want);
+
+    // Gate de saída selecionada: sem Main LR/Bus ativo o botão fica BLOQUEADO
+    // com dica clara; com ruído já ligado permanece habilitado (o timer
+    // desliga sozinho via panicStop se a seleção for esvaziada).
+    const bool gate = pinkNoiseGateOpen();
+    const bool wantEnabled = gate || on;
+
+    if (pinkNoiseToggle_->isEnabled() != wantEnabled)
+        pinkNoiseToggle_->setEnabled (wantEnabled);
+
+    pinkNoiseToggle_->setTooltip (gate ? autoEqPinkNoiseTooltip()
+                                       : juce::String::fromUTF8 (
+        "Selecione uma saída (Main LR ou Bus) na Etapa 1 para ligar o ruído rosa."));
+}
+
+bool AutoEqWindow::pinkNoiseGateOpen() const
+{
+    return autoEqPinkNoiseGateOpen (model_, currentOutputIndex_);
+}
+
+// Bloqueio/liberação da interação com a janela principal por etapa:
+// Etapas 1–3 BLOQUEADAS (a medição não pode ser perturbada); Etapa 4
+// LIBERADA (play/pause + comparativo A/B com o AutoEQ aberto). O callback é
+// consumido pelo MainComponent (overlay na message thread — sem runModalLoop,
+// sem I/O/lock/aloc na audio thread). Ao fechar, safeShutdown dispara
+// imediatamente a liberação (junto com o restore do snapshot).
+void AutoEqWindow::notifyMainLock()
+{
+    if (onMainLockChanged)
+        onMainLockChanged (stage_ != Stage::Stage4);
 }
 
 void AutoEqWindow::updateVuMeter()
@@ -1452,6 +1531,20 @@ void AutoEqWindow::updateMeters()
     updateLiveGraph();
     updateVuMeter();
     updateClipFallback();      // aviso + atenuação gradual do ruído em clip (Etapa 2)
+
+    // Gate de saída selecionada no ruído rosa: se a seleção for esvaziada
+    // (sem Main LR/Bus ativo) com o ruído ligado, DESLIGA na hora com
+    // panicStopPinkNoise() — o ruído nunca continua sem destino de medição.
+    if (lifecycle_.isNoiseActive() && ! pinkNoiseGateOpen())
+    {
+        panicStopPinkNoise();
+
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "Seleção de saída esvaziada: ruído rosa desligado (panicStop). "
+                "Selecione Main LR ou um Bus e ligue novamente."));
+    }
+
     refreshPinkNoiseToggle();  // botão "Pink noise" sempre sincronizado com o lifecycle
 
     // Sincroniza o slider de ganho do Input com o estado real (se o usuário
@@ -1512,6 +1605,8 @@ void AutoEqWindow::updateMeters()
 void AutoEqWindow::showStage1()
 {
     stage_ = Stage::Stage1;
+    notifyMainLock();   // Etapas 1–3: interação com a janela principal BLOQUEADA
+    refreshPhantomChannelStatus();   // status sincero do +48V (Off x canal lido)
     destroyContent();
 
     const auto contentArea = contentBounds();
@@ -1814,22 +1909,30 @@ void AutoEqWindow::showStage1()
     panel->addAndMakeVisible (rtaLabel);
     rtaLabel->setBounds (20, 224, 140, 24);
 
+    // Input (microfone): OFF por padrão — leitura/medição de microfone ficam
+    // bloqueadas até a escolha explícita de um canal (id 0 = Off → canal -1).
     auto* rtaBox = new juce::ComboBox();
+    rtaBox->addItem (juce::String::fromUTF8 ("Off"), 0);
     for (int ch = 0; ch < 16; ++ch)
         rtaBox->addItem ("Canal " + juce::String (ch + 1).paddedLeft ('0', 2), ch + 1);
     rtaBox->addItem (juce::String::fromUTF8 ("Aux estéreo"), 17);
     rtaBox->setSelectedId (model_.rtaChannel() >= 16 ? 17 : model_.rtaChannel() + 1,
                            juce::dontSendNotification);
+    rtaBox->setTooltip (juce::String::fromUTF8 (
+        "Canal do Input (microfone) usado na medição. OFF por padrão: leitura e "
+        "medição de microfone ficam bloqueadas até escolher um canal. Aux estéreo "
+        "não tem pré-amplificador (sem ganho/48V)."));
     rtaBox->onChange = [this, rtaBox]
     {
-        model_.setRtaChannel (rtaBox->getSelectedId() - 1);
+        model_.setRtaChannel (rtaBox->getSelectedId() - 1);   // id 0 → -1 (Off)
 
-        // Sincroniza o checkbox +48V com o estado REAL conhecido/recebido do
-        // OSC (readback confirmado > último enviado/cacheado, com aviso) e
-        // pede a LEITURA do novo canal (query; nunca SET automático).
+        // Sincroniza o botão +48V com o estado REAL conhecido/recebido do OSC
+        // (readback confirmado > último enviado/cacheado, com aviso) e pede a
+        // LEITURA do novo canal (query; nunca SET automático). Com o Input em
+        // Off não há canal que suportar pré — nada é pedido/enviado.
         refreshPhantomChannelStatus();
 
-        if (onRequestPhantomState)
+        if (model_.rtaChannel() >= 0 && onRequestPhantomState)
             onRequestPhantomState (model_.rtaChannel());
 
         refreshMeasurementGainControl();
@@ -1837,12 +1940,19 @@ void AutoEqWindow::showStage1()
     panel->addAndMakeVisible (rtaBox);
     rtaBox->setBounds (165, 224, 130, 26);
 
-    // +48V MANUAL ao lado do seletor do Input: nunca é acionado pelo AutoEQ.
-    // Só envia /headamp/NN/phantom (canal físico 1..16) no clique explícito.
-    auto* phantomBtn = new juce::ToggleButton ("48V");
+    // +48V MANUAL ao lado do seletor do Input: botão de ESTADO dedicado (não
+    // é caixa de seleção) — desligado esmaecido, ligado vermelho nítido.
+    // Nunca é acionado pelo AutoEQ: só envia /headamp/NN/phantom (canal
+    // físico 1..16) no clique explícito; desabilitado sem pré ou Input Off.
+    auto* phantomBtn = new juce::TextButton ("48V");
+    phantomBtn->setClickingTogglesState (true);
+    phantomBtn->setColour (juce::TextButton::buttonOnColourId, MixerTheme::danger);
+    phantomBtn->setColour (juce::TextButton::textColourOnId, juce::Colour (0xffffffff));
+    phantomBtn->setColour (juce::TextButton::textColourOffId, MixerTheme::textTertiary);
     phantomBtn->setTooltip (juce::String::fromUTF8 (
         "Liga/desliga +48V manualmente no Input (microfone) via /headamp/NN/phantom (canal físico 1–16). "
-        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
+        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial. "
+        "Desabilitado com o Input em Off ou num canal sem pré-amplificador."));
     phantomBtn->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
     phantomBtn->onClick = [this, phantomBtn]
     {
@@ -1851,6 +1961,7 @@ void AutoEqWindow::showStage1()
     phantomToggle_ = phantomBtn;
     panel->addAndMakeVisible (phantomBtn);
     phantomBtn->setBounds (300, 224, 70, 26);
+    refreshPhantomToggle();   // estado + habilitação (pré disponível?)
 
     auto* phantomStatus = new juce::Label();
     phantomStatus->setFont (juce::Font (11.0f));
@@ -1898,6 +2009,7 @@ void AutoEqWindow::showStage1()
 void AutoEqWindow::showStage2()
 {
     stage_ = Stage::Stage2;
+    notifyMainLock();   // Etapas 1–3: interação com a janela principal BLOQUEADA
     destroyContent();
 
     const auto contentArea = contentBounds();
@@ -1916,18 +2028,20 @@ void AutoEqWindow::showStage2()
     panel->addAndMakeVisible (title);
     title->setBounds (20, 16, 600, 28);
 
-    // Botão ÚNICO toggle "Pink noise" (substitui "Ligar ruído rosa" + "Parar
-    // ruído"): 1º clique LIGA, 2º clique PARA (kill-switch). Ativo = destaque
-    // inequívoco (fundo verde + texto escuro, refreshPinkNoiseToggle); o estado
-    // é sincronizado com o lifecycle pelo timer e por start/stop.
-    auto* noiseBtn = new juce::ToggleButton (juce::String::fromUTF8 ("Pink noise"));
+    // Botão ÚNICO toggle "Pink noise" — MESMO estilo/altura/presença do
+    // "Auto-Gain" (juce::TextButton com clickingTogglesState, sem caixa de
+    // seleção): desligado = tom neutro/discreto; ligado = mudança inequívoca
+    // (fundo verde + texto escuro + indicador "●" no rótulo). 1º clique LIGA,
+    // 2º clique PARA (kill-switch). O estado é sincronizado com o lifecycle
+    // pelo timer e por start/stop (refreshPinkNoiseToggle). Gate de saída: só
+    // liga com Main LR/Bus selecionado (autoEqPinkNoiseGateOpen).
+    auto* noiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Pink noise"));
     noiseBtn->setClickingTogglesState (true);
+    noiseBtn->setColour (juce::TextButton::buttonOnColourId, MixerTheme::meterGreen);
+    noiseBtn->setColour (juce::TextButton::textColourOnId, juce::Colour (0xff111318));
+    noiseBtn->setColour (juce::TextButton::textColourOffId, MixerTheme::textSecondary);
     noiseBtn->setToggleState (lifecycle_.isNoiseActive(), juce::dontSendNotification);
-    noiseBtn->setTooltip (juce::String::fromUTF8 (
-        "Ruído rosa (injeção local no Player): 1º clique LIGA no primeiro clique "
-        "(fade-in 0,4 s); 2º clique PARA (kill-switch imediato). A preparação do "
-        "GEQ nativo (snapshot → insert → flat → readback) acontece ao iniciar a "
-        "medição (Etapa 3) e gateia só a captura — nunca o ruído."));
+    noiseBtn->setTooltip (autoEqPinkNoiseTooltip());
     noiseBtn->onClick = [this, noiseBtn]
     {
         // O ruído rosa é injeção LOCAL no Player: liga sempre no primeiro
@@ -1944,10 +2058,7 @@ void AutoEqWindow::showStage2()
     };
     pinkNoiseToggle_ = noiseBtn;
     panel->addAndMakeVisible (noiseBtn);
-    noiseBtn->setBounds (20, 60, 150, 34);
-
-    if (pinkToggleIdleTextColour_.getAlpha() == 0)
-        pinkToggleIdleTextColour_ = noiseBtn->findColour (juce::ToggleButton::textColourId);
+    noiseBtn->setBounds (20, 60, 150, 34);   // mesma altura/geometria do Auto-Gain
 
     refreshPinkNoiseToggle();
 
@@ -2031,6 +2142,7 @@ void AutoEqWindow::showStage2()
     rta2Label->setBounds (20, 186, 140, 24);
 
     auto* rta2Box = new juce::ComboBox();
+    rta2Box->addItem (juce::String::fromUTF8 ("Off"), 0);   // padrão: sem canal escolhido
     for (int ch = 0; ch < 16; ++ch)
         rta2Box->addItem ("Canal " + juce::String (ch + 1).paddedLeft ('0', 2), ch + 1);
     rta2Box->addItem (juce::String::fromUTF8 ("Aux estéreo"), 17);
@@ -2040,10 +2152,17 @@ void AutoEqWindow::showStage2()
     panel->addAndMakeVisible (rta2Box);
     rta2Box->setBounds (165, 186, 130, 26);
 
-    auto* phantomBtn2 = new juce::ToggleButton ("48V");
+    // +48V: botão de ESTADO dedicado (mesmo padrão da Etapa 1) — desligado
+    // esmaecido, ligado vermelho nítido; desabilitado sem pré ou Input Off.
+    auto* phantomBtn2 = new juce::TextButton ("48V");
+    phantomBtn2->setClickingTogglesState (true);
+    phantomBtn2->setColour (juce::TextButton::buttonOnColourId, MixerTheme::danger);
+    phantomBtn2->setColour (juce::TextButton::textColourOnId, juce::Colour (0xffffffff));
+    phantomBtn2->setColour (juce::TextButton::textColourOffId, MixerTheme::textTertiary);
     phantomBtn2->setTooltip (juce::String::fromUTF8 (
         "Liga/desliga +48V manualmente no Input (microfone) via /headamp/NN/phantom (canal físico 1–16). "
-        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial."));
+        "O firmware não confirma o estado; se não mudar, acione na mesa ou no app oficial. "
+        "Desabilitado com o Input em Off ou num canal sem pré-amplificador."));
     phantomBtn2->setToggleState (phantomStateForChannel (model_.rtaChannel()), juce::dontSendNotification);
     phantomBtn2->onClick = [this, phantomBtn2]
     {
@@ -2052,6 +2171,7 @@ void AutoEqWindow::showStage2()
     phantomToggle_ = phantomBtn2;
     panel->addAndMakeVisible (phantomBtn2);
     phantomBtn2->setBounds (300, 186, 70, 26);
+    refreshPhantomToggle();   // estado + habilitação (pré disponível?)
 
     auto* phantomStatus2 = new juce::Label();
     phantomStatus2->setFont (juce::Font (11.0f));
@@ -2131,6 +2251,7 @@ void AutoEqWindow::showStage2()
 void AutoEqWindow::showStage3()
 {
     stage_ = Stage::Stage3;
+    notifyMainLock();   // Etapas 1–3: interação com a janela principal BLOQUEADA
     stage3ShowingResult_ = false;
     destroyContent();
 
@@ -2325,6 +2446,7 @@ void AutoEqWindow::showStage3Result()
 void AutoEqWindow::showStage4()
 {
     stage_ = Stage::Stage4;
+    notifyMainLock();   // Etapa 4: janela principal LIBERADA (play/pause + A/B)
     stage3ShowingResult_ = false;
     stage3BlockedHint_ = false;
 
@@ -2655,8 +2777,11 @@ void AutoEqWindow::onAutoGain()
     if (! autoEqMeasurementGainAvailable (ch))
     {
         const auto msg = juce::String::fromUTF8 (
-            "Auto-Gain indisponível: o Input selecionado é o Aux estéreo (sem pré-amplificador). "
-            "Selecione um canal físico 1–16 ou ajuste o ganho manualmente.");
+            ch < 0
+                ? "Auto-Gain indisponível: o Input (microfone) está em Off. Selecione um "
+                  "canal físico 1–16 na Etapa 1 ou ajuste o ganho manualmente."
+                : "Auto-Gain indisponível: o Input selecionado é o Aux estéreo (sem pré-amplificador). "
+                  "Selecione um canal físico 1–16 ou ajuste o ganho manualmente.");
         showPhantomStatus (msg, true);
 
         if (onStatus)
@@ -2706,6 +2831,18 @@ void AutoEqWindow::startMeasurementForCurrentMode (int outputIndex)
     // A medição usa sempre a saída selecionada na Etapa 1 (currentOutputIndex_);
     // o parâmetro mantém o dispatcher explícito para o fallback manual.
     (void) outputIndex;
+
+    // Input (microfone) em Off: leitura E medição de microfone ficam
+    // bloqueadas até a escolha explícita de um canal na Etapa 1.
+    if (model_.rtaChannel() < 0)
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "Input (microfone) em Off: volte à Etapa 1 e escolha o canal do "
+                "microfone antes de medir (leitura/medição bloqueadas)."));
+
+        return;
+    }
 
     // Destino nativo: snapshot → insert → flat → ruído → medir (assíncrono,
     // timeout 3 s; sem escrever se a leitura falhar). Sem diálogo "Já mudei —
@@ -2901,6 +3038,18 @@ void AutoEqWindow::performMeasurement (int outputIndex)
 {
     if (outputIndex < 0 || outputIndex >= model_.numOutputs())
         return;
+
+    // Input (microfone) em Off: medição bloqueada até escolha explícita de
+    // canal (cobre também a medição automática pós-flat e o botão da Etapa 3).
+    if (model_.rtaChannel() < 0)
+    {
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "Input (microfone) em Off: volte à Etapa 1 e escolha o canal do "
+                "microfone antes de medir (leitura/medição bloqueadas)."));
+
+        return;
+    }
 
     auto m = engine_.measureOutput (outputIndex, 8.0);
 
