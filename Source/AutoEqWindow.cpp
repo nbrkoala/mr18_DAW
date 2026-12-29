@@ -556,6 +556,10 @@ void AutoEqWindow::reopen()
     lastMeasuredOutputIndex_ = -1;
     hasMeasurement_ = false;
     lastAutoGainAppliedDb_ = -999.0;
+    autoGainReduced_ = false;
+    autoGainStartDb_ = -999.0;
+    clipFallbackActive_ = false;
+    clipFallbackAtFloor_ = false;
     abSide_ = AutoEqABSide::CorrectedB;
     bypass_ = false;
     deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
@@ -628,6 +632,9 @@ void AutoEqWindow::destroyContent()
     phantomToggle_ = nullptr;
     phantomStatusLabel_ = nullptr;
     vuMeter_ = nullptr;
+    pinkNoiseToggle_ = nullptr;
+    autoGainBtn_ = nullptr;
+    stage2InfoLabel_ = nullptr;
     stage3MeasureBtn_ = nullptr;
     stage3HintLabel_ = nullptr;
     abA_ = nullptr;
@@ -655,6 +662,7 @@ void AutoEqWindow::cancelAutoGain()
         autoGainThread_.join();
 
     autoGainRunning_ = false;
+    setAutoGainButtonRunning (false);   // botão volta ao repouso (sempre visível)
 }
 
 void AutoEqWindow::applyNoiseStoppedUi()
@@ -684,6 +692,7 @@ void AutoEqWindow::stopPinkNoiseAndUpdateUi (const juce::String& statusText)
     // hora (panicStop atômico + detach): sem fade travado, sem Timer religando.
     panicStopPinkNoise();
     applyNoiseStoppedUi();
+    refreshPinkNoiseToggle();   // botão "Pink noise" volta ao repouso
 
     if (onStatus)
         onStatus (statusText);
@@ -981,10 +990,17 @@ void AutoEqWindow::startPinkNoise()
     vuClipNotified_ = false;
     engine_.resetVu();
 
+    // Novo setpoint de ruído: o fallback de clip recomeça do zero (o nível já
+    // atenuado em manualNoiseLevel_ é respeitado — não volta para 0,25).
+    clipFallbackActive_ = false;
+    clipFallbackAtFloor_ = false;
+
     // Nível do ruído rosa: controle manual independente (nunca alterado pelo
-    // Auto-Gain). Usa exatamente o setpoint manual (padrão inicial 0.25).
+    // Auto-Gain; o fallback de clip pode atenuá-lo — ver updateClipFallback).
+    // Usa exatamente o setpoint manual (padrão inicial 0.25).
     const float level = manualNoiseLevel_;
     lifecycle_.startNoise (level, AutoEqLifecycle::kDefaultFadeIn);
+    refreshPinkNoiseToggle();
 
     if (noiseLevelSlider_ != nullptr)
     {
@@ -1201,20 +1217,210 @@ void AutoEqWindow::updateAutoGainProgress()
     if (! engine_.isMeasuring())
     {
         autoGainRunning_ = false;
+        setAutoGainButtonRunning (false);
+
         const double finalDb = engine_.autoGainGainDb();
         lastAutoGainAppliedDb_ = finalDb;
         applyMeasurementGainDb (finalDb);
 
+        // "Ganho já reduzido": o Auto-Gain abaixou o ganho do Input nesta
+        // sessão (sinal de sobrecarga prévia — alimenta o aviso da Etapa 2).
+        autoGainReduced_ = autoGainStartDb_ > -900.0 && finalDb < autoGainStartDb_ - 0.01;
+
         if (onStatus)
         {
-            if (engine_.autoGainClipped())
-                onStatus (juce::String::fromUTF8 ("Auto-Gain abortado por clip: ganho do Input reduzido para ")
+            // Convergência SÓ é declarada sem clip: com clip residual (aborto
+            // ou latch ainda ativo) o fallback de atenuação do nível do ruído
+            // rosa assume até o clip cessar (updateClipFallback).
+            const bool clipResidual = engine_.autoGainClipped() || engine_.clipped();
+
+            if (clipResidual)
+                onStatus (juce::String::fromUTF8 ("Auto-Gain concluído COM CLIP RESIDUAL no Input: ganho = ")
+                          + juce::String (finalDb, 1) + juce::String::fromUTF8 (
+                              " dB. Atenuando o nível do ruído rosa até o clip cessar — "
+                              "a medição só é liberada sem clip."));
+            else if (autoGainReduced_)
+                onStatus (juce::String::fromUTF8 ("Auto-Gain concluído (sem clip): ganho do Input reduzido de ")
+                          + juce::String (autoGainStartDb_, 1) + " para "
                           + juce::String (finalDb, 1) + " dB.");
             else
-                onStatus (juce::String::fromUTF8 ("Auto-Gain concluído: ganho do Input = ")
+                onStatus (juce::String::fromUTF8 ("Auto-Gain concluído (sem clip): ganho do Input = ")
                           + juce::String (finalDb, 1) + " dB.");
         }
     }
+}
+
+// ============================================================================
+// Fallback de CLIP → atenuação GRADUAL do NÍVEL DO RUÍDO ROSA (Etapa 2).
+//
+// Gatilhos (requisito): durante o Auto-Gain e no monitoramento ao vivo —
+//   (a) o CLIP persiste/reaparece no Input (microfone), ou
+//   (b) o ganho do Input já foi reduzido (Auto-Gain nesta sessão) — sinal de
+//       sobrecarga prévia (aviso; a atenuação em si exige clip ativo).
+// Ação: aviso claro (label informativo âmbar + linha de status) e atenuação
+// gradual do nível do ruído rosa (×0,75 a cada ~250 ms) até o piso seguro
+// (0,05). A convergência ("medição pronta") SÓ é declarada quando o clip
+// cessa; no piso com clip residual o estado é informado explicitamente.
+//
+// Segurança: tudo na message thread (Timer 30 Hz); lifecycle_.noise().setLevel
+// é atômico (a callback de áudio só lê) — zero I/O, rede, lock ou alocação na
+// thread de áudio. O nível atenuado fica em manualNoiseLevel_ (religar usa o
+// valor atual; o slider acompanha pelo timer de medidores).
+// ============================================================================
+void AutoEqWindow::updateClipFallback()
+{
+    if (stage_ != Stage::Stage2)
+    {
+        // Fora da Etapa 2 o fallback não age (atenuar no meio da medição da
+        // Etapa 3 invalidaria a captura); o nível já atenuado é preservado.
+        clipFallbackActive_ = false;
+        clipFallbackAtFloor_ = false;
+        return;
+    }
+
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    const bool noiseOn = lifecycle_.isNoiseActive();
+    const bool clip = engine_.clipped();   // latch com auto-limpeza (~1,5 s)
+
+    // ---- Modo atenuação: exige clip ativo com ruído ligado ----
+    if (noiseOn && clip && ! clipFallbackActive_)
+    {
+        clipFallbackActive_ = true;
+        clipFallbackAtFloor_ = false;
+        clipFallbackNextMs_ = nowMs;   // primeiro passo imediato
+
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 (
+                "CLIP no Input (microfone): atenuando gradualmente o NÍVEL DO "
+                "RUÍDO ROSA até o clip cessar — a medição só é liberada sem clip."));
+    }
+
+    if (clipFallbackActive_ && (! noiseOn || ! clip))
+    {
+        const bool converged = noiseOn;   // clip cessou com ruído ligado
+
+        clipFallbackActive_ = false;
+        clipFallbackAtFloor_ = false;
+
+        // CONVERGÊNCIA: só declara "pronto" quando o CLIP cessa (com ruído
+        // ligado). Ruído desligado encerra sem declarar convergência.
+        if (converged && onStatus)
+            onStatus (juce::String::fromUTF8 ("Clip cessado — nível do ruído rosa estável em ")
+                      + juce::String ((double) manualNoiseLevel_, 3)
+                      + juce::String::fromUTF8 (". Sem clip: medição pronta."));
+    }
+
+    // ---- Atenuação gradual (só com clip ativo; respeita o piso seguro) ----
+    if (clipFallbackActive_ && ! clipFallbackAtFloor_ && nowMs >= clipFallbackNextMs_)
+    {
+        const float lv = lifecycle_.noise().level();
+        const float next = autoEqClipFallbackNextLevel (lv);
+
+        clipFallbackNextMs_ = nowMs + kAutoEqClipFallbackIntervalMs;
+
+        if (next < lv - 0.0005f)
+        {
+            manualNoiseLevel_ = next;             // religar usa o nível atenuado
+            lifecycle_.noise().setLevel (next);   // atômico — message thread segura
+        }
+
+        if (next <= kAutoEqClipFallbackFloor + 0.0005f)
+        {
+            clipFallbackAtFloor_ = true;
+
+            if (onStatus)
+                onStatus (juce::String::fromUTF8 (
+                    "CLIP RESIDUAL no Input mesmo no piso seguro do ruído rosa "
+                    "(0,050): afaste o microfone, reduza o ganho do Input manualmente "
+                    "ou desligue o ruído — a medição continua INVÁLIDA com clip."));
+        }
+    }
+
+    // ---- Aviso permanente (label informativo da Etapa 2, âmbar quando alerta) ----
+    if (stage2InfoLabel_ != nullptr)
+    {
+        const float lv = lifecycle_.noise().level();
+        juce::String text;
+        bool warn = false;
+
+        if (clip && noiseOn && clipFallbackAtFloor_)
+        {
+            warn = true;
+            text = juce::String::fromUTF8 (
+                "CLIP RESIDUAL no Input (microfone) mesmo no piso seguro do ruído "
+                "(0,050): afaste o microfone, reduza o ganho do Input manualmente ou "
+                "desligue o ruído — medição INVÁLIDA com clip.");
+        }
+        else if (clip && noiseOn)
+        {
+            warn = true;
+            text = juce::String::fromUTF8 (
+                "Sobrecarga/CLIP no Input (microfone): atenuando gradualmente o NÍVEL "
+                "DO RUÍDO ROSA — atual: ") + juce::String ((double) lv, 3)
+                + juce::String::fromUTF8 (" · piso seguro: 0,050. A medição só é "
+                                          "liberada sem clip.");
+        }
+        else if (autoGainReduced_ && noiseOn)
+        {
+            warn = true;
+            text = juce::String::fromUTF8 (
+                "Auto-Gain reduziu o ganho do Input (") + juce::String (autoGainStartDb_, 1)
+                + " → " + juce::String (engine_.autoGainGainDb(), 1)
+                + juce::String::fromUTF8 (" dB) — sobrecarga detectada; atenção ao "
+                                          "CLIP (se persistir/reaparecer, o nível do "
+                                          "ruído rosa será atenuado até cessar).");
+        }
+        else
+        {
+            text = autoEqStage2InfoText();
+        }
+
+        stage2InfoLabel_->setText (text, juce::dontSendNotification);
+        stage2InfoLabel_->setColour (juce::Label::textColourId,
+                                     warn ? MixerTheme::amber : MixerTheme::textSecondary);
+    }
+}
+
+void AutoEqWindow::setAutoGainButtonRunning (bool running)
+{
+    if (autoGainBtn_ == nullptr)
+        return;
+
+    // Estado "em andamento" SEMPRE visível (nunca oculta o botão): fundo âmbar
+    // com texto escuro + clique cancela o ajuste. Em repouso, volta às cores
+    // padrão capturadas na criação. O progresso numérico ("ganho do Input:
+    // X dB") vai na linha de status via onProgress.
+    // JUCE 7: TextButton usa buttonColourId (fundo, estado off) +
+    // textColourOffId (texto, estado off) — o botão não é toggle.
+    if (running)
+    {
+        autoGainBtn_->setColour (juce::TextButton::buttonColourId, MixerTheme::amber);
+        autoGainBtn_->setColour (juce::TextButton::textColourOffId, juce::Colour (0xff181c20));
+        autoGainBtn_->setTooltip (autoEqAutoGainRunningTooltip());
+    }
+    else
+    {
+        autoGainBtn_->setColour (juce::TextButton::buttonColourId, autoGainBtnIdleColour_);
+        autoGainBtn_->setColour (juce::TextButton::textColourOffId, autoGainBtnIdleTextColour_);
+        autoGainBtn_->setTooltip (autoEqAutoGainTooltip());
+    }
+}
+
+void AutoEqWindow::refreshPinkNoiseToggle()
+{
+    if (pinkNoiseToggle_ == nullptr)
+        return;
+
+    const bool on = lifecycle_.isNoiseActive();
+
+    if (pinkNoiseToggle_->getToggleState() != on)
+        pinkNoiseToggle_->setToggleState (on, juce::dontSendNotification);
+
+    // Destaque inequívoco de ativo: texto VERDE + check na caixinha (o toggle
+    // em si é desenhado pelo LookAndFeel_V4). Repouso = cor padrão capturada
+    // na criação (JUCE 7: ToggleButton expõe apenas textColourId).
+    pinkNoiseToggle_->setColour (juce::ToggleButton::textColourId,
+                                 on ? MixerTheme::meterGreen : pinkToggleIdleTextColour_);
 }
 
 void AutoEqWindow::updateVuMeter()
@@ -1245,6 +1451,8 @@ void AutoEqWindow::updateMeters()
     updateAutoGainProgress();
     updateLiveGraph();
     updateVuMeter();
+    updateClipFallback();      // aviso + atenuação gradual do ruído em clip (Etapa 2)
+    refreshPinkNoiseToggle();  // botão "Pink noise" sempre sincronizado com o lifecycle
 
     // Sincroniza o slider de ganho do Input com o estado real (se o usuário
     // não estiver arrastando e o Auto-Gain não estiver no comando).
@@ -1279,11 +1487,15 @@ void AutoEqWindow::updateMeters()
 
     const bool noiseActive = lifecycle_.isNoiseActive();
 
+    // "Medir →" só com ruído ligado, Auto-Gain parado E SEM clip: convergência
+    // real — clip no microfone invalida a medição (o latch auto-limpa ~1,5 s
+    // após o clip cessar; o fallback atenua o ruído até lá).
     if (measureBtn_ != nullptr)
-        measureBtn_->setEnabled (noiseActive && ! autoGainRunning_);
+        measureBtn_->setEnabled (noiseActive && ! autoGainRunning_ && ! engine_.clipped ());
 
-    // Sincroniza o slider do NÍVEL DO RUÍDO com o valor real, mas NUNCA quando
-    // o ruído está desligado (Parar ruído/Desligar/Cancelar manda no ganho).
+    // Sincroniza o slider do NÍVEL DO RUÍDO com o valor real (inclui a
+    // atenuação do fallback de clip), mas NUNCA quando o ruído está desligado
+    // (o botão "Pink noise"/Voltar/X manda no nível).
     if (noiseLevelSlider_ != nullptr && noiseActive
         && ! noiseLevelSlider_->isMouseButtonDown())
     {
@@ -1704,43 +1916,78 @@ void AutoEqWindow::showStage2()
     panel->addAndMakeVisible (title);
     title->setBounds (20, 16, 600, 28);
 
-    auto* noiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Ligar ruído rosa"));
+    // Botão ÚNICO toggle "Pink noise" (substitui "Ligar ruído rosa" + "Parar
+    // ruído"): 1º clique LIGA, 2º clique PARA (kill-switch). Ativo = destaque
+    // inequívoco (fundo verde + texto escuro, refreshPinkNoiseToggle); o estado
+    // é sincronizado com o lifecycle pelo timer e por start/stop.
+    auto* noiseBtn = new juce::ToggleButton (juce::String::fromUTF8 ("Pink noise"));
+    noiseBtn->setClickingTogglesState (true);
+    noiseBtn->setToggleState (lifecycle_.isNoiseActive(), juce::dontSendNotification);
     noiseBtn->setTooltip (juce::String::fromUTF8 (
-        "Liga o ruído rosa no primeiro clique (injeção local no Player, fade-in 0,4 s). "
-        "A preparação do GEQ nativo (snapshot → insert → flat → readback) acontece ao "
-        "iniciar a medição (Etapa 3) e gateia só a captura — nunca o ruído."));
-    noiseBtn->onClick = [this]
+        "Ruído rosa (injeção local no Player): 1º clique LIGA no primeiro clique "
+        "(fade-in 0,4 s); 2º clique PARA (kill-switch imediato). A preparação do "
+        "GEQ nativo (snapshot → insert → flat → readback) acontece ao iniciar a "
+        "medição (Etapa 3) e gateia só a captura — nunca o ruído."));
+    noiseBtn->onClick = [this, noiseBtn]
     {
         // O ruído rosa é injeção LOCAL no Player: liga sempre no primeiro
         // clique (independe de OSC/readback/console). O zerar-para-flat do GEQ
         // nativo (snapshot → insert → flat → readback) roda ao iniciar a
         // medição (Etapa 3) e gateia APENAS a captura, nunca o ruído — assim
         // não há "cliques repetidos" nem ruído travado por readback lento.
-        startPinkNoise();
+        if (noiseBtn->getToggleState())
+            startPinkNoise();
+        else
+            stopPinkNoise();
+
+        refreshPinkNoiseToggle();
     };
+    pinkNoiseToggle_ = noiseBtn;
     panel->addAndMakeVisible (noiseBtn);
-    noiseBtn->setBounds (20, 60, 170, 34);
+    noiseBtn->setBounds (20, 60, 150, 34);
 
-    auto* stopBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar ruído"));
-    stopBtn->setTooltip (juce::String::fromUTF8 ("Kill-switch: zera o ruído rosa e cancela o Auto-Gain na hora."));
-    stopBtn->onClick = [this] { stopPinkNoise(); };
-    panel->addAndMakeVisible (stopBtn);
-    stopBtn->setBounds (200, 60, 120, 34);
+    if (pinkToggleIdleTextColour_.getAlpha() == 0)
+        pinkToggleIdleTextColour_ = noiseBtn->findColour (juce::ToggleButton::textColourId);
 
-    auto* agBtn = new juce::TextButton (juce::String::fromUTF8 ("Auto-Gain (~5 s)"));
-    agBtn->setTooltip (juce::String::fromUTF8 (
-        "Ajusta SOMENTE o ganho do canal de medição (Input (microfone)) em passos curtos; "
-        "aborta em clip. O nível do ruído rosa não é alterado."));
-    agBtn->onClick = [this] { onAutoGain(); };
+    refreshPinkNoiseToggle();
+
+    // Botão "Auto-Gain" (renomeado — sem o sufixo "~5 s"): PERMANECE visível
+    // durante todo o ajuste com estado "em andamento" (fundo âmbar); clique
+    // durante o ajuste CANCELA (o antigo botão "Parar / Cancelar" foi removido;
+    // Voltar/X seguem com restore seguro).
+    auto* agBtn = new juce::TextButton (juce::String::fromUTF8 ("Auto-Gain"));
+    agBtn->setTooltip (autoEqAutoGainTooltip());
+    agBtn->onClick = [this]
+    {
+        if (autoGainRunning_)
+        {
+            // Toggle: em andamento → cancela o ajuste (o ruído rosa continua —
+            // para-lo é o botão "Pink noise"; Voltar/X cancelam os dois).
+            // cancelAutoGain() já devolve o botão ao repouso.
+            cancelAutoGain();
+
+            autoGainReduced_ = autoGainStartDb_ > -900.0
+                && engine_.autoGainGainDb() < autoGainStartDb_ - 0.01;
+
+            if (onStatus)
+                onStatus (juce::String::fromUTF8 (
+                    "Auto-Gain cancelado. O ruído rosa continua — use o botão "
+                    "'Pink noise' para pará-lo."));
+
+            return;
+        }
+
+        onAutoGain();
+    };
+    autoGainBtn_ = agBtn;
     panel->addAndMakeVisible (agBtn);
-    agBtn->setBounds (330, 60, 170, 34);
+    agBtn->setBounds (182, 60, 130, 34);
 
-    auto* cancelBtn = new juce::TextButton (juce::String::fromUTF8 ("Parar / Cancelar"));
-    cancelBtn->setTooltip (juce::String::fromUTF8 (
-        "Cancela o Auto-Gain e para o ruído rosa imediatamente."));
-    cancelBtn->onClick = [this] { onCancelAutoGain(); };
-    panel->addAndMakeVisible (cancelBtn);
-    cancelBtn->setBounds (510, 60, 160, 34);
+    if (autoGainBtnIdleColour_.getAlpha() == 0)
+        autoGainBtnIdleColour_ = agBtn->findColour (juce::TextButton::buttonColourId);
+
+    if (autoGainBtnIdleTextColour_.getAlpha() == 0)
+        autoGainBtnIdleTextColour_ = agBtn->findColour (juce::TextButton::textColourOffId);
 
     rmsLabel_  = new juce::Label();
     clipLabel_ = new juce::Label();
@@ -1764,17 +2011,17 @@ void AutoEqWindow::showStage2()
     snrLabel_->setBounds (400, 110, 160, 24);
     xrunLabel_->setBounds (570, 110, 140, 24);
 
+    // Label informativo da Etapa 2: em repouso mostra o texto padrão; quando o
+    // fallback de clip está ativo vira AVISO claro (âmbar) da sobrecarga no
+    // microfone + atenuação gradual do nível do ruído rosa (updateClipFallback).
     auto* info = new juce::Label();
-    info->setText (juce::String::fromUTF8 (
-        "O Auto-Gain age exclusivamente no ganho do Input (microfone), em passos curtos, e "
-        "aborta em clip. O nível do ruído rosa e o ganho do Input têm controles manuais "
-        "separados, livres em todas as etapas."),
-        juce::dontSendNotification);
+    info->setText (autoEqStage2InfoText(), juce::dontSendNotification);
     info->setFont (juce::Font (11.0f));
     info->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     info->setMinimumHorizontalScale (0.7f);
     panel->addAndMakeVisible (info);
     info->setBounds (20, 146, juce::jmax (200, W - 40), 34);
+    stage2InfoLabel_ = info;
 
     // Input (microfone) + botão 48V manual também na Etapa 2.
     auto* rta2Label = new juce::Label();
@@ -2424,6 +2671,10 @@ void AutoEqWindow::onAutoGain()
 
     autoGainRunning_ = true;
     lastAutoGainAppliedDb_ = measurementGainForChannel (ch);
+    autoGainStartDb_ = lastAutoGainAppliedDb_;   // referência p/ "ganho já reduzido"
+    autoGainReduced_ = false;
+    clipFallbackActive_ = false;                 // nova sessão de ajuste
+    clipFallbackAtFloor_ = false;
 
     if (measureBtn_ != nullptr)
         measureBtn_->setEnabled (false);
@@ -2439,17 +2690,15 @@ void AutoEqWindow::onAutoGain()
         engine_.runAutoGain (48000.0, 5.0);
     });
 
+    // Botão PERMANECE visível durante todo o ajuste (estado "em andamento":
+    // fundo âmbar; clique cancela). O progresso numérico vai na linha de status.
+    setAutoGainButtonRunning (true);
+
     if (onStatus)
         onStatus (juce::String::fromUTF8 (
-            "Auto-Gain iniciado: ajustando apenas o ganho do Input (microfone). "
-            "O nível do ruído rosa não é alterado."));
-}
-
-void AutoEqWindow::onCancelAutoGain()
-{
-    // Cancela o Auto-Gain e desliga o ruído rosa DE VERDADE (kill-switch
-    // atômico), atualizando slider/label sem o Timer religar nada.
-    stopPinkNoiseAndUpdateUi (juce::String::fromUTF8 ("Auto-Gain cancelado; ruído rosa desligado."));
+            "Auto-Gain iniciado: ajustando apenas o ganho do Input (microfone) — "
+            "sobe e desce até a captação convergir. Em clip, o nível do ruído "
+            "rosa será atenuado gradualmente até o clip cessar."));
 }
 
 void AutoEqWindow::startMeasurementForCurrentMode (int outputIndex)

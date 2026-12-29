@@ -1209,8 +1209,8 @@ static void testMeasurementOkStopsNoiseAndKeepsReMeasure()
 
 // ============================================================================
 // Teste 19: separação entre ganho do canal de medição (Input (microfone)) e
-// nível do ruído rosa — o Auto-Gain atua SÓ no ganho do Input, nunca eleva o
-// ruído; aborto imediato em clip; Parar / Cancelar imediato.
+// nível do ruído rosa — o Auto-Gain atua SÓ no ganho do Input (bidirecional);
+// aborto imediato em clip; cancelar (stop antes do run) retorna na hora.
 // ============================================================================
 static void testAutoGainSeparatesInputGainFromNoiseLevel()
 {
@@ -1308,7 +1308,8 @@ static void testAutoGainSeparatesInputGainFromNoiseLevel()
     check (near (convAg.recommendedGainDb, 12.0, 0.01),
            "RMS ~-18 dBFS (dentro de [-21, -15]): convergie, ganho intacto");
 
-    // Parar / Cancelar: stop() antes do runAutoGain não é sobrescrito.
+    // Cancelar (botão removido — clique no próprio Auto-Gain / Voltar / X):
+    // stop() antes do runAutoGain não é sobrescrito e retorna na hora.
     AutoEqEngine engine3 (model, noise);
     engine3.beginAutoGain (5.0);
     engine3.stop();
@@ -1317,7 +1318,7 @@ static void testAutoGainSeparatesInputGainFromNoiseLevel()
     const double elapsedCancel = juce::Time::getMillisecondCounterHiRes() - t1;
 
     check (! cancelled.ok, "Auto-Gain cancelado não reporta ok");
-    check (elapsedCancel < 250.0, "Parar / Cancelar retorna imediatamente");
+    check (elapsedCancel < 250.0, "Cancelar retorna imediatamente");
     check (near (cancelled.recommendedGainDb, 5.0, 0.01), "cancelado preserva o ganho corrente");
     check (near (noise.level(), 0.3, 1e-6), "cancelado não altera o ruído rosa");
 
@@ -1336,14 +1337,21 @@ static void testAutoGainSeparatesInputGainFromNoiseLevel()
            "runAutoGain: zero UI/lock na thread do Auto-Gain (só atomics + sleep)");
 
     const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
-    check (winSrc.contains ("Parar / Cancelar"), "janela tem botão Parar / Cancelar");
+    check (! winSrc.contains ("fromUTF8 (\"Parar / Cancelar\")") && ! winSrc.contains ("onCancelAutoGain"),
+           "botão 'Parar / Cancelar' REMOVIDO (cancelar = clique no Auto-Gain / Voltar / X)");
 
+    // Escopo só do corpo do updateAutoGainProgress (termina no comentário do
+    // fallback de clip, que vem a seguir e ATENUA o ruído de propósito — não
+    // é o Auto-Gain agindo sobre o nível).
     const auto agUi = sourceFromTo (winSrc, "void AutoEqWindow::updateAutoGainProgress()",
-                                    "void AutoEqWindow::updateMeters()");
+                                    "// Fallback de CLIP");
     check (agUi.contains ("applyMeasurementGainDb (db)")
                && agUi.contains ("applyMeasurementGainDb (finalDb)"),
            "UI do Auto-Gain aplica o ganho do canal de medição");
     check (! agUi.contains ("setLevel"), "UI do Auto-Gain não altera o nível do ruído rosa");
+    check (agUi.contains ("CLIP RESIDUAL") && agUi.contains ("setAutoGainButtonRunning (false)"),
+           "Auto-Gain concluído com clip NÃO declara convergência (residual explícito)");
+    check (agUi.contains ("(sem clip)"), "convergência só declarada sem clip");
     check (winSrc.contains ("addMeasurementGainRow (panel"), "controle manual de ganho do Input presente");
     check (winSrc.contains ("addNoiseLevelRow (panel"), "controle manual de nível do ruído presente");
     check (countOccurrences (winSrc, "addMeasurementGainRow (panel") >= 5,
@@ -2648,7 +2656,7 @@ static void testBenchCorrections()
         const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
                                       "void AutoEqWindow::showStage3()");
         check (s2.contains ("noiseBtn->onClick") && s2.contains ("startPinkNoise();"),
-               "Etapa 2: 'Ligar ruído rosa' chama startPinkNoise direto (1º clique)");
+               "Etapa 2: toggle 'Pink noise' chama startPinkNoise direto (1º clique)");
         check (! s2.contains ("startNativeMeasureFlow"),
                "Etapa 2: botão de ruído NÃO gateia com a sequência nativa");
 
@@ -2730,6 +2738,85 @@ static void testBenchCorrections()
         check (near ((double) m.maxBoostDb(), 6.0), "reset() mantém o limite de reforço");
         AutoEqModel m2;
         check (near ((double) m2.maxBoostDb(), 15.0), "modelo novo = +15 dB (faixa nativa completa)");
+    }
+
+    // ---- (6) Etapa 2: botão ÚNICO toggle "Pink noise", Auto-Gain renomeado e
+    // SEMPRE visível, "Parar ruído"/"Parar / Cancelar" removidos + fallback de
+    // clip → atenuação gradual do nível do ruído rosa. ----
+    {
+        const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+        const auto s2 = sourceFromTo (winSrc, "void AutoEqWindow::showStage2()",
+                                      "void AutoEqWindow::showStage3()");
+        check (s2.contains ("Pink noise") && s2.contains ("juce::ToggleButton")
+                       && s2.contains ("setClickingTogglesState (true)"),
+               "Etapa 2: botão ÚNICO toggle 'Pink noise' (1º clique liga, 2º para)");
+        check (s2.contains ("refreshPinkNoiseToggle()"),
+               "Etapa 2: toggle sincronizado com o lifecycle (destaque de ativo)");
+        check (! s2.contains ("fromUTF8 (\"Parar ruído\")")
+                       && ! s2.contains ("fromUTF8 (\"Ligar ruído rosa\")")
+                       && ! s2.contains ("fromUTF8 (\"Parar / Cancelar\")"),
+               "Etapa 2: 'Parar ruído'/'Ligar ruído rosa'/'Parar / Cancelar' REMOVIDOS");
+        check (s2.contains ("fromUTF8 (\"Auto-Gain\")") && ! s2.contains ("(~5 s)"),
+               "Etapa 2: botão renomeado 'Auto-Gain' (sem sufixo '~5 s')");
+
+        const auto agStart = sourceFromTo (winSrc, "void AutoEqWindow::onAutoGain()",
+                                           "void AutoEqWindow::startMeasurementForCurrentMode");
+        check (agStart.contains ("setAutoGainButtonRunning (true)")
+                       && winSrc.contains ("MixerTheme::amber"),
+               "Etapa 2: Auto-Gain PERMANECE visível em andamento (estado âmbar)");
+
+        // Fallback de clip: atenuação gradual do NÍVEL DO RUÍDO ROSA (pura).
+        check (near ((double) kAutoEqClipFallbackFloor, 0.05)
+                       && near ((double) kAutoEqClipFallbackFactor, 0.75)
+                       && near (kAutoEqClipFallbackIntervalMs, 250.0),
+               "fallback clip: piso seguro 0,05 / fator 0,75 / debounce 250 ms");
+        check (near ((double) autoEqClipFallbackNextLevel (0.25f), 0.1875, 1e-4),
+               "fallback clip: 0,25 → 0,1875 (×0,75)");
+        check (near ((double) autoEqClipFallbackNextLevel (0.06f), 0.05, 1e-4),
+               "fallback clip: 0,06 → 0,05 (respeita o piso seguro)");
+        check (near ((double) autoEqClipFallbackNextLevel (0.01f), 0.05, 1e-4),
+               "fallback clip: abaixo do piso → piso (nunca abaixo)");
+
+        const auto fb = sourceFromTo (winSrc, "void AutoEqWindow::updateClipFallback()",
+                                      "void AutoEqWindow::setAutoGainButtonRunning");
+        check (fb.isNotEmpty() && fb.contains ("autoEqClipFallbackNextLevel")
+                       && fb.contains ("setLevel") && fb.contains ("manualNoiseLevel_"),
+               "fallback de clip: atenua o nível do ruído (setLevel atômico + setpoint manual)");
+        check (fb.contains ("Clip cessado") && fb.contains ("CLIP RESIDUAL"),
+               "fallback: convergência só sem clip; residual explícito no piso");
+        check (fb.contains ("Sobrecarga/CLIP no Input") && fb.contains ("MixerTheme::amber"),
+               "fallback: aviso claro de sobrecarga (label âmbar)");
+
+        // Latch de clip com AUTO-LIMPEZA: ~1,5 s sem clip limpam "Clip: SIM"
+        // (antes persistia para sempre após o 1º evento e invalidava a leitura).
+        AutoEqModel mClip;
+        PinkNoiseGenerator nClip;
+        AutoEqEngine eClip (mClip, nClip);
+        float loudClip[256];
+
+        for (int i = 0; i < 256; ++i)
+            loudClip[(size_t) i] = (i % 2 == 0) ? 1.0f : -1.0f;
+
+        eClip.analyzeBlock (loudClip, 256, 48000.0);
+        check (eClip.clipped (), "clip: latcha no bloco com pico ≥ 0,99");
+
+        float quietClip[256] {};   // silêncio
+
+        for (int i = 0; i < 100; ++i)   // 100×256 = 25600 amostras (~0,53 s)
+            eClip.analyzeBlock (quietClip, 256, 48000.0);
+
+        check (eClip.clipped (), "clip: latch AGUENTA antes de ~1,5 s sem clip");
+
+        for (int i = 0; i < 250; ++i)   // total 350×256 = 89600 ≥ 72000 amostras
+            eClip.analyzeBlock (quietClip, 256, 48000.0);
+
+        check (! eClip.clipped (), "clip: AUTO-LIMPEZA após ~1,5 s sem clip (72000 amostras @48k)");
+
+        // "Medir →" só sem clip (convergência real): gate no updateMeters.
+        const auto meters = sourceFromTo (winSrc, "void AutoEqWindow::updateMeters()",
+                                          "//==============================================================================\n// Etapa 1:");
+        check (meters.contains ("! engine_.clipped ()"),
+               "Etapa 2: 'Medir →' bloqueado com clip ativo (pronto só sem clip)");
     }
 }
 

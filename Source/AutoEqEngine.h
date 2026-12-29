@@ -104,9 +104,11 @@ public:
     // ANTES de lançar a thread, para um cancelamento imediato não ser perdido.
     void beginAutoGain (double startGainDb = -12.0);
 
-    // Sobe o ganho do canal de medição em passos curtos até ~5 s, alvo de RMS
-    // do captado, máximo do pré ou clip; aborta imediatamente em clip.
-    // O ganho corrente fica em autoGainGainDb() para a UI aplicar via OSC.
+    // AutoGain BIDIRECIONAL em passos curtos (~5 s): converge o RMS de entrada
+    // a ~-18 dBFS com deadband de histerese ±3 dB — sinal alto → DIMINUI,
+    // baixo/sem sinal → AUMENTA, dentro da faixa → converge; CLIP → recuo
+    // imediato + aborta. O ganho corrente fica em autoGainGainDb() para a UI
+    // aplicar via OSC.
     AutoGainResult runAutoGain (double sampleRate, double seconds = 5.0);
 
     double autoGainGainDb() const { return autoGainDb_.load (std::memory_order_acquire); }
@@ -119,7 +121,7 @@ public:
         int busIndex = -1;
         std::array<float, 31> measuredDb {};    // captado por banda (dBFS) — "Antes"
         std::array<float, 31> targetDb {};      // referência enviada por banda (dBFS)
-        std::array<float, 31> correctionDb {};  // correção limitada a [-15, +3] dB
+        std::array<float, 31> correctionDb {};  // correção na faixa nativa [-15, +15] dB
         std::array<float, 31> capturedDb {};    // captado (dBFS) para o gráfico
         std::array<float, 31> sentDb {};        // ruído rosa enviado (dBFS) para o gráfico
         std::array<float, 31> beforeErrorDb {}; // resposta relativa antes (dB)
@@ -147,6 +149,7 @@ public:
         blockClip_.store (false, std::memory_order_relaxed);
         clip_.store (false, std::memory_order_relaxed);
         rmsDb_.store (-120.0f, std::memory_order_relaxed);
+        noClipSamples_ = 0;
     }
     bool clipped() const { return clip_.load (std::memory_order_relaxed); }
     float snrDb() const { return snrDb_; }
@@ -185,6 +188,15 @@ private:
     std::atomic<float> peakDb_ { -120.0f };
     std::atomic<bool> blockClip_ { false };
     std::atomic<bool> clip_ { false };
+
+    // Latch de clip com AUTO-LIMPEZA: ~1,5 s (72000 amostras @48k) sem clip por
+    // bloco limpam o flag clip_ — sem isto, "Clip: SIM" persistia para sempre
+    // após o primeiro evento (mesmo com o Auto-Gain já tendo reduzido o ganho),
+    // invalidando a leitura. Tocado apenas em updateRmsAndClip/beginAutoGain/
+    // resetVu — todos na message thread (analyzeBlock é chamado pelo Timer da
+    // UI; a audio thread só escreve nos ring buffers lock-free).
+    int noClipSamples_ = 0;
+    static constexpr int kAutoEqClipClearSamples = 72000;   // ~1,5 s @ 48 kHz
     float snrDb_ = 0.0f;
     std::atomic<bool> xrun_ { false };
 

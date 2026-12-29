@@ -152,7 +152,7 @@ public:
 
     // Ações do usuário (também chamáveis por testes de integração).
     void startPinkNoise();
-    void stopPinkNoise();            // Parar ruído / Desligar: kill-switch imediato
+    void stopPinkNoise();            // botão "Pink noise" (2º clique) / Desligar: kill-switch
     void advanceToStage (int stageNumber);   // 1..4
     // Kill-switch atômico: zera ganho/nível, cancela fade e desanexa o Player.
     void panicStopPinkNoise();
@@ -176,7 +176,6 @@ private:
 
     void onSelectOutput (int outputIndex);
     void onAutoGain();
-    void onCancelAutoGain();
     // Etapa 3: botão explícito mede SOMENTE a saída selecionada na Etapa 1.
     // A validação de divergência de EQ ocorre apenas neste clique.
     void onMeasureSelectedOutput();
@@ -282,6 +281,18 @@ private:
     void updateAutoGainProgress();
     void updateLiveGraph();
 
+    // Fallback de clip (Etapa 2): aviso claro + atenuação GRADUAL do nível do
+    // ruído rosa (×0,75 / ~250 ms, piso seguro 0,05) até o clip cessar; a
+    // convergência ("medição pronta") só é declarada sem clip — no piso com
+    // clip residual o estado é informado explicitamente. Message thread.
+    void updateClipFallback();
+    // Estado visual "em andamento" do botão Auto-Gain (SEMPRE visível: fundo
+    // âmbar durante o ajuste; clique cancela).
+    void setAutoGainButtonRunning (bool running);
+    // Sincroniza o botão ÚNICO toggle "Pink noise" (estado + destaque verde
+    // quando ativo) com o lifecycle.
+    void refreshPinkNoiseToggle();
+
     static AutoEqWindow* instance_;
 
     AutoEqModel model_;
@@ -369,6 +380,12 @@ private:
     juce::Slider* inputGainSlider_ = nullptr;    // ganho do Input (microfone)
     juce::Label* inputGainLabel_ = nullptr;
     juce::Component* vuMeter_ = nullptr;         // VU meter de pico/hold/CLIP do Input
+    juce::ToggleButton* pinkNoiseToggle_ = nullptr;  // botão ÚNICO "Pink noise" (Etapa 2)
+    juce::TextButton* autoGainBtn_ = nullptr;        // "Auto-Gain" (toggle cancela em andamento)
+    juce::Label* stage2InfoLabel_ = nullptr;         // informativo ↔ aviso de clip (âmbar)
+    juce::Colour pinkToggleIdleTextColour_ {};       // cor padrão do texto do toggle (repouso)
+    juce::Colour autoGainBtnIdleColour_ {};          // cores padrão do Auto-Gain (repouso)
+    juce::Colour autoGainBtnIdleTextColour_ {};
 
     // Etapa 3: botão de medir (foco automático) e aviso de medição obrigatória.
     juce::TextButton* stage3MeasureBtn_ = nullptr;
@@ -384,6 +401,13 @@ private:
     double measurementGainDb_ = 20.0;
     float manualNoiseLevel_ = 0.25f;
     double lastAutoGainAppliedDb_ = -999.0;
+
+    // Fallback de clip → atenuação gradual do nível do ruído rosa (Etapa 2).
+    bool clipFallbackActive_ = false;        // atenuando (clip ativo + ruído ligado)
+    bool clipFallbackAtFloor_ = false;       // piso seguro atingido (clip residual)
+    double clipFallbackNextMs_ = 0.0;        // próximo passo de atenuação (~250 ms)
+    bool autoGainReduced_ = false;           // Auto-Gain reduziu o ganho do Input
+    double autoGainStartDb_ = -999.0;        // ganho do Input antes do Auto-Gain
 
     // Gráfico comparativo (Etapa 2/3: enviado x captado; Etapa 4: 3 curvas).
     juce::Component* graph_ = nullptr;

@@ -243,6 +243,30 @@ inline float autoEqClampNoiseLevel (double level)
 }
 
 // ============================================================================
+// Fallback de CLIP → atenuação GRADUAL do NÍVEL DO RUÍDO ROSA (Etapa 2).
+// Se o CLIP persistir/reaparecer no Input (microfone) — ou o Auto-Gain já
+// tiver reduzido o ganho — a Etapa 2 exibe aviso claro e ATENUA gradualmente o
+// nível do ruído rosa (×0,75 a cada ~250 ms) até o piso SEGURO (0,05: ainda
+// audível o suficiente para a medição; abaixo disso a referência vira ruído
+// inútil). A convergência ("medição pronta") só é declarada quando o clip
+// cessa; no piso com clip residual o estado é informado explicitamente.
+// PinkNoiseGenerator::setLevel é atômico (lido pela callback de áudio): zero
+// I/O, rede, lock ou alocação na thread de áudio.
+// ============================================================================
+inline constexpr float  kAutoEqClipFallbackFloor      = 0.05f;   // piso seguro
+inline constexpr float  kAutoEqClipFallbackFactor     = 0.75f;   // passo por tick
+inline constexpr double kAutoEqClipFallbackIntervalMs = 250.0;   // debounce
+
+// Próximo nível da atenuação gradual: multiplica pelo fator e respeita o piso
+// seguro (nunca abaixo do piso). Pura e testável.
+inline float autoEqClipFallbackNextLevel (float level,
+                                          float floorLevel = kAutoEqClipFallbackFloor)
+{
+    const float lo = juce::jlimit (0.0f, 1.0f, floorLevel);
+    return juce::jmax (lo, level * kAutoEqClipFallbackFactor);
+}
+
+// ============================================================================
 // Área útil de conteúdo da AutoEqWindow: sempre ABAIXO da barra de título
 // (nunca cobre o botão X de fechar) e dentro da borda redimensionável.
 // ============================================================================
@@ -338,12 +362,43 @@ inline juce::String autoEqPhantomSyncStatus (int channelOneBased, bool on, bool 
     return text;
 }
 
-// Aviso claro de sobrecarga: o clip afeta/invalida a medição.
+// Aviso claro de sobrecarga: o clip afeta/invalida a medição. Na Etapa 2 o
+// fallback atenua gradualmente o nível do ruído rosa até o clip cessar.
 inline juce::String autoEqVuClipWarning()
 {
     return juce::String::fromUTF8 (
         "CLIP / saturação no Input (microfone): a sobrecarga afeta e pode invalidar a "
-        "medição — reduza o ganho do Input antes ou durante a captura.");
+        "medição — na Etapa 2 o nível do ruído rosa é atenuado gradualmente até o "
+        "clip cessar; fora dela, reduza o ganho do Input ou afaste o microfone.");
+}
+
+// Texto informativo padrão da Etapa 2 (o label vira aviso âmbar de clip quando
+// o fallback de atenuação está ativo — AutoEqWindow::updateClipFallback).
+inline juce::String autoEqStage2InfoText()
+{
+    return juce::String::fromUTF8 (
+        "O Auto-Gain age exclusivamente no ganho do Input (microfone) — sobe E desce "
+        "até a captação convergir; em clip, o nível do ruído rosa é atenuado "
+        "gradualmente até o clip cessar. Nível do ruído e ganho do Input têm "
+        "controles manuais separados, livres em todas as etapas.");
+}
+
+// Tooltips do botão Auto-Gain (Etapa 2): repouso e "em andamento" — o botão
+// PERMANECE visível durante todo o ajuste (fundo âmbar; clique cancela).
+inline juce::String autoEqAutoGainTooltip()
+{
+    return juce::String::fromUTF8 (
+        "Ajusta SOMENTE o ganho do canal de medição (Input (microfone)) — sobe E "
+        "desce — convergindo ao alvo de captação. Em clip, o nível do ruído rosa é "
+        "atenuado gradualmente até o clip cessar. Clique durante o ajuste para "
+        "CANCELAR (Voltar/X também cancelam com restore seguro).");
+}
+
+inline juce::String autoEqAutoGainRunningTooltip()
+{
+    return juce::String::fromUTF8 (
+        "Auto-Gain EM ANDAMENTO (botão visível em âmbar) — clique para CANCELAR. "
+        "Voltar/X também cancelam com restore seguro.");
 }
 
 struct AutoEqVuMeterState

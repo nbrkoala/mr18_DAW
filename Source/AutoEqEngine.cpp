@@ -166,12 +166,25 @@ void AutoEqEngine::updateRmsAndClip (const float* samples, int n)
     // Pico do bloco para o VU meter (pico/hold) e clip por bloco para a UI.
     peakDb_.store (linearToDbfs (peak), std::memory_order_relaxed);
 
-    // Clip: pico >= -0.1 dBFS (0.99).
+    // Clip: pico >= -0.1 dBFS (0.99). O latch clip_ tem AUTO-LIMPEZA: ~1,5 s
+    // (72000 amostras @48k) sem clip por bloco limpam o flag — sem isto,
+    // "Clip: SIM" persistia para sempre após o primeiro evento (mesmo com o
+    // ganho do Input já reduzido pelo Auto-Gain), invalidando a leitura.
     const bool blockClip = peak >= 0.99f;
     blockClip_.store (blockClip, std::memory_order_relaxed);
 
     if (blockClip)
+    {
         clip_.store (true, std::memory_order_relaxed);
+        noClipSamples_ = 0;
+    }
+    else
+    {
+        noClipSamples_ += n;
+
+        if (noClipSamples_ >= kAutoEqClipClearSamples)
+            clip_.store (false, std::memory_order_relaxed);
+    }
 
     // SNR aproximado: nível RMS acima do piso (-90 dBFS de referência).
     snrDb_ = linearToDbfs (rms) - (-90.0f);
@@ -185,6 +198,7 @@ void AutoEqEngine::beginAutoGain (double startGainDb)
     autoGainClipped_.store (false, std::memory_order_release);
     stopRequested_.store (false, std::memory_order_release);
     clip_.store (false, std::memory_order_relaxed);
+    noClipSamples_ = 0;
     autoGainPrepared_.store (true, std::memory_order_release);
     measuring_.store (true, std::memory_order_release);
 }
