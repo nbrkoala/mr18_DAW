@@ -2115,6 +2115,9 @@ void AutoEqWindow::showStage4()
     const int areaX = 20;
     const int areaW = juce::jmax (200, W - 40);
 
+    // Limite de reforço ATIVO (configurável; padrão seguro +3 dB, teto OSC +15 dB).
+    const double boostMax = (double) model_.maxBoostDb();
+
     // Seletor de curva do gráfico (só Dual): L ou R.
     if (dual)
     {
@@ -2141,7 +2144,7 @@ void AutoEqWindow::showStage4()
     if (hasMeasurement_ || dualMeasuredL_ || dualMeasuredR_)
         updateStage4GraphCorrection();
 
-    // Faders editáveis (correção por banda, -15..+3 dB). Dual: duas colunas.
+    // Faders editáveis (correção por banda, -15..boostMax dB). Dual: duas colunas.
     const int colGap = dual ? 24 : 0;
     const int colW = dual ? juce::jmax (200, (areaW - colGap) / 2) : areaW;
     const int faderH = 110;
@@ -2176,7 +2179,7 @@ void AutoEqWindow::showStage4()
         for (int b = 0; b < 31; ++b)
         {
             auto* slider = new juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox);
-            slider->setRange (-15.0, 3.0, 0.5);   // corte até -15 dB; reforço máx. +3 dB
+            slider->setRange (-15.0, boostMax, 0.5);   // corte -15 dB; reforço até boostMax (+3..+15)
             slider->setValue (side == 0 ? (double) fxCorrL_[(size_t) b]
                                         : (double) fxCorrR_[(size_t) b]);
             slider->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
@@ -2225,7 +2228,8 @@ void AutoEqWindow::showStage4()
     auto* legend = new juce::Label();
     legend->setText (juce::String::fromUTF8 (
         "Antes = resposta captada relativa à referência · Correção aplicada = 31 faders "
-        "(reforço máx. +3 dB / corte até -15 dB) · Depois = antes + correção (estimada)."),
+        "(reforço máx. +") + juce::String (boostMax, 0) + juce::String::fromUTF8 (
+        " dB / corte até -15 dB) · Depois = antes + correção (estimada)."),
         juce::dontSendNotification);
     legend->setFont (juce::Font (10.5f));
     legend->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
@@ -2317,6 +2321,54 @@ void AutoEqWindow::showStage4()
     };
     panel->addAndMakeVisible (keepBtn);
     keepBtn->setBounds (20, actionsY, 190, 30);
+
+    // Reforço máximo de boost (configurável): padrão SEGURO +3 dB, teto físico
+    // OSC +15 dB. Presets +3/+6/+12/+15. Ao trocar, clampeia as correções
+    // existentes ao novo limite e reconstrói a Etapa 4 (faixa dos faders +
+    // legenda + próxima medição passam a usar o limite ativo).
+    auto* boostLabel = new juce::Label();
+    boostLabel->setText (juce::String::fromUTF8 ("Reforço máx.:"), juce::dontSendNotification);
+    boostLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    boostLabel->setBounds (220, actionsY + 5, 92, 20);
+    panel->addAndMakeVisible (boostLabel);
+
+    auto* boostBox = new juce::ComboBox();
+    boostBox->addItem ("+3 dB", 3);
+    boostBox->addItem ("+6 dB", 6);
+    boostBox->addItem ("+12 dB", 12);
+    boostBox->addItem ("+15 dB", 15);
+    boostBox->setSelectedId (juce::jlimit (3, 15, (int) std::lround (model_.maxBoostDb())),
+                             juce::dontSendNotification);
+    boostBox->setTooltip (juce::String::fromUTF8 (
+        "Limite máximo de REFORÇO (boost) da correção. Padrão seguro +3 dB (evita "
+        "realimentação/headroom); o GEQ da mesa aceita até +15 dB (teto físico OSC). "
+        "O corte é fixo em -15 dB. Trocar clampeia as correções atuais e a próxima "
+        "medição usa o novo limite (Re-medir para aplicar)."));
+    boostBox->onChange = [this, boostBox]
+    {
+        model_.setMaxBoostDb ((float) boostBox->getSelectedId());
+
+        // Clampeia as correções existentes ao novo limite (mantém coerência
+        // faders × range) e sincroniza o store GEQ do modelo.
+        const float lim = model_.maxBoostDb();
+        for (int b = 0; b < 31; ++b)
+        {
+            fxCorrL_[(size_t) b] = juce::jlimit (-15.0f, lim, fxCorrL_[(size_t) b]);
+            fxCorrR_[(size_t) b] = juce::jlimit (-15.0f, lim, fxCorrR_[(size_t) b]);
+            model_.setGeqGain (b, (double) fxCorrL_[(size_t) b]);
+        }
+
+        // Reconstrói a Etapa 4 fora do callback do combo (nunca destrói o
+        // emissor dentro do onChange): nova faixa dos faders + legenda.
+        juce::Component::SafePointer<AutoEqWindow> safe (this);
+        juce::MessageManager::callAsync ([safe]
+        {
+            if (safe != nullptr && safe->stage_ == Stage::Stage4)
+                safe->showStage4();
+        });
+    };
+    panel->addAndMakeVisible (boostBox);
+    boostBox->setBounds (315, actionsY, 88, 28);
 
     // Aplicar (aplica/envia sem fechar, permitindo comparar em A/B) e
     // Aplicar e fechar (substitui o antigo botão de parar ruído no canto
@@ -3085,7 +3137,8 @@ void AutoEqWindow::applyFxToDesk (bool restoring)
 
     const auto steps = restoring
         ? autoEqBuildFxRestoreSteps (fxCachedSnapshot_, fxSlot_, bus)
-        : autoEqBuildFxApplySteps (fxSlot_, fxMode_, fxCorrL_, fxCorrR_, bus);
+        : autoEqBuildFxApplySteps (fxSlot_, fxMode_, fxCorrL_, fxCorrR_, bus,
+                                   (float) model_.maxBoostDb());
 
     int sentCount = 0;
     const auto failed = sendFxSteps (steps, sentCount);
@@ -3442,7 +3495,7 @@ void AutoEqWindow::applyNativeToDesk()
         return;
 
     const int bus = nativeBusIndex();
-    sendNativeSteps (autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_));
+    sendNativeSteps (autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_, (float) model_.maxBoostDb()));
     nativeApplyInFlight_ = true;
     nativeVerifyPending_ = false;
     nativeResendRoundsLeft_ = 2;
@@ -3465,7 +3518,7 @@ void AutoEqWindow::verifyNativeApply()
         return;
 
     const int bus = nativeBusIndex();
-    const auto expected = autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_);
+    const auto expected = autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_, (float) model_.maxBoostDb());
     std::vector<juce::String> divergent;
     int confirmed = 0;
     float v = 0.0f;
@@ -3646,7 +3699,7 @@ void AutoEqWindow::onApplyAndClose()
             // Mantém a correção: envia o plano de forma síncrona (melhor
             // esforço; sem verificação por readback antes de fechar — o badge
             // é honesto quanto a isso).
-            for (const auto& s : autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_))
+            for (const auto& s : autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_, (float) model_.maxBoostDb()))
                 onSendEqSet (s.address, s.value, s.asInt);
 
             nativeDeskModified_ = true;

@@ -24,16 +24,19 @@
 // Biquad (direta II transposta) usado pelos filtros de 1/3 de oitava.
 struct AutoEqBiquad { float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f; };
 
-// Limites da correção AutoEQ: cortes até -15 dB, reforços até +3 dB
-// (evita realimentação acústica e estouro de headroom em reforços grandes).
-inline constexpr float kAutoEqMaxBoostDb = 3.0f;
-inline constexpr float kAutoEqMaxCutDb   = 15.0f;
+// Limites da correção AutoEQ: cortes até -15 dB (fixo); o reforço (boost) é
+// CONFIGURÁVEL até o teto físico OSC de +15 dB, com padrão SEGURO de +3 dB
+// (evita realimentação acústica e estouro de headroom). O limite ativo vem do
+// AutoEqModel::maxBoostDb() e é passado a autoEqComputeCorrection(); o valor
+// abaixo é apenas o padrão seguro quando nenhum limite é informado.
+inline constexpr float kAutoEqMaxBoostDb = 3.0f;    // padrão seguro (+3 dB)
+inline constexpr float kAutoEqMaxCutDb   = 15.0f;   // corte fixo (-15 dB)
 inline constexpr float kAutoEqFloorDb    = -120.0f;
 
 // Curvas resultantes da comparação enviado (ruído rosa) x captado (microfone):
-//  - beforeErrorDb: resposta relativa antes (0 = casa com a referência);
-//  - correctionDb:  correção limitada a [-15, +3] dB;
-//  - afterErrorDb:  erro residual estimado (beforeError + correction);
+//  - beforeErrorDb: desvio MEDIDO (capturedShape - targetShape; "Antes");
+//  - correctionDb:  ganho de GEQ = alvo - medido, clampeado a [-15, maxBoostDb];
+//  - afterErrorDb:  residual (beforeError + correction; "Depois", ≈ 0 se flat);
 //  - afterDb:       nível estimado depois (captado + correction).
 struct AutoEqCurveCorrection
 {
@@ -45,8 +48,11 @@ struct AutoEqCurveCorrection
     bool hasCaptured = false;
 };
 
+// `maxBoostDb` = limite de reforço ativo (padrão seguro +3 dB; até +15 dB no
+// teto físico OSC). O corte é fixo em -15 dB.
 AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sentDb,
-                                               const std::array<float, 31>& capturedDb);
+                                               const std::array<float, 31>& capturedDb,
+                                               float maxBoostDb = kAutoEqMaxBoostDb);
 
 class AutoEqEngine
 {

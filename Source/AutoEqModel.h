@@ -9,8 +9,16 @@
 #include <numeric>
 #include <vector>
 
-// Frequências centrais padrão das 31 bandas de 1/3 de oitava (25 Hz .. 20 kHz).
+// Frequências centrais padrão das 1/3 de oitava (20 Hz .. 20 kHz).
 extern const double kGeqFreqs[31];
+
+// Limites de boost/corte da correção AutoEQ. O GEQ nativo/FX da mesa aceita
+// fisicamente -15..+15 dB; o REFORÇO (boost) é configurável até o teto físico
+// +15 dB, com padrão SEGURO de +3 dB (evita realimentação/headroom). O corte é
+// fixo em -15 dB. A correção é clampeada a [-15, maxBoostDb].
+inline constexpr float kAutoEqBoostDefaultDb     = 3.0f;   // padrão seguro (+3 dB)
+inline constexpr float kAutoEqBoostPhysicalMaxDb = 15.0f;  // teto físico OSC (+15 dB)
+inline constexpr float kAutoEqCutDb              = 15.0f;  // corte (fixo, -15 dB)
 
 // ============================================================================
 // Modelo puro do AutoEQ: saídas físicas, grupos, HPF/LPF, modo PEQ/GEQ/TEQ,
@@ -588,13 +596,15 @@ struct AutoEqFxApplyStep
 };
 
 // Sequência completa de aplicação direta no slot FX (tipo → bandas → masters →
-// insert sel → insert on). Clamps de correção do AutoEQ (-15..+3 dB) aplicados
-// antes da escala OSC; masters sempre flat (0 dB).
+// insert sel → insert on). Clamps de correção do AutoEQ (-15 dB cut até
+// `maxBoostDb` de reforço, padrão +3 / máx +15) aplicados antes da escala OSC;
+// masters sempre flat (0 dB).
 inline std::vector<AutoEqFxApplyStep> autoEqBuildFxApplySteps (int fxSlotOneBased,
                                                                AutoEqFxMode mode,
                                                                const std::array<float, 31>& gainsL,
                                                                const std::array<float, 31>& gainsR,
-                                                               int targetBusIndex)   // -1 = Main LR
+                                                               int targetBusIndex,   // -1 = Main LR
+                                                               float maxBoostDb = kAutoEqBoostDefaultDb)
 {
     std::vector<AutoEqFxApplyStep> steps;
     const int slot = juce::jlimit (1, kAutoEqFxSlots, fxSlotOneBased);
@@ -602,10 +612,10 @@ inline std::vector<AutoEqFxApplyStep> autoEqBuildFxApplySteps (int fxSlotOneBase
     // 1) Tipo do engine do slot.
     steps.push_back ({ autoEqFxTypeAddress (slot), (float) autoEqFxTypeForMode (mode), true });
 
-    // 2) Bandas (+3 dB boost / -15 dB cut — limites do AutoEQ).
-    const auto clampGain = [] (float db)
+    // 2) Bandas (corte -15 dB fixo; reforço até `maxBoostDb`, clamp +3..+15).
+    const auto clampGain = [maxBoostDb] (float db)
     {
-        return juce::jlimit (-15.0f, 3.0f, db);
+        return juce::jlimit (-kAutoEqCutDb, juce::jlimit (0.0f, kAutoEqBoostPhysicalMaxDb, maxBoostDb), db);
     };
 
     for (int b = 0; b < 31; ++b)
@@ -868,15 +878,19 @@ struct AutoEqNativeStep
 // (GEQ/TEQ) → eq/on = 1. Total = 33 passos.
 inline std::vector<AutoEqNativeStep> autoEqBuildNativeApplySteps (int busIndex,
                                                                   AutoEqMode mode,
-                                                                  const std::array<float, 31>& gainsDb)
+                                                                  const std::array<float, 31>& gainsDb,
+                                                                  float maxBoostDb = kAutoEqBoostDefaultDb)
 {
     std::vector<AutoEqNativeStep> steps;
     steps.reserve (33);
 
+    // Reforço clampeado ao limite configurado (padrão +3, máx físico +15 dB).
+    const float boost = juce::jlimit (0.0f, kAutoEqBoostPhysicalMaxDb, maxBoostDb);
+
     for (int b = 0; b < 31; ++b)
     {
-        // Limites do AutoEQ: corte até -15 dB, reforço até +3 dB.
-        const float db = juce::jlimit (-15.0f, 3.0f, gainsDb[(size_t) b]);
+        // Limites do AutoEQ: corte até -15 dB, reforço até `maxBoostDb`.
+        const float db = juce::jlimit (-kAutoEqCutDb, boost, gainsDb[(size_t) b]);
         steps.push_back ({ autoEqNativeGeqAddress (busIndex, b),
                            autoEqNativeGeqDbToOsc01 (db), false });
     }
@@ -1251,6 +1265,14 @@ public:
     double geqGain (int band) const;
     void setGeqGain (int band, double gainDb);
 
+    // ---------- Reforço máximo de boost (configurável) ----------
+    // Limite de reforço (dB) da correção AutoEQ. Padrão SEGURO +3 dB; teto
+    // físico OSC +15 dB (corte fixo -15 dB). Presets típicos: +3/+6/+12/+15.
+    // `reset()` NÃO o altera (como o modo); uma NOVA janela (após fechar no X)
+    // volta ao padrão seguro +3 dB.
+    float maxBoostDb() const { return maxBoostDb_; }
+    void setMaxBoostDb (float db);   // clampeia a [0, kAutoEqBoostPhysicalMaxDb]
+
     // ---------- Snapshot / restore ----------
     AutoEqEqSnapshot snapshotEq (int outputIndex) const;
     void restoreEq (int outputIndex, const AutoEqEqSnapshot& snap);
@@ -1264,6 +1286,7 @@ private:
     int rtaChannel_ = 16;   // canal 17 (aux estéreo / candidato a RTA) por padrão
     AutoEqMode mode_ = AutoEqMode::GEQ;
     bool active_ = false;
+    float maxBoostDb_ = kAutoEqBoostDefaultDb;   // reforço máx. (padrão seguro +3 dB)
     juce::Array<int> queue_;   // índices de outputs_ na ordem da fila
 
     void rebuildQueue();

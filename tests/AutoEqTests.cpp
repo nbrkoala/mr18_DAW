@@ -2571,6 +2571,79 @@ static void testBenchCorrections()
         check (s3.contains ("startNativeMeasureFlow") && s3.contains ("NativeFlow::Ready"),
                "Etapa 3: medição nativa roda snapshot->insert->flat->confirmar");
     }
+
+    // ---- (5) Limite de boost CONFIGURÁVEL: clamp em +3 dB (padrão) e +15 dB ----
+    {
+        // Vale profundo (desvio ~ -39) → pede reforço grande, clampado ao limite.
+        std::array<float, 31> s2 {}, c2 {};
+        s2.fill (-20.0f);
+        c2.fill (-20.0f);
+        c2[10] = -60.0f;
+
+        // Padrão (+3 dB): clampa em +3.
+        const auto cDefault = autoEqComputeCorrection (s2, c2);
+        check (near (cDefault.correctionDb[10], 3.0, 0.01),
+               "boost padrão (+3 dB): vale profundo clampado em +3 dB");
+
+        // Configurado (+15 dB): o mesmo vale agora chega a +15 (teto físico OSC).
+        const auto cMax = autoEqComputeCorrection (s2, c2, 15.0f);
+        check (near (cMax.correctionDb[10], 15.0, 0.01),
+               "boost configurado (+15 dB): vale atinge +15 dB (teto físico OSC)");
+        check (cMax.correctionDb[10] > cDefault.correctionDb[10] + 11.0f,
+               "+15 dB permite reforço muito maior que o +3 dB padrão");
+
+        // Intermediário (+6 dB) e preset.
+        const auto c6 = autoEqComputeCorrection (s2, c2, 6.0f);
+        check (near (c6.correctionDb[10], 6.0, 0.01), "boost configurado (+6 dB): clampa em +6");
+
+        // Corte PERMANECE fixo em -15 dB independentemente do boost.
+        std::array<float, 31> cPeak {};
+        cPeak.fill (-20.0f);
+        cPeak[10] = 40.0f;   // pico grande → corte
+        const auto cPeakMax = autoEqComputeCorrection (s2, cPeak, 15.0f);
+        check (near (cPeakMax.correctionDb[10], -15.0, 0.01),
+               "corte fixo em -15 dB mesmo com boost +15 dB");
+
+        // Plano de aplicação nativo: ganho absurdo clampeia ao limite ativo → osc01.
+        std::array<float, 31> huge {};
+        huge.fill (99.0f);
+        const auto applyDef = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge);        // padrão +3
+        const auto apply15 = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge, 15.0f);  // +15
+        check (near ((double) applyDef[0].value, 0.6, 1e-4),
+               "plano aplicar padrão (+3): 99 dB → 0.6 osc01 = round((3+15)*2)/60");
+        check (near ((double) apply15[0].value, 1.0, 1e-4),
+               "plano aplicar +15: 99 dB → 1.0 osc01 = round((15+15)*2)/60");
+
+        // Conversão osc01 (explícita): -15→0, 0→0.5, +3→0.6, +15→1, quantização 0,5 dB.
+        check (near ((double) autoEqNativeGeqDbToOsc01 (-15.0f), 0.0), "osc01: -15 dB → 0.0");
+        check (near ((double) autoEqNativeGeqDbToOsc01 (0.0f), 0.5), "osc01: 0 dB → 0.5 (flat)");
+        check (near ((double) autoEqNativeGeqDbToOsc01 (3.0f), 0.6, 1e-4), "osc01: +3 dB → 0.6");
+        check (near ((double) autoEqNativeGeqDbToOsc01 (15.0f), 1.0), "osc01: +15 dB → 1.0");
+        check (near ((double) autoEqNativeGeqDbToOsc01 (0.3f), 31.0 / 60.0, 1e-4),
+               "osc01: 0.3 dB quantiza na grade 0,5 dB (31/60)");
+        check (near ((double) autoEqNativeGeqOsc01ToDb (1.0f), 15.0), "osc01→dB: 1.0 → +15 dB");
+
+        // Setter do modelo: clampeia a [0, +15] e aceita os presets.
+        AutoEqModel m;
+        check (near ((double) m.maxBoostDb(), 3.0), "modelo: boost padrão = +3 dB (seguro)");
+        m.setMaxBoostDb (15.0f);
+        check (near ((double) m.maxBoostDb(), 15.0), "setMaxBoostDb(15) → +15 dB");
+        m.setMaxBoostDb (99.0f);
+        check (near ((double) m.maxBoostDb(), 15.0), "setMaxBoostDb(99) clampeia em +15 (teto OSC)");
+        m.setMaxBoostDb (-5.0f);
+        check (near ((double) m.maxBoostDb(), 0.0), "setMaxBoostDb(-5) clampeia em 0");
+        m.setMaxBoostDb (6.0f);
+        check (near ((double) m.maxBoostDb(), 6.0), "preset +6 dB");
+        m.setMaxBoostDb (12.0f);
+        check (near ((double) m.maxBoostDb(), 12.0), "preset +12 dB");
+
+        // reset() NÃO altera o boost (mantido como o modo); modelo novo = +3 seguro.
+        m.setMaxBoostDb (15.0f);
+        m.reset();
+        check (near ((double) m.maxBoostDb(), 15.0), "reset() mantém o boost configurável");
+        AutoEqModel m2;
+        check (near ((double) m2.maxBoostDb(), 3.0), "modelo novo volta ao padrão seguro +3 dB");
+    }
 }
 
 // ============================================================================

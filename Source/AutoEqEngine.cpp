@@ -390,9 +390,13 @@ bool AutoEqEngine::updateLiveSpectrum()
 }
 
 AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sentDb,
-                                               const std::array<float, 31>& capturedDb)
+                                               const std::array<float, 31>& capturedDb,
+                                               float maxBoostDb)
 {
     AutoEqCurveCorrection c;
+
+    // Limite de reforço ativo (padrão seguro +3 dB; teto físico OSC +15 dB).
+    const float boostLimit = juce::jlimit (0.0f, 15.0f, maxBoostDb);
 
     // Médias das bandas válidas (acima do piso) para comparar FORMA espectral,
     // não volume absoluto (o ganho do pré/microfone varia por sessão).
@@ -435,17 +439,18 @@ AutoEqCurveCorrection autoEqComputeCorrection (const std::array<float, 31>& sent
         if (c.hasCaptured)
         {
             // Banda no piso (sem sinal captado) exige reforço máximo: desvio
-            // grande o bastante para saturar no clamp de +3 dB.
+            // grande o bastante para saturar no clamp de boost (+3..+15 dB).
             const float capturedShape = captured > kAutoEqFloorDb + 1.0f
                 ? (captured - meanCaptured) : -60.0f;
             deviation = capturedShape - targetShape;
         }
 
         // Ganho de GEQ = alvo - medido (= -desvio), clampeado aos limites do
-        // AutoEQ (corte -15 dB / reforço +3 dB). ESTA é a correção gravada na
-        // mesa: pico → ganho negativo (corte); vale → ganho positivo (reforço
-        // limitado a +3 dB). Equivale a correctionDb = targetDb - measuredDb.
-        const float correction = juce::jlimit (-kAutoEqMaxCutDb, kAutoEqMaxBoostDb, -deviation);
+        // AutoEQ (corte -15 dB fixo / reforço até boostLimit, padrão +3 dB).
+        // ESTA é a correção gravada na mesa: pico → ganho negativo (corte);
+        // vale → ganho positivo (reforço limitado a boostLimit). Equivale a
+        // correctionDb = targetDb - measuredDb.
+        const float correction = juce::jlimit (-kAutoEqMaxCutDb, boostLimit, -deviation);
 
         c.beforeErrorDb[(size_t) b] = deviation;               // Antes  = desvio medido
         c.correctionDb[(size_t) b] = correction;               // Correção = alvo - medido
@@ -498,7 +503,11 @@ AutoEqEngine::Measurement AutoEqEngine::measureOutput (int outputIndex, double s
             captured[(size_t) b] = rtaLevels_[(size_t) b];
     }
 
-    const auto corr = autoEqComputeCorrection (m.hasSent ? sent : std::array<float, 31>{}, captured);
+    // Reforço máximo ativo (configurável no AutoEqModel; padrão seguro +3 dB,
+    // teto físico OSC +15 dB). O corte é fixo em -15 dB.
+    const auto corr = autoEqComputeCorrection (m.hasSent ? sent : std::array<float, 31>{},
+                                               captured,
+                                               (float) model_.maxBoostDb());
 
     for (int b = 0; b < 31; ++b)
     {
