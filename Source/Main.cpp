@@ -1989,6 +1989,18 @@ public:
     {
         settings.load();
 
+        // Recuperação pós-queda (AutoEQ): se o snapshot do GEQ nativo foi
+        // persistido antes de zerar para medir e o app caiu, oferece restaurar
+        // na próxima abertura (após a UI estar pronta).
+        {
+            auto safeThis = juce::Component::SafePointer<MainComponent> (this);
+            juce::Timer::callAfterDelay (2000, [safeThis]
+            {
+                if (safeThis != nullptr)
+                    safeThis->offerRecoverNativeSnapshot();
+            });
+        }
+
         if (settings.arrangeZoomPps > 0.0)
             arrange.setZoom (settings.arrangeZoomPps);   // reabre no último zoom da timeline
 
@@ -4852,33 +4864,136 @@ private:
             return true;
         };
 
-        // Aplicar / Aplicar e fechar (Etapa 4): auditoria do plano de aplicação
-        // no Main LR. XAirParams cobre apenas /ch/NN e /headamp/NN (PEQ nativo
-        // de 4 bandas por entrada); MR18Osc tem apenas /lr/mix/fader e
-        // /lr/mix/on — NÃO existe OSC de EQ de saída (GEQ 31 bandas / TEQ) no
-        // firmware, e nenhum /fx/... é escrito implicitamente. Enquanto não
-        // houver caminho auditado, reportamos firmwareUnsupported=true para o
-        // badge ser explícito ("Mesa: NÃO aplicada no LR (EQ 31 bandas sem
-        // suporte OSC — ajuste manual / PEQ nativo)") em vez de fingir
-        // sucesso. Quando existir OSC auditado, enviar os comandos reais aqui
-        // e devolver {sent=true, confirmed=false/true}.
-        win->onApplyCorrection = [safe = juce::Component::SafePointer<MainComponent> (this)]
-                                 (const std::array<float, 31>& gains, bool bypass) -> AutoEqApplyReport
+        // ---- GEQ NATIVO (Main LR / Bus 1–6) — destino PRIMÁRIO do AutoEQ.
+        // Endereços OSC reais, confirmados por sonda em hardware (MR18V2 fw
+        // 1.26): /lr|/bus/N/{eq/on, eq/mode, geq/<banda>, insert/on}. O Slot FX
+        // (callbacks onSendFxStep etc.) fica como destino secundário. ----
+        win->onSendEqSet = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                           (const juce::String& address, float value, bool asInt) -> bool
+        {
+            if (safe == nullptr)
+                return false;
+
+            return safe->osc.sendEqSet (address, value, asInt);
+        };
+
+        win->onRequestOutputEqState = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                      (int busIndex)
+        {
+            if (safe == nullptr)
+                return;
+
+            safe->osc.requestOutputEqState (busIndex);
+        };
+
+        win->onGetOutputEqValue = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                  (const juce::String& address, float& value) -> bool
+        {
+            if (safe == nullptr)
+                return false;
+
+            return safe->osc.getOutputEqValue (address, value);
+        };
+
+        // Modelo da mesa (do /xinfo): bloqueia o destino nativo em X32/M32.
+        win->onGetConsoleModel = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                 () -> juce::String
         {
             if (safe == nullptr)
                 return {};
 
-            (void) gains;
-            (void) bypass;
+            return safe->osc.getConsoleModel();
+        };
 
-            const auto plan = autoEqMainLrApplyPlan();
-            AutoEqApplyReport report;
-            report.firmwareUnsupported = ! plan.oscSupported;
-            return report;
+        // Persistência do snapshot nativo em AppSettings (recuperação pós-queda):
+        // gravado ANTES de zerar o GEQ para medir; limpo após restaurar ou
+        // confirmar a correção.
+        win->onPersistNativeSnapshot = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                       (const juce::String& snap)
+        {
+            if (safe == nullptr)
+                return;
+
+            safe->settings.autoEqNativeSnapshot = snap;
+            safe->settings.save();
+        };
+
+        win->onClearNativeSnapshot = [safe = juce::Component::SafePointer<MainComponent> (this)]
+                                     ()
+        {
+            if (safe == nullptr)
+                return;
+
+            if (! safe->settings.autoEqNativeSnapshot.isEmpty())
+            {
+                safe->settings.autoEqNativeSnapshot = {};
+                safe->settings.save();
+            }
         };
 
         win->reopen();   // visível + Etapa 1 (reabre mesmo após fechamento)
         win->toFront (true);
+    }
+
+    // Recuperação pós-queda (AutoEQ GEQ nativo): se settings.autoEqNativeSnapshot
+    // traz um snapshot completo persistido ANTES de zerar o GEQ para medir e o
+    // app caiu (sem restaurar/confirmar), oferece restaurar na próxima abertura.
+    // Após restaurar ou descartar, o campo é limpo (a janela AutoEQ também limpa
+    // via onClearNativeSnapshot ao restaurar/confirmar).
+    void offerRecoverNativeSnapshot()
+    {
+        if (settings.autoEqNativeSnapshot.isEmpty())
+            return;
+
+        const auto snap = autoEqNativeSnapshotFromString (settings.autoEqNativeSnapshot);
+
+        if (! snap.isComplete())
+        {
+            // Snapshot incompleto/corrompido: descarta (não oferece restaurar um
+            // estado desconhecido — nunca presumir flat).
+            settings.autoEqNativeSnapshot = {};
+            settings.save();
+            return;
+        }
+
+        const auto outName = snap.busIndex < 0
+                                 ? juce::String::fromUTF8 ("Main LR")
+                                 : juce::String::fromUTF8 ("Bus ") + juce::String (snap.busIndex + 1);
+
+        auto opts = juce::MessageBoxOptions()
+            .withTitle (TRANS ("AutoEQ — recuperação após queda"))
+            .withMessage (TRANS ("O AutoEQ deixou o GEQ nativo da saída ") + outName
+                          + TRANS (" alterado (zerado para medir) e o app foi fechado antes de restaurar.\n\n")
+                          + TRANS ("Restaurar o EQ anterior agora?"))
+            .withButton (TRANS ("Restaurar"))
+            .withButton (TRANS ("Descartar"));
+
+        auto safeThis = juce::Component::SafePointer<MainComponent> (this);
+
+        juce::AlertWindow::showAsync (opts, [safeThis, snap] (int result)
+        {
+            if (safeThis == nullptr)
+                return;
+
+            if (result == 0)   // Restaurar
+            {
+                int sent = 0;
+                const auto steps = autoEqBuildNativeRestoreSteps (snap);
+
+                for (const auto& s : steps)
+                    if (safeThis->osc.sendEqSet (s.address, s.value, s.asInt))
+                        ++sent;
+
+                safeThis->setAlert (TRANS ("AutoEQ: GEQ nativo restaurado após queda (")
+                                    + juce::String (sent) + "/" + juce::String (steps.size())
+                                    + TRANS (" posições)."),
+                                    juce::Colour (0xff22C55E), 5000);
+            }
+
+            // Em ambos os casos limpa a pendência (evita loop infinito de prompt).
+            safeThis->settings.autoEqNativeSnapshot = {};
+            safeThis->settings.save();
+        });
     }
 
     // ---- AutoEQ: snapshot / preparação / restore (somente OSC já existente) ----

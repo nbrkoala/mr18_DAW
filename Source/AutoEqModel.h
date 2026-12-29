@@ -442,18 +442,13 @@ inline AutoEqABSide autoEqABSideForClick (AutoEqABSide /*current*/, bool clickOn
 inline juce::String autoEqApplyLabel()          { return juce::String::fromUTF8 ("Aplicar"); }
 inline juce::String autoEqApplyAndCloseLabel()  { return juce::String::fromUTF8 ("Aplicar e fechar"); }
 
-// LrNotApplied: auditoria de Source/MR18Osc.h + Source/XAirParams.h confirmou
-// que o firmware MR18 NÃO expõe o EQ de saída (Main LR / Bus 1–6) por OSC —
-// XAirParams cobre apenas /ch/NN e /headamp/NN (PEQ nativo de 4 bandas por
-// entrada) e MR18Osc tem apenas /lr/mix/fader e /lr/mix/on. Quando o alvo é o
-// Main LR, o badge é explícito em vez de fingir sucesso.
-enum class AutoEqDeskStatus { NotAppliedLocal, SentUnconfirmed, Applied, RestoredPending, LrNotApplied };
-
-inline juce::String autoEqLrNotAppliedLabel()
-{
-    return juce::String::fromUTF8 (
-        "Mesa: NÃO aplicada no LR (EQ 31 bandas sem suporte OSC — ajuste manual / PEQ nativo)");
-}
+// Status da mesa no badge persistente da Etapa 4. O GEQ NATIVO das saídas
+// (Main LR / Bus 1–6) é o destino primário e existe via OSC (confirmado por
+// sonda em hardware MR18V2 fw 1.26) — ver a seção "GEQ NATIVO" abaixo. O
+// caminho Slot FX é secundário. "NotAppliedLocal" = nada escrito na mesa
+// (apenas local / snapshot abortado); "SentUnconfirmed" = enviado mas sem
+// confirmação completa das 33 posições (o badge lista os endereços exatos).
+enum class AutoEqDeskStatus { NotAppliedLocal, SentUnconfirmed, Applied, RestoredPending };
 
 inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
 {
@@ -465,30 +460,10 @@ inline juce::String autoEqDeskStatusLabel (AutoEqDeskStatus s)
             return juce::String::fromUTF8 ("Mesa: aplicado");
         case AutoEqDeskStatus::RestoredPending:
             return juce::String::fromUTF8 ("Mesa: restaurado / pendente");
-        case AutoEqDeskStatus::LrNotApplied:
-            return autoEqLrNotAppliedLabel();
         case AutoEqDeskStatus::NotAppliedLocal:
         default:
             return juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)");
     }
-}
-
-// Resultado de uma tentativa de aplicar a correção na mesa (reportado pelo
-// callback onApplyCorrection do MainComponent; sem caminho OSC auditado de EQ
-// de saída, o padrão é apenas local).
-struct AutoEqApplyReport
-{
-    bool sent = false;                // comando/OSC de aplicação enviado
-    bool confirmed = false;           // firmware/app confirmou a aplicação
-    bool firmwareUnsupported = false; // firmware sem OSC de EQ 31 bandas no alvo (ex.: Main LR)
-};
-
-inline AutoEqDeskStatus autoEqDeskStatusFromApplyReport (const AutoEqApplyReport& r)
-{
-    if (r.firmwareUnsupported) return AutoEqDeskStatus::LrNotApplied;
-    if (r.confirmed) return AutoEqDeskStatus::Applied;
-    if (r.sent)      return AutoEqDeskStatus::SentUnconfirmed;
-    return AutoEqDeskStatus::NotAppliedLocal;
 }
 
 // ============================================================================
@@ -506,11 +481,11 @@ inline AutoEqDeskStatus autoEqDeskStatusFromApplyReport (const AutoEqApplyReport
 //   - /bus/N/insert/sel   (int): Fx{n}A = 1+(n-1)*2 ... Fx{n}B (bus mono usa a
 //                                metade A do slot estéreo)
 //   - /bus/N/insert/on    (int 0/1)
-// NOTA: o EQ de saída NATIVO (GEQ/TEQ direto em /lr ou /bus) não existe via
-// OSC — o autoEqMainLrApplyPlan() abaixo continua documentando isso; o caminho
-// DIRETO suportado é o insert de Slot FX acima. Se o firmware rejeitar algum
-// pacote (OSC inativo/endereço inexistente), o endereço exato falho é registrado
-// no badge de status (nunca fingir sucesso).
+// NOTA: o caminho PRIMÁRIO é o GEQ NATIVO das saídas (seção "GEQ NATIVO"
+// abaixo — {out}/eq/{on,mode}, {out}/geq/{banda}), confirmado por sonda em
+// hardware. O Slot FX aqui é a opção SECUNDÁRIA explícita. Se o firmware
+// rejeitar algum pacote (OSC inativo/endereço inexistente), o endereço exato
+// falho é registrado no badge de status (nunca fingir sucesso).
 // ============================================================================
 enum class AutoEqFxMode { Stereo, Dual };   // Stereo Graphic EQ / Dual Graphic EQ
 
@@ -780,115 +755,260 @@ inline juce::String autoEqDeskStatusFxDetail (int sentCount, int totalCount,
 }
 
 // ============================================================================
-// Plano honesto de aplicação no Main LR (auditoria MR18Osc/XAirParams):
-// não existe OSC de EQ de saída NATIVO (GEQ/TEQ direto em /lr ou /bus) — o
-// caminho DIRETO suportado é o insert de Slot FX acima (autoEqBuildFxApplySteps).
-// Este plano permanece como diagnóstico quando nem o slot FX for possível.
+// GEQ NATIVO das saídas (Main LR + Bus 1–6) — destino PRINCIPAL do AutoEQ.
+// Confirmado por sonda em hardware real (MR18V2, fw 1.26, "MR18-Cajaba",
+// 192.168.15.15:10024): {out}/eq/{on,mode}, {out}/geq/{banda} (float 0..1 =
+// -15..+15 dB, linear, passo 0,5 dB, 0.5 = flat) e {out}/insert/on. O Slot FX
+// (seção acima) fica como caminho secundário. Console X32/M32 é BLOQUEADO no
+// destino nativo (autoEqNativeAllowedModel) — protocolo OSC diferente.
 // ============================================================================
-struct AutoEqLrApplyPlan
-{
-    bool oscSupported = false;
-    juce::String badgeMessage;   // texto do badge (autoEqLrNotAppliedLabel())
-    juce::String guidance;       // orientação explícita ao usuário
-};
 
-inline AutoEqLrApplyPlan autoEqMainLrApplyPlan()
+// Prefixo da saída: -1 = Main LR ("/lr"); 0..5 = Bus 1..6 ("/bus/1".."/bus/6").
+inline juce::String autoEqOutputPrefix (int busIndex)
 {
-    AutoEqLrApplyPlan p;
-    p.oscSupported = false;
-    p.badgeMessage = autoEqLrNotAppliedLabel();
-    p.guidance = juce::String::fromUTF8 (
-        "Auditoria OSC (MR18Osc.h/XAirParams.h): o firmware MR18 não expõe o EQ do Main LR "
-        "(nem GEQ 31 bandas, nem TEQ) — só /lr/mix/fader e /lr/mix/on. Nada foi enviado para "
-        "a mesa. Caminhos explícitos: (1) ajuste manual no PEQ nativo da mesa usando a "
-        "aproximação de 4 bandas; (2) exporte a curva de 31 bandas (CSV) e aplique no app "
-        "oficial.");
-    return p;
+    return busIndex < 0 ? juce::String ("/lr")
+                        : "/bus/" + juce::String (juce::jlimit (0, 5, busIndex) + 1);
 }
 
-// Aproximação da curva de 31 bandas para o PEQ nativo de 4 bandas da mesa:
-// as 4 bandas com maior |ganho| (ordem por frequência), clampeadas em
-// [-15, +3] dB (mesmo limite do AutoEQ). Pura e testável.
-struct AutoEqNativePeqBand
+// 31 sufixos nativos — MESMA ordem de kGeqFreqs, convenção X-Air
+// (1k25, 1k6, 2k5, 3k15, 6k3, 12k5 — SEM ponto; DIFERE de
+// autoEqFormatBandLabel, usado só para rótulos de UI).
+inline juce::String autoEqNativeGeqBandSuffix (int band)
 {
-    int band = 0;
-    double freqHz = 0.0;
-    double gainDb = 0.0;
-};
+    static const char* const kSuffixes[31] = {
+        "20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160",
+        "200", "250", "315", "400", "500", "630", "800", "1k", "1k25", "1k6",
+        "2k", "2k5", "3k15", "4k", "5k", "6k3", "8k", "10k", "12k5", "16k",
+        "20k"
+    };
 
-inline std::vector<AutoEqNativePeqBand> autoEqApproximateNativePeq (const std::array<float, 31>& gains)
+    if (band < 0 || band >= 31)
+        return {};
+
+    return juce::String (kSuffixes[band]);
+}
+
+inline juce::String autoEqNativeGeqAddress (int busIndex, int band)
 {
-    std::vector<AutoEqNativePeqBand> picked;
-    picked.reserve (4);
+    return autoEqOutputPrefix (busIndex) + "/geq/" + autoEqNativeGeqBandSuffix (band);
+}
 
-    // Índices ordenados por |ganho| (desempate: frequência mais baixa primeiro).
-    std::array<int, 31> order {};
-    std::iota (order.begin(), order.end(), 0);
-    std::stable_sort (order.begin(), order.end(), [&gains] (int a, int b)
+inline juce::String autoEqNativeEqOnAddress (int busIndex)
+{
+    return autoEqOutputPrefix (busIndex) + "/eq/on";
+}
+
+inline juce::String autoEqNativeEqModeAddress (int busIndex)
+{
+    return autoEqOutputPrefix (busIndex) + "/eq/mode";
+}
+
+inline juce::String autoEqNativeInsertOnAddress (int busIndex)
+{
+    return autoEqOutputPrefix (busIndex) + "/insert/on";
+}
+
+// Valores int de eq/mode: 0 = PEQ, 1 = GEQ, 2 = TEQ.
+inline constexpr int kAutoEqNativeModePeq = 0;
+inline constexpr int kAutoEqNativeModeGeq = 1;
+inline constexpr int kAutoEqNativeModeTeq = 2;
+
+// PEQ nativo não suporta 31 bandas → aplica como GEQ.
+inline int autoEqNativeModeValueFor (AutoEqMode m)
+{
+    switch (m)
     {
-        const float ga = std::abs (gains[(size_t) a]);
-        const float gb = std::abs (gains[(size_t) b]);
-
-        if (std::abs (ga - gb) < 0.001f)
-            return kGeqFreqs[a] < kGeqFreqs[b];   // empate: frequência menor primeiro
-
-        return ga > gb;
-    });
-
-    for (int i = 0; i < 4; ++i)
-    {
-        const int b = order[(size_t) i];
-
-        if (std::abs (gains[(size_t) b]) < 0.05f)
-            break;   // bandas irrelevantes não ocupam slot do PEQ nativo
-
-        AutoEqNativePeqBand nb;
-        nb.band = b;
-        nb.freqHz = kGeqFreqs[b];
-        // Mesmo limite do AutoEQ: corte até -15 dB, reforço até +3 dB.
-        nb.gainDb = juce::jlimit (-15.0, 3.0, (double) gains[(size_t) b]);
-        picked.push_back (nb);
+        case AutoEqMode::TEQ: return kAutoEqNativeModeTeq;
+        case AutoEqMode::PEQ:
+        case AutoEqMode::GEQ:
+        default:              return kAutoEqNativeModeGeq;
     }
-
-    std::sort (picked.begin(), picked.end(), [] (const AutoEqNativePeqBand& a,
-                                                 const AutoEqNativePeqBand& b)
-    {
-        return a.freqHz < b.freqHz;
-    });
-
-    return picked;
 }
 
-// Texto da aproximação sugerida para o PEQ nativo (diálogo de fallback do
-// Main LR): uma linha por banda escolhida, com frequência e ganho clampeado.
-inline juce::String autoEqNativePeqSuggestion (const std::array<float, 31>& gains)
+// Conversão quantizada do GEQ nativo (passo 0,5 dB; flat = 0.5):
+//   escrita: osc01 = round((db + 15) * 2) / 60
+//   leitura: db    = osc01 * 30 - 15
+inline float autoEqNativeGeqDbToOsc01 (float gainDb)
 {
-    const auto bands = autoEqApproximateNativePeq (gains);
-
-    if (bands.empty())
-        return juce::String::fromUTF8 ("(curva praticamente plana — nada a aplicar)");
-
-    juce::String text;
-
-    for (const auto& b : bands)
-        text += juce::String::fromUTF8 ("Banda ") + juce::String (b.band + 1)
-                + " (" + juce::String (b.freqHz, 1) + " Hz): "
-                + juce::String (b.gainDb, 1) + " dB\n";
-
-    return text;
+    const double clamped = juce::jlimit (-15.0, 15.0, (double) gainDb);
+    return (float) (std::lround ((clamped + 15.0) * 2.0) / 60.0);
 }
 
-// Exportação da curva de 31 bandas em CSV (caminho explícito de aplicação
-// manual/app oficial quando o OSC não suporta EQ de saída).
-inline juce::String autoEqExportGeqCsv (const std::array<float, 31>& gains)
+inline float autoEqNativeGeqOsc01ToDb (float osc01)
 {
-    juce::String csv ("band,freq_hz,gain_db\n");
+    return juce::jlimit (-15.0f, 15.0f, osc01) * 30.0f - 15.0f;
+}
+
+// Snapshot assíncrono do EQ nativo da saída (33 leituras: eq/on + eq/mode +
+// 31 bandas). `complete` só quando as 33 chegaram — NUNCA presumir flat.
+// O insert é lido à parte (aviso antes de medir; restaurado se desligado).
+struct AutoEqNativeSnapshot
+{
+    int busIndex = -1;
+    int eqOn = 0;
+    int eqMode = kAutoEqNativeModeGeq;
+    std::array<float, 31> gains {};        // osc01 como lido (0..1)
+    int readCount = 0;                     // quantas das 33 posições chegaram
+    bool complete = false;                 // readCount >= 33 (definido pela janela)
+    bool hasInsert = false;
+    bool insertOn = false;
+
+    bool isComplete() const { return complete && readCount >= 33; }
+};
+
+// Passo de escrita OSC do GEQ nativo (endereço real + valor).
+struct AutoEqNativeStep
+{
+    juce::String address;
+    float value = 0.0f;
+    bool asInt = false;
+};
+
+// Plano de APLICAR: 31 bandas (clamp +3/-15 dB, quantizado) → eq/mode
+// (GEQ/TEQ) → eq/on = 1. Total = 33 passos.
+inline std::vector<AutoEqNativeStep> autoEqBuildNativeApplySteps (int busIndex,
+                                                                  AutoEqMode mode,
+                                                                  const std::array<float, 31>& gainsDb)
+{
+    std::vector<AutoEqNativeStep> steps;
+    steps.reserve (33);
 
     for (int b = 0; b < 31; ++b)
-        csv += juce::String (b + 1) + "," + juce::String (kGeqFreqs[b], 1) + ","
-               + juce::String (juce::jlimit (-15.0f, 3.0f, gains[(size_t) b]), 2) + "\n";
+    {
+        // Limites do AutoEQ: corte até -15 dB, reforço até +3 dB.
+        const float db = juce::jlimit (-15.0f, 3.0f, gainsDb[(size_t) b]);
+        steps.push_back ({ autoEqNativeGeqAddress (busIndex, b),
+                           autoEqNativeGeqDbToOsc01 (db), false });
+    }
 
-    return csv;
+    steps.push_back ({ autoEqNativeEqModeAddress (busIndex),
+                       (float) autoEqNativeModeValueFor (mode), true });
+    steps.push_back ({ autoEqNativeEqOnAddress (busIndex), 1.0f, true });
+
+    return steps;
+}
+
+// Plano "ZERAR PARA MEDIR": 31 bandas flat (0.5) → eq/mode = GEQ → eq/on = 1.
+inline std::vector<AutoEqNativeStep> autoEqBuildNativeFlatSteps (int busIndex)
+{
+    std::vector<AutoEqNativeStep> steps;
+    steps.reserve (33);
+
+    for (int b = 0; b < 31; ++b)
+        steps.push_back ({ autoEqNativeGeqAddress (busIndex, b), 0.5f, false });
+
+    steps.push_back ({ autoEqNativeEqModeAddress (busIndex), (float) kAutoEqNativeModeGeq, true });
+    steps.push_back ({ autoEqNativeEqOnAddress (busIndex), 1.0f, true });
+
+    return steps;
+}
+
+// Plano de RESTAURAR: 31 bandas (osc01 do snapshot) → eq/mode original →
+// eq/on original. (O insert é restaurado à parte pela janela, se foi desligado
+// para medir.) Usa o busIndex do próprio snapshot.
+inline std::vector<AutoEqNativeStep> autoEqBuildNativeRestoreSteps (const AutoEqNativeSnapshot& snap)
+{
+    std::vector<AutoEqNativeStep> steps;
+    steps.reserve (33);
+
+    for (int b = 0; b < 31; ++b)
+        steps.push_back ({ autoEqNativeGeqAddress (snap.busIndex, b),
+                           juce::jlimit (0.0f, 1.0f, snap.gains[(size_t) b]), false });
+
+    steps.push_back ({ autoEqNativeEqModeAddress (snap.busIndex), (float) snap.eqMode, true });
+    steps.push_back ({ autoEqNativeEqOnAddress (snap.busIndex), (float) snap.eqOn, true });
+
+    return steps;
+}
+
+// Serializa o snapshot para o AppSettings (recuperação pós-queda).
+// Formato: "bus|eqOn|eqMode|readCount|g0,g1,...,g30|hasInsert|insertOn".
+inline juce::String autoEqNativeSnapshotToString (const AutoEqNativeSnapshot& s)
+{
+    juce::String out = juce::String (s.busIndex) + "|" + juce::String (s.eqOn) + "|"
+        + juce::String (s.eqMode) + "|" + juce::String (s.readCount) + "|";
+
+    for (int b = 0; b < 31; ++b)
+    {
+        if (b > 0)
+            out += ",";
+        out += juce::String (s.gains[(size_t) b], 5);
+    }
+
+    out += "|" + juce::String (s.hasInsert ? 1 : 0) + "|" + juce::String (s.insertOn ? 1 : 0);
+    return out;
+}
+
+inline AutoEqNativeSnapshot autoEqNativeSnapshotFromString (const juce::String& text)
+{
+    AutoEqNativeSnapshot s;
+    const auto parts = juce::StringArray::fromTokens (text, "|", "");
+
+    if (parts.size() < 6)
+        return s;
+
+    s.busIndex  = parts[0].getIntValue();
+    s.eqOn      = parts[1].getIntValue();
+    s.eqMode    = parts[2].getIntValue();
+    s.readCount = parts[3].getIntValue();
+
+    const auto gains = juce::StringArray::fromTokens (parts[4], ",", "");
+    for (int b = 0; b < juce::jmin (31, gains.size()); ++b)
+        s.gains[(size_t) b] = gains[b].getFloatValue();
+
+    s.hasInsert = parts[5].getIntValue() != 0;
+    s.insertOn  = parts.size() > 6 ? parts[6].getIntValue() != 0 : false;
+    s.complete  = s.readCount >= 33;
+    return s;
+}
+
+// Detalhe honesto da verificação nativa: contagem confirmada ou a lista EXATA
+// de endereços divergentes/sem resposta (tolerância 0,25 dB aplicada pela
+// janela antes de chamar isto).
+inline juce::String autoEqNativeVerifyDetail (int confirmed, int total,
+                                              const std::vector<juce::String>& divergent)
+{
+    if (divergent.empty())
+        return juce::String (confirmed) + "/" + juce::String (total)
+               + juce::String::fromUTF8 (" posições nativas confirmadas");
+
+    juce::String joined;
+
+    for (size_t i = 0; i < divergent.size(); ++i)
+    {
+        if (i > 0)
+            joined << ", ";
+        joined << divergent[i];
+    }
+
+    return juce::String::fromUTF8 ("DIVERGENTE/SEM RESPOSTA ") + juce::String (divergent.size())
+           + "/" + juce::String (total) + ": " + joined;
+}
+
+// Console X32/M32 BLOQUEIA o destino nativo (protocolo OSC diferente da
+// família X-Air/MR). Modelos vazios/desconhecidos passam (a janela trata com
+// cautela), mas X32/M32/XL32/XVIP/WING/SQ são recusados.
+inline bool autoEqNativeAllowedModel (const juce::String& consoleModel)
+{
+    const auto up = consoleModel.toUpperCase();
+    static const char* const kBlocked[] = { "X32", "M32", "XL32", "XVIP", "WING", "SQ-" };
+
+    for (const auto* b : kBlocked)
+        if (up.contains (b))
+            return false;
+
+    return true;
+}
+
+// Destino do AutoEQ: GEQ nativo da saída (PRIMÁRIO/padrão) ou Slot FX
+// (secundário, explícito).
+enum class AutoEqDestination { NativeGEQ, SlotFX };
+
+inline juce::String autoEqDestinationLabel (AutoEqDestination d)
+{
+    return d == AutoEqDestination::NativeGEQ
+               ? juce::String::fromUTF8 ("GEQ da saída")
+               : juce::String::fromUTF8 ("Slot FX");
 }
 
 inline AutoEqDeskStatus autoEqDeskStatusOnBypass (AutoEqDeskStatus lastApplied,

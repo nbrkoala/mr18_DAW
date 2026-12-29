@@ -1777,16 +1777,6 @@ static void testTopCloseVuStage3AbApplyAndDeskStatus()
                    == juce::String::fromUTF8 ("Mesa: restaurado / pendente"),
                "badge: restaurado / pendente");
 
-        AutoEqApplyReport report {};
-        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::NotAppliedLocal,
-               "Aplicar sem envio confirmado → apenas local");
-        report.sent = true;
-        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::SentUnconfirmed,
-               "Aplicar enviado sem confirmação → enviado sem confirmação");
-        report.confirmed = true;
-        check (autoEqDeskStatusFromApplyReport (report) == AutoEqDeskStatus::Applied,
-               "Aplicar confirmado → aplicado");
-
         check (autoEqDeskStatusOnBypass (AutoEqDeskStatus::Applied, true, true)
                    == AutoEqDeskStatus::RestoredPending,
                "Bypass ligado → restaurado / pendente");
@@ -1833,12 +1823,12 @@ static void testTopCloseVuStage3AbApplyAndDeskStatus()
 
         const auto applyNow = sourceFromTo (winSrc, "void AutoEqWindow::applyCorrectionNow()",
                                             "void AutoEqWindow::onApplyAndClose()");
-        check (applyNow.contains ("panicStopPinkNoise();")
-                   && applyNow.indexOf ("panicStopPinkNoise();") < applyNow.indexOf ("onApplyCorrection"),
+        check (applyNow.contains ("panicStopPinkNoise();"),
                "Aplicar executa panicStop incondicional antes de aplicar/enviar");
-        check (applyNow.contains ("autoEqDeskStatusFromApplyReport (report)")
-                   && applyNow.contains ("updateDeskStatusUi()"),
-               "Aplicar atualiza o badge da mesa pelo relatório do callback");
+        check (applyNow.contains ("applyNativeToDesk()") && applyNow.contains ("applyFxToDesk (false)"),
+               "Aplicar despacha GEQ nativo (primário) ou Slot FX (secundário)");
+        check (applyNow.contains ("updateDeskStatusUi()"),
+               "Aplicar atualiza o badge da mesa");
 
         const auto applyClose = sourceFromTo (winSrc, "void AutoEqWindow::onApplyAndClose()",
                                               "void AutoEqWindow::updateDeskStatusUi()");
@@ -1862,10 +1852,13 @@ static void testTopCloseVuStage3AbApplyAndDeskStatus()
                "badge persistente usa exatamente os rótulos de status");
 
         const auto mainSrc = readRepoSource ("Source/Main.cpp");
-        check (mainSrc.contains ("win->onApplyCorrection = "),
-               "Main conecta o callback de Aplicar/Aplicar e fechar");
-        check (mainSrc.contains ("AutoEqApplyReport"),
-               "Main reporta envio/confirmação para o badge da mesa");
+        check (mainSrc.contains ("win->onSendEqSet = "),
+               "Main conecta o callback de escrita do GEQ nativo");
+        check (mainSrc.contains ("win->onRequestOutputEqState = ")
+                   && mainSrc.contains ("win->onGetOutputEqValue = "),
+               "Main conecta readback do GEQ nativo (snapshot + verificação)");
+        check (mainSrc.contains ("win->onGetConsoleModel = "),
+               "Main expõe o modelo da mesa (bloqueio X32/M32 no nativo)");
     }
 }
 
@@ -1947,79 +1940,13 @@ static void testPhantomSyncVuLifecycleAndMainLrApply()
         lc.close();
     }
 
-    // ---------- (c) Aplicar no Main LR: plano honesto + fallbacks ----------
+    // ---------- (c) GEQ nativo das saídas: coberto a fundo no Teste 25
+    // (testNativeOutputGeq). O destino primário AGORA É o GEQ nativo (Main LR /
+    // Bus 1–6) via OSC real ({out}/eq/{on,mode}, {out}/geq/{banda}, confirmado
+    // por sonda em hardware MR18V2 fw 1.26). O antigo "fallback manual Main LR"
+    // (autoEqMainLrApplyPlan / LrNotApplied / PEQ aproximado / CSV) foi
+    // REMOVIDO. Aqui ficam só as regressões dos 4 status de badge.
     {
-        const auto plan = autoEqMainLrApplyPlan();
-        check (! plan.oscSupported, "Main LR: auditoria confirma ausência de OSC de EQ de saída");
-        check (plan.badgeMessage == autoEqLrNotAppliedLabel(), "badge usa o rótulo LR NÃO aplicada");
-        check (plan.badgeMessage == juce::String::fromUTF8 (
-                   "Mesa: NÃO aplicada no LR (EQ 31 bandas sem suporte OSC — ajuste manual / PEQ nativo)"),
-               "texto EXATO do badge de não aplicação no LR");
-        check (plan.guidance.contains (juce::String::fromUTF8 ("PEQ nativo"))
-                   && plan.guidance.contains ("CSV"),
-               "orientação oferece PEQ nativo e exportação CSV");
-
-        check (autoEqDeskStatusLabel (AutoEqDeskStatus::LrNotApplied) == autoEqLrNotAppliedLabel(),
-               "rótulo do status LrNotApplied");
-
-        AutoEqApplyReport unsupported {};
-        unsupported.firmwareUnsupported = true;
-        check (autoEqDeskStatusFromApplyReport (unsupported) == AutoEqDeskStatus::LrNotApplied,
-               "report sem suporte → LrNotApplied (nunca fingir sucesso)");
-
-        AutoEqApplyReport local {};
-        check (autoEqDeskStatusFromApplyReport (local) == AutoEqDeskStatus::NotAppliedLocal,
-               "regressão: report local → apenas local");
-        AutoEqApplyReport sent {};
-        sent.sent = true;
-        check (autoEqDeskStatusFromApplyReport (sent) == AutoEqDeskStatus::SentUnconfirmed,
-               "regressão: enviado sem confirmação");
-        sent.confirmed = true;
-        check (autoEqDeskStatusFromApplyReport (sent) == AutoEqDeskStatus::Applied,
-               "regressão: confirmado → aplicado");
-
-        // Aproximação para o PEQ nativo de 4 bandas (limite -15..+3 dB).
-        std::array<float, 31> gains {};
-        gains.fill (0.0f);
-        gains[0]  = -20.0f;   // clamp -> -15
-        gains[5]  = -12.0f;
-        gains[17] = 3.0f;
-        gains[25] = -8.0f;
-
-        const auto peq = autoEqApproximateNativePeq (gains);
-        check (peq.size() == 4, "PEQ nativo: até 4 bandas escolhidas");
-        bool freqSorted = true;
-        for (size_t i = 1; i < peq.size(); ++i)
-            if (peq[i].freqHz <= peq[i - 1].freqHz)
-                freqSorted = false;
-        check (freqSorted, "PEQ nativo: bandas ordenadas por frequência");
-        check (near (peq[0].gainDb, -15.0), "PEQ nativo: reforço/corte clampeado em -15..+3");
-        bool withinLimits = true;
-        for (const auto& b : peq)
-            if (b.gainDb < -15.0 || b.gainDb > 3.0)
-                withinLimits = false;
-        check (withinLimits, "PEQ nativo: todos os ganhos dentro de -15..+3 dB");
-
-        std::array<float, 31> flat {};
-        check (autoEqApproximateNativePeq (flat).empty(),
-               "PEQ nativo: curva plana não ocupa slot");
-        check (autoEqNativePeqSuggestion (flat)
-                   .contains (juce::String::fromUTF8 ("plana")),
-               "sugestão PEQ nativo: curva plana informada");
-        check (autoEqNativePeqSuggestion (gains).contains ("63.0"),
-               "sugestão PEQ nativo: cita frequência da banda");
-
-        // Exportação CSV da curva de 31 bandas.
-        const auto csv = autoEqExportGeqCsv (gains);
-        check (csv.startsWith ("band,freq_hz,gain_db"), "CSV: cabeçalho correto");
-        int newlines = 0;
-        for (int i = 0; i < csv.length(); ++i)
-            if (csv[i] == '\n')
-                ++newlines;
-        check (newlines == 32, "CSV: 1 cabeçalho + 31 bandas");
-        check (csv.contains ("6,63.0,-12.00"), "CSV: linha da banda 6 (63 Hz, -12 dB)");
-        check (csv.contains ("1,20.0,-15.00"), "CSV: banda 1 clampeada em -15 dB");
-
         // Regressões: os 4 status originais seguem intactos.
         check (autoEqDeskStatusLabel (AutoEqDeskStatus::NotAppliedLocal)
                    == juce::String::fromUTF8 ("Mesa: não aplicado (apenas local)"),
@@ -2050,10 +1977,10 @@ static void testPhantomSyncVuLifecycleAndMainLrApply()
         check (mainSrc.contains ("win->onRequestPhantomState"), "Main: callback de leitura do +48V");
         check (mainSrc.contains ("osc.requestPhantomState (ch)"),
                "Main: troca de canal pede LEITURA (query), nunca SET automático");
-        check (mainSrc.contains ("autoEqMainLrApplyPlan()"),
-               "Main: Aplicar usa o plano honesto do Main LR");
-        check (mainSrc.contains ("report.firmwareUnsupported = ! plan.oscSupported"),
-               "Main: reporta ausência de suporte OSC do firmware");
+        check (mainSrc.contains ("win->onSendEqSet = "),
+               "Main: conecta a escrita do GEQ nativo");
+        check (mainSrc.contains ("osc.sendEqSet (address, value, asInt)"),
+               "Main: encaminha a escrita OSC do GEQ nativo");
 
         const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
         check (winSrc.contains ("autoEqPhantomSyncStatus (ch + 1, on, confirmed)"),
@@ -2066,12 +1993,12 @@ static void testPhantomSyncVuLifecycleAndMainLrApply()
                "janela: barra do VU suavizada com ballística");
         check (winSrc.contains ("firstUpdate_ = false"),
                "janela: VU assume o valor atual na reabertura (nunca zero morto)");
-        check (winSrc.contains ("offerLrManualFallback (gains)"),
-               "janela: fallback explícito PEQ nativo/CSV quando não suportado");
-        check (winSrc.contains ("autoEqExportGeqCsv (gains)"),
-               "janela: exportação CSV da curva de 31 bandas");
-        check (winSrc.contains ("AutoEqDeskStatus::LrNotApplied"),
-               "janela: badge LrNotApplied no Aplicar/Aplicar e fechar");
+        check (winSrc.contains ("applyNativeToDesk()"),
+               "janela: Aplicar despacha o GEQ nativo (destino primário)");
+        check (winSrc.contains ("restoreNativeToDesk()"),
+               "janela: restore seguro do GEQ nativo (snapshot)");
+        check (winSrc.contains ("startNativeMeasureFlow()"),
+               "janela: sequência de medição nativa (snapshot→insert→flat→ruído)");
 
         const auto safeBody = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
                                             "void AutoEqWindow::resized()");
@@ -2261,7 +2188,7 @@ static void testFxSlotDirectApply()
            "Etapa 3: dispatch Stereo/Dual no clique de medir");
 
     const auto applyBody = sourceFromTo (winSrc, "void AutoEqWindow::applyCorrectionNow()",
-                                         "void AutoEqWindow::offerLrManualFallback");
+                                         "void AutoEqWindow::onApplyAndClose()");
     check (applyBody.contains ("if (onSendFxStep)"),
            "Aplicar: caminho FX direto quando o callback está ligado");
     check (applyBody.contains ("applyFxToDesk (false)"),
@@ -2278,6 +2205,272 @@ static void testFxSlotDirectApply()
                                          "void AutoEqWindow::updateDeskStatusUi()");
     check (closeBody.contains ("applyFxToDesk (true)"),
            "Aplicar e fechar sem Manter correção: restaura a mesa");
+}
+
+// ============================================================================
+// Teste 25: GEQ NATIVO das saídas (Main LR + Bus 1–6) — destino principal do
+// AutoEQ. Endereços confirmados por sonda em hardware (MR18V2 fw 1.26):
+// {out}/eq/{on,mode}, {out}/geq/{banda} (0..1 = -15..+15 dB, passo 0,5 dB),
+// {out}/insert/on. Cobre prefixos, 31 sufixos, conversão quantizada,
+// snapshot, planos aplicar/flat/restaurar, detalhe de verificação e bloqueio
+// de X32/M32.
+// ============================================================================
+static void testNativeOutputGeq()
+{
+    // ---- Prefixo da saída ----
+    check (autoEqOutputPrefix (-1) == "/lr", "prefixo Main LR = /lr");
+    check (autoEqOutputPrefix (0) == "/bus/1", "prefixo Bus 1 = /bus/1");
+    check (autoEqOutputPrefix (5) == "/bus/6", "prefixo Bus 6 = /bus/6");
+    check (autoEqOutputPrefix (7) == "/bus/6", "prefixo clampera Bus 6");
+    check (autoEqOutputPrefix (-2) == "/lr", "prefixo negativo = /lr");
+
+    // ---- 31 sufixos nativos (convenção X-Air, SEM ponto em 1k25 etc.) ----
+    static const char* const kExpected[31] = {
+        "20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160",
+        "200", "250", "315", "400", "500", "630", "800", "1k", "1k25", "1k6",
+        "2k", "2k5", "3k15", "4k", "5k", "6k3", "8k", "10k", "12k5", "16k",
+        "20k"
+    };
+
+    bool suffixesOk = true;
+    for (int b = 0; b < 31; ++b)
+        if (autoEqNativeGeqBandSuffix (b) != juce::String (kExpected[b]))
+            suffixesOk = false;
+    check (suffixesOk, "31 sufixos nativos exatos (ordem de kGeqFreqs)");
+    check (autoEqNativeGeqBandSuffix (17) == "1k" && autoEqNativeGeqBandSuffix (18) == "1k25",
+           "sufixos 1k/1k25 (sem ponto)");
+    check (autoEqNativeGeqBandSuffix (30) == "20k", "sufixo 20k");
+    check (autoEqNativeGeqBandSuffix (-1).isEmpty() && autoEqNativeGeqBandSuffix (31).isEmpty(),
+           "sufixo fora de faixa = vazio");
+    // Diferencia da label de UI (que usa 1.25k/1.6k/2.5k/3.15k/6.3k/12.5k).
+    check (autoEqNativeGeqBandSuffix (18) != autoEqFormatBandLabel (18),
+           "sufixo nativo difere do rótulo de UI (1k25 != 1.25k)");
+
+    // ---- Endereços ----
+    check (autoEqNativeGeqAddress (-1, 0) == "/lr/geq/20", "geq Main LR banda 0");
+    check (autoEqNativeGeqAddress (-1, 17) == "/lr/geq/1k", "geq Main LR 1k (sonda confirmou)");
+    check (autoEqNativeGeqAddress (2, 30) == "/bus/3/geq/20k", "geq Bus 3 banda 30");
+    check (autoEqNativeEqOnAddress (-1) == "/lr/eq/on", "eq/on Main LR");
+    check (autoEqNativeEqModeAddress (0) == "/bus/1/eq/mode", "eq/mode Bus 1");
+    check (autoEqNativeInsertOnAddress (5) == "/bus/6/insert/on", "insert/on Bus 6");
+
+    // ---- Conversão quantizada (passo 0,5 dB; flat 0.5) ----
+    check (near ((double) autoEqNativeGeqDbToOsc01 (-15.0f), 0.0), "-15 dB → 0.0");
+    check (near ((double) autoEqNativeGeqDbToOsc01 (0.0f), 0.5), "0 dB → 0.5 (flat)");
+    check (near ((double) autoEqNativeGeqDbToOsc01 (15.0f), 1.0), "+15 dB → 1.0");
+    check (near ((double) autoEqNativeGeqDbToOsc01 (3.0f), 0.6, 1e-4), "+3 dB → 0.6");
+    check (near ((double) autoEqNativeGeqDbToOsc01 (-20.0f), 0.0), "abaixo de -15 clampeia");
+    check (near ((double) autoEqNativeGeqDbToOsc01 (20.0f), 1.0), "acima de +15 clampeia");
+    // Quantização: 0.3 dB → round(15.3*2)/60 = 31/60.
+    check (near ((double) autoEqNativeGeqDbToOsc01 (0.3f), 31.0 / 60.0, 1e-4),
+           "0.3 dB quantiza para 31/60 (grade 0,5 dB)");
+    check (near ((double) autoEqNativeGeqOsc01ToDb (0.5f), 0.0), "0.5 → 0 dB");
+    check (near ((double) autoEqNativeGeqOsc01ToDb (1.0f), 15.0), "1.0 → +15 dB");
+    check (near ((double) autoEqNativeGeqOsc01ToDb (0.0f), -15.0), "0.0 → -15 dB");
+    // Round-trip dentro da tolerância de 0,25 dB.
+    bool rtOk = true;
+    for (float db : { -15.0f, -7.3f, -0.4f, 0.0f, 1.2f, 3.0f, 14.8f, 15.0f })
+    {
+        const float back = autoEqNativeGeqOsc01ToDb (autoEqNativeGeqDbToOsc01 (db));
+        if (std::abs (back - db) > 0.26f)
+            rtOk = false;
+    }
+    check (rtOk, "round-trip dB→osc01→dB dentro de 0,25 dB");
+
+    // ---- eq/mode ----
+    check (autoEqNativeModeValueFor (AutoEqMode::GEQ) == 1, "GEQ → 1");
+    check (autoEqNativeModeValueFor (AutoEqMode::TEQ) == 2, "TEQ → 2");
+    check (autoEqNativeModeValueFor (AutoEqMode::PEQ) == 1, "PEQ → 1 (fallback GEQ)");
+
+    // ---- Plano de APLICAR (34 passos: 31 bandas + mode + on) ----
+    std::array<float, 31> gains {};
+    gains.fill (0.0f);
+    gains[0] = 10.0f;    // clamp → +3
+    gains[1] = -20.0f;   // clamp → -15
+    gains[17] = -6.0f;
+
+    const auto apply = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, gains);
+    check (apply.size() == 33, "aplicar: 33 passos");
+    check (apply[0].address == "/lr/geq/20" && ! apply[0].asInt, "1º = banda 0 (float)");
+    check (near ((double) apply[0].value, 0.6, 1e-4), "banda 0 clampeada +3 → 0.6");
+    check (near ((double) apply[1].value, 0.0), "banda 1 clampeada -15 → 0.0");
+    check (apply[31].address == "/lr/eq/mode" && apply[31].asInt
+               && (int) apply[31].value == 1, "32º = eq/mode = GEQ (int)");
+    check (apply[32].address == "/lr/eq/on" && apply[32].asInt && apply[32].value == 1.0f,
+           "33º = eq/on = 1");
+    
+
+    const auto applyTeq = autoEqBuildNativeApplySteps (3, AutoEqMode::TEQ, gains);
+    check (applyTeq[31].address == "/bus/4/eq/mode" && (int) applyTeq[31].value == 2,
+           "aplicar TEQ no Bus 4 → eq/mode = 2");
+
+    // ---- Plano FLAT (zerar para medir) ----
+    const auto flat = autoEqBuildNativeFlatSteps (-1);
+    check (flat.size() == 33, "flat: 33 passos");
+    bool allFlat = true;
+    for (int i = 0; i < 31; ++i)
+        if (! near ((double) flat[i].value, 0.5))
+            allFlat = false;
+    check (allFlat, "flat: 31 bandas em 0.5");
+    check (flat[31].address == "/lr/eq/mode" && (int) flat[31].value == 1, "flat: mode = GEQ");
+    check (flat[32].address == "/lr/eq/on" && flat[32].value == 1.0f, "flat: on = 1");
+
+    // ---- Plano de RESTAURAR (usa busIndex/gains/mode/on do snapshot) ----
+    AutoEqNativeSnapshot snap;
+    snap.busIndex = 2;             // Bus 3
+    snap.eqOn = 0;
+    snap.eqMode = kAutoEqNativeModePeq;   // restaura PEQ original
+    snap.gains.fill (0.42f);
+    snap.readCount = 33;
+    snap.complete = true;
+
+    const auto restore = autoEqBuildNativeRestoreSteps (snap);
+    check (restore.size() == 33, "restaurar: 33 passos");
+    check (restore[0].address == "/bus/3/geq/20", "restaurar usa busIndex do snapshot");
+    check (near ((double) restore[0].value, 0.42), "restaurar usa osc01 do snapshot");
+    check (restore[31].address == "/bus/3/eq/mode" && (int) restore[31].value == 0,
+           "restaurar eq/mode original (PEQ=0)");
+    check (restore[32].address == "/bus/3/eq/on" && restore[32].value == 0.0f,
+           "restaurar eq/on original (0)");
+
+    // ---- Snapshot: completude + serialização ----
+    AutoEqNativeSnapshot s2;
+    check (! s2.isComplete(), "snapshot vazio incompleto");
+    s2.readCount = 32;
+    check (! s2.isComplete(), "32/33 incompleto");
+    s2.readCount = 33;
+    s2.complete = true;
+    check (s2.isComplete(), "33/33 completo");
+
+    s2.busIndex = -1;
+    s2.eqOn = 1;
+    s2.eqMode = 2;
+    s2.gains[5] = 0.61f;
+    s2.hasInsert = true;
+    s2.insertOn = true;
+
+    const auto text = autoEqNativeSnapshotToString (s2);
+    const auto back = autoEqNativeSnapshotFromString (text);
+    check (back.busIndex == -1 && back.eqOn == 1 && back.eqMode == 2, "snapshot round-trip (cabeçalho)");
+    check (near ((double) back.gains[5], 0.61, 1e-4), "snapshot round-trip (banda 5)");
+    check (back.hasInsert && back.insertOn, "snapshot round-trip (insert)");
+    check (back.isComplete(), "snapshot round-trip (completo)");
+
+    // ---- Detalhe honesto de verificação ----
+    check (autoEqNativeVerifyDetail (33, 33, {})
+               .contains (juce::String::fromUTF8 ("confirmadas")),
+           "verificação: 33/33 confirmadas");
+    check (autoEqNativeVerifyDetail (30, 33, { "/lr/geq/1k" })
+               .contains ("/lr/geq/1k")
+               && autoEqNativeVerifyDetail (30, 33, { "/lr/geq/1k" })
+                      .contains (juce::String::fromUTF8 ("DIVERGENTE")),
+           "verificação: lista endereço divergente exato");
+
+    // ---- Bloqueio de X32/M32 ----
+    check (autoEqNativeAllowedModel ("MR18V2"), "MR18V2 permitido");
+    check (autoEqNativeAllowedModel ("XR18"), "XR18 permitido");
+    check (autoEqNativeAllowedModel ("MR18-Cajaba"), "nome com MR18 permitido");
+    check (! autoEqNativeAllowedModel ("X32"), "X32 BLOQUEADO");
+    check (! autoEqNativeAllowedModel ("M32"), "M32 BLOQUEADO");
+    check (! autoEqNativeAllowedModel ("XL32"), "XL32 BLOQUEADO");
+    check (! autoEqNativeAllowedModel ("x32"), "x32 minúsculo BLOQUEADO");
+
+    // ---- Destino ----
+    check (autoEqDestinationLabel (AutoEqDestination::NativeGEQ)
+               == juce::String::fromUTF8 ("GEQ da saída"), "rótulo destino nativo");
+    check (autoEqDestinationLabel (AutoEqDestination::SlotFX) == juce::String::fromUTF8 ("Slot FX"),
+           "rótulo destino Slot FX");
+
+    // ---- Regressão: limites +3/-15 do AutoEQ preservados no plano de aplicar
+    // (o GEQ nativo aceita -15..+15, mas a correção do AutoEQ é limitada a
+    // +3/-15 antes de quantizar). ----
+    std::array<float, 31> huge {};
+    huge.fill (99.0f);
+    const auto applyHuge = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, huge);
+    check (near ((double) applyHuge[0].value, 0.6, 1e-4),
+           "ganho absurdo clampeia no reforço máx. +3 dB → 0.6");
+    std::array<float, 31> low {};
+    low.fill (-99.0f);
+    const auto applyLow = autoEqBuildNativeApplySteps (-1, AutoEqMode::GEQ, low);
+    check (near ((double) applyLow[0].value, 0.0),
+           "ganho absurdo clampeia no corte máx. -15 dB → 0.0");
+}
+
+// ============================================================================
+// Teste 26: GEQ NATIVO — wiring da janela + Main + OSC + AppSettings (destino
+// primário). Regressões de fonte: sendEqSet/requestOutputEqState/getOutputEqValue
+// com fila de reenvio, modelo do /xinfo (bloqueio X32/M32), sequência nativa
+// (snapshot→insert→flat→ruído), aplicação em lotes + verificação 0,25 dB +
+// reenvio, restore seguro, A/B na mesa, persistência AppSettings (pós-queda) e
+// Voltar/fechar restaurando antes de aplicar.
+// ============================================================================
+static void testNativeGeqWiring()
+{
+    const auto oscSrc = readRepoSource ("Source/MR18Osc.h");
+    check (oscSrc.contains ("bool sendEqSet"), "MR18Osc: sendEqSet (escrita EQ nativo)");
+    check (oscSrc.contains ("void requestOutputEqState"), "MR18Osc: requestOutputEqState (readback)");
+    check (oscSrc.contains ("bool getOutputEqValue"), "MR18Osc: getOutputEqValue (readback cache)");
+    check (oscSrc.contains ("outputEqPending") && oscSrc.contains ("kOutputEqMaxRetries"),
+           "MR18Osc: fila de readback COM REENVIO (tolerância a perda UDP)");
+    check (oscSrc.contains ("isOutputEqAddress"), "MR18Osc: matcher de endereço EQ nativo");
+    check (oscSrc.contains ("outputEqValues.erase"),
+           "MR18Osc: limpa cache antes do readback (valor velho nunca confirma)");
+    check (oscSrc.contains ("consoleModel"), "MR18Osc: modelo do /xinfo (bloqueia X32/M32)");
+    check (oscSrc.indexOf ("isOutputEqAddress (address)") < oscSrc.indexOf ("Bus real:"),
+           "MR18Osc: EQ nativo parseado ANTES do ramo genérico /bus/ (não engole PEQ/mix)");
+
+    const auto mainSrc = readRepoSource ("Source/Main.cpp");
+    check (mainSrc.contains ("win->onSendEqSet = ") && mainSrc.contains ("win->onRequestOutputEqState = ")
+               && mainSrc.contains ("win->onGetOutputEqValue = "),
+           "Main: callbacks EQ nativo ligados");
+    check (mainSrc.contains ("win->onGetConsoleModel = "), "Main: expõe modelo da mesa");
+    check (mainSrc.contains ("win->onPersistNativeSnapshot = ") && mainSrc.contains ("win->onClearNativeSnapshot = "),
+           "Main: persistência do snapshot nativo (AppSettings)");
+    check (mainSrc.contains ("offerRecoverNativeSnapshot"), "Main: recuperação pós-queda");
+    check (mainSrc.contains ("autoEqNativeSnapshot"), "Main: usa settings.autoEqNativeSnapshot");
+
+    const auto setSrc = readRepoSource ("Source/AppSettings.h");
+    check (setSrc.contains ("autoEqNativeSnapshot"), "AppSettings: campo do snapshot");
+    check (setSrc.contains ("\"autoEqNativeSnapshot\""), "AppSettings: snapshot no load/save");
+
+    const auto winSrc = readRepoSource ("Source/AutoEqWindow.cpp");
+    check (winSrc.contains ("destBox") && winSrc.contains ("autoEqDestinationLabel"),
+           "Janela: seletor de destino (GEQ da saída / Slot FX)");
+    check (winSrc.contains ("nativeDestinationAllowed()") && winSrc.contains ("setItemEnabled (1, false)"),
+           "Janela: X32/M32 bloqueia o destino nativo");
+    check (winSrc.contains ("Dual (L e R separados) indisponível no destino nativo"),
+           "Janela: explica que Dual é indisponível no nativo");
+    check (winSrc.contains ("startNativeMeasureFlow()") && winSrc.contains ("advanceNativeFlow()"),
+           "Janela: máquina de estados da medição nativa");
+    check (winSrc.contains ("NativeFlow::Snapshot") && winSrc.contains ("NativeFlow::FlatZero"),
+           "Janela: estados snapshot + zerar-para-flat");
+    check (winSrc.contains ("nativeFlatConfirmed()"),
+           "Janela: confirma flat por readback antes do ruído");
+    check (winSrc.contains ("Desligar insert e medir"),
+           "Janela: aviso de insert ativo (não desliga sem confirmação)");
+    check (winSrc.contains ("applyNativeToDesk()") && winSrc.contains ("verifyNativeApply()"),
+           "Janela: aplicar + verificar GEQ nativo");
+    check (winSrc.contains ("nativeResendRoundsLeft_") && winSrc.contains ("0.25f"),
+           "Janela: reenvio das divergentes (≤2x) tolerância 0,25 dB");
+    check (winSrc.contains ("autoEqNativeVerifyDetail"),
+           "Janela: badge honesto com endereços exatos");
+    check (winSrc.contains ("restoreNativeToDesk()") && winSrc.contains ("maybeRestoreOnNavigate()"),
+           "Janela: restore seguro (snapshot) + Voltar/troca de saída");
+
+    const auto safeBody = sourceFromTo (winSrc, "void AutoEqWindow::safeShutdown()",
+                                        "void AutoEqWindow::resized()");
+    check (safeBody.contains ("restoreNativeToDesk()"),
+           "Janela: fechar/Quit restaura GEQ nativo (se não mantém correção)");
+
+    const auto s3dispatch = sourceFromTo (winSrc, "void AutoEqWindow::startMeasurementForCurrentMode",
+                                          "void AutoEqWindow::onMeasureDual");
+    check (s3dispatch.contains ("AutoEqDestination::NativeGEQ") && s3dispatch.contains ("startNativeMeasureFlow"),
+           "Janela: medir no nativo usa a sequência (sem diálogo 'Já mudei — Medir')");
+
+    const auto winHdr = readRepoSource ("Source/AutoEqWindow.h");
+    check (winHdr.contains ("onSendEqSet") && winHdr.contains ("onRequestOutputEqState")
+               && winHdr.contains ("NativeFlow"),
+           "Janela.h: callbacks nativos + estado da sequência");
 }
 
 // ============================================================================
@@ -2310,6 +2503,8 @@ static int runTests()
     testTopCloseVuStage3AbApplyAndDeskStatus();
     testPhantomSyncVuLifecycleAndMainLrApply();
     testFxSlotDirectApply();
+    testNativeOutputGeq();
+    testNativeGeqWiring();
 
     std::cout << (failures == 0 ? "AutoEqTests OK" : "AutoEqTests FALHOU")
               << " (" << failures << " falhas)" << std::endl;

@@ -59,6 +59,12 @@ struct AppSettings
     // LoopbackDialog mostrar o resumo da rota ativa sem abrir o painel.
     String inOutRoutingState;
 
+    // Snapshot do GEQ NATIVO da saída pendente de restauração (AutoEQ).
+    // Gravado ANTES de zerar o GEQ para medir; se o app cair, a próxima
+    // abertura oferece restaurar. Limpo após restaurar ou confirmar a correção.
+    // Formato: autoEqNativeSnapshotToString() ("bus|eqOn|eqMode|readCount|g0..g30|hasInsert|insertOn").
+    String autoEqNativeSnapshot;
+
     static File file() { return appDataDir().getChildFile ("settings.xml"); }
 
     static File metronomeDir()
@@ -109,6 +115,7 @@ struct AppSettings
             loopbackDestination = xml->getIntAttribute ("loopbackDestination", 0);
             inOutPresets = xml->getStringAttribute ("inOutPresets");
             inOutRoutingState = xml->getStringAttribute ("inOutRoutingState");
+            autoEqNativeSnapshot = xml->getStringAttribute ("autoEqNativeSnapshot");
         }
 
         if (recordingsFolder == File())
@@ -155,6 +162,7 @@ struct AppSettings
         x.setAttribute ("loopbackDestination", loopbackDestination);
         x.setAttribute ("inOutPresets", inOutPresets);
         x.setAttribute ("inOutRoutingState", inOutRoutingState);
+        x.setAttribute ("autoEqNativeSnapshot", autoEqNativeSnapshot);
 
         // Escrita atômica (temp + rename na mesma pasta): crash no meio não
         // corrompe o settings.xml inteiro (antes: truncate in-place a cada tecla).

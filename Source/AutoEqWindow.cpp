@@ -577,6 +577,25 @@ void AutoEqWindow::reopen()
     fxBadgeDetail_.clear();
     fxCachedSnapshot_ = AutoEqFxSnapshot {};
 
+    // GEQ nativo (destino primário): correção (fxCorrL_, já zerada acima),
+    // snapshot, sequência, verificação e badge zerados. A SELEÇÃO de destino é
+    // preferência do usuário e é mantida (X32/M32 é bloqueado na Etapa 1).
+    nativeFlow_ = NativeFlow::Idle;
+    nativeSnapshot_ = AutoEqNativeSnapshot {};
+    nativeDeskModified_ = false;
+    nativeApplied_ = false;
+    nativeInsertAsked_ = false;
+    nativeBusAsked_ = -99;
+    nativeMeasureAfterReady_ = false;
+    nativeApplyInFlight_ = false;
+    nativeVerifyPending_ = false;
+    nativeResendRoundsLeft_ = 2;
+    nativeVerifyBad_.clear();
+    nativeVerifyConfirmed_ = 0;
+    nativeBadgeDetail_.clear();
+    nativeSendQueue_.clear();
+    nativeSendBatchIdx_ = 0;
+
     model_.reset();
     showStage1();
 
@@ -1007,6 +1026,15 @@ void AutoEqWindow::safeShutdown()
     engine_.stop();
     lifecycle_.panicStopPinkNoise();
     cancelAutoGain();
+
+    // GEQ nativo: se a mesa foi alterada (flat p/ medir ou correção aplicada)
+    // e a correção NÃO será mantida ao sair, restaura o snapshot ANTES de
+    // liberar os recursos (fechar no X / Quit / requestQuit). Idempotente —
+    // onApplyAndClose já restaura quando "Manter correção ao sair" está off.
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeDeskModified_
+        && (! nativeApplied_ || ! keepCorrection_))
+        restoreNativeToDesk();
+
     lifecycle_.close();   // detach + restore seguro UMA vez (canal RTA mutado)
 
     // Liberação total dos recursos temporários do AutoEQ: nenhuma referência
@@ -1089,6 +1117,52 @@ void AutoEqWindow::timerCallback()
             refreshFxReadbackSnapshot();
             fxSnapshotTaken_ = true;
         }
+    }
+
+    // ---- GEQ NATIVO (destino primário): dreno de lotes da aplicação,
+    // reverificação por readback e máquina de estados da medição. Tudo aqui na
+    // message thread (sem sleep/lock); os writes OSC são fire-and-forget. ----
+    if (destination_ == AutoEqDestination::NativeGEQ && onSendEqSet)
+    {
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+
+        // 1) Drena a fila de aplicação em lotes pequenos (8/tick, sem sleep).
+        if (! nativeSendQueue_.empty())
+        {
+            int sent = 0;
+            while (nativeSendBatchIdx_ < (int) nativeSendQueue_.size() && sent < 8)
+            {
+                const auto& s = nativeSendQueue_[(size_t) nativeSendBatchIdx_++];
+                onSendEqSet (s.address, s.value, s.asInt);
+                ++sent;
+            }
+
+            if (nativeSendBatchIdx_ >= (int) nativeSendQueue_.size())
+            {
+                const bool wasApplying = nativeApplyInFlight_;
+                nativeSendQueue_.clear();
+                nativeSendBatchIdx_ = 0;
+                nativeApplyInFlight_ = false;
+
+                // Fila esvaziada: se era aplicação, pede readback e agenda a
+                // reverificação (tolerância 0,25 dB + reenvio das divergentes).
+                if (wasApplying)
+                {
+                    if (onRequestOutputEqState)
+                        onRequestOutputEqState (nativeBusIndex());
+
+                    nativeVerifyPending_ = true;
+                    nativeVerifyDeadlineMs_ = nowMs + 1500.0;
+                }
+            }
+        }
+
+        // 2) Verifica a aplicação quando o readback teve tempo de chegar.
+        if (nativeVerifyPending_ && nowMs >= nativeVerifyDeadlineMs_)
+            verifyNativeApply();
+
+        // 3) Máquina de estados da medição (snapshot → insert → flat → ruído).
+        advanceNativeFlow();
     }
 
     updateMeters();
@@ -1342,7 +1416,7 @@ void AutoEqWindow::showStage1()
     modeLabel->setText (juce::String::fromUTF8 ("Modo de EQ:"), juce::dontSendNotification);
     modeLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
     panel->addAndMakeVisible (modeLabel);
-    modeLabel->setBounds (20, 184, 110, 24);
+    modeLabel->setBounds (20, 184, 88, 24);
 
     auto* modeBox = new juce::ComboBox();
     modeBox->addItem (juce::String::fromUTF8 ("PEQ"), 1);
@@ -1356,78 +1430,170 @@ void AutoEqWindow::showStage1()
         autoEqModeStore().setModeFor (model_.output (currentOutputIndex_).busIndex, m);
     };
     panel->addAndMakeVisible (modeBox);
-    modeBox->setBounds (140, 184, 120, 26);
+    modeBox->setBounds (110, 184, 92, 26);
 
-    // Slot FX (FX 1..FX 4) + modo de aplicação direta na Midas MR18:
-    //  Stereo (L+R)         → Stereo Graphic EQ (31 bandas, /fx/N/type = 28);
-    //  Dual (L e R separados) → Dual Graphic EQ (L/R independentes, type = 27,
-    //                            medição com isolamento USB L/R na Etapa 3).
-    // A aplicação usa insert automático na saída selecionada (Main LR ou Bus
-    // 1–6) via /lr|/bus/insert/{sel,on} — endereços verificados no catálogo
-    // OSC X-Air/MR18; falhas de envio são registradas no badge com o endereço
-    // exato (nunca fingir sucesso).
-    auto* fxSlotLabel = new juce::Label();
-    fxSlotLabel->setText (juce::String::fromUTF8 ("Slot FX:"), juce::dontSendNotification);
-    fxSlotLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    panel->addAndMakeVisible (fxSlotLabel);
-    fxSlotLabel->setBounds (270, 184, 60, 24);
+    // -----------------------------------------------------------------------
+    // Destino da correção: "GEQ da saída" (NATIVO — primário/padrão, escreve
+    // no GEQ nativo de Main LR / Bus 1–6 via OSC real) ou "Slot FX"
+    // (secundário, explícito). Console X32/M32 BLOQUEIA o destino nativo
+    // (autoEqNativeAllowedModel). Trocar o destino invalida a medição/sequência.
+    // -----------------------------------------------------------------------
+    const bool nativeOK = nativeDestinationAllowed();
 
-    auto* fxSlotBox = new juce::ComboBox();
-    for (int i = 1; i <= kAutoEqFxSlots; ++i)
-        fxSlotBox->addItem ("FX " + juce::String (i), i);
-    fxSlotBox->setSelectedId (juce::jlimit (1, kAutoEqFxSlots, fxSlot_), juce::dontSendNotification);
-    fxSlotBox->setTooltip (juce::String::fromUTF8 (
-        "Slot de FX da MR18 usado na aplicação direta (Stereo/Dual Graphic EQ). "
-        "Trocar o slot invalida o snapshot de Restore até novo readback."));
-    fxSlotBox->onChange = [this, fxSlotBox]
+    auto* destLabel = new juce::Label();
+    destLabel->setText (juce::String::fromUTF8 ("Destino:"), juce::dontSendNotification);
+    destLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+    panel->addAndMakeVisible (destLabel);
+    destLabel->setBounds (212, 184, 56, 24);
+
+    auto* destBox = new juce::ComboBox();
+    destBox->addItem (autoEqDestinationLabel (AutoEqDestination::NativeGEQ), 1);
+    destBox->addItem (autoEqDestinationLabel (AutoEqDestination::SlotFX), 2);
+    destBox->setSelectedId (destination_ == AutoEqDestination::NativeGEQ ? 1 : 2,
+                            juce::dontSendNotification);
+
+    if (! nativeOK)
     {
-        fxSlot_ = juce::jlimit (1, kAutoEqFxSlots, fxSlotBox->getSelectedId());
-        fxSnapshotTaken_ = false;
-        fxCachedSnapshot_ = AutoEqFxSnapshot {};
+        // X32/M32: destino nativo indisponível (protocolo OSC diferente).
+        destBox->setItemEnabled (1, false);
+        if (destination_ == AutoEqDestination::NativeGEQ)
+            destBox->setSelectedId (2, juce::dontSendNotification);
+    }
 
-        if (onRequestFxState)
-            onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
-    };
-    panel->addAndMakeVisible (fxSlotBox);
-    fxSlotBox->setBounds (335, 184, 80, 26);
-
-    auto* fxModeLabel = new juce::Label();
-    fxModeLabel->setText (juce::String::fromUTF8 ("Modo FX:"), juce::dontSendNotification);
-    fxModeLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
-    panel->addAndMakeVisible (fxModeLabel);
-    fxModeLabel->setBounds (425, 184, 70, 24);
-
-    auto* fxModeBox = new juce::ComboBox();
-    fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Stereo), 1);
-    fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Dual), 2);
-    fxModeBox->setSelectedId (fxMode_ == AutoEqFxMode::Stereo ? 1 : 2, juce::dontSendNotification);
-    fxModeBox->setTooltip (juce::String::fromUTF8 (
-        "Stereo (L+R): um Graphic EQ de 31 bandas para o par. "
-        "Dual (L e R separados): Dual Graphic EQ com curvas/faders independentes "
-        "e medição com isolamento L/R (Etapa 3 exige as duas capturas)."));
-    fxModeBox->onChange = [this, fxModeBox]
+    destBox->setTooltip (juce::String::fromUTF8 (
+        nativeOK
+            ? "GEQ da saída: escreve no GEQ NATIVO de Main LR / Bus 1–6 ({out}/eq/{on,mode}, "
+              "{out}/geq/{banda}) — destino primário. Slot FX: caminho secundário via slot de FX."
+            : "Console X32/M32 detectado: o GEQ nativo de saída NÃO é suportado (protocolo OSC "
+              "diferente). Use Slot FX."));
+    destBox->onChange = [this, destBox]
     {
-        const auto newMode = fxModeBox->getSelectedId() == 2 ? AutoEqFxMode::Dual
-                                                             : AutoEqFxMode::Stereo;
+        const auto newDest = destBox->getSelectedId() == 2 ? AutoEqDestination::SlotFX
+                                                           : AutoEqDestination::NativeGEQ;
 
-        if (newMode != fxMode_)
+        if (newDest != destination_)
         {
-            fxMode_ = newMode;
-            // Trocar o modo invalida a medição (Dual exige L e R; Stereo
-            // re-mede a curva única).
+            // Trocar de destino invalida medição/sequência/snapshot (recomeça limpo).
+            destination_ = newDest;
+            hasMeasurement_ = false;
+            lastMeasuredOutputIndex_ = -1;
             dualMeasuredL_ = false;
             dualMeasuredR_ = false;
-            hasMeasurement_ = false;
             fxCorrL_.fill (0.0f);
             fxCorrR_.fill (0.0f);
             fxVerifyPending_ = false;
+            nativeFlow_ = NativeFlow::Idle;
+            nativeSnapshot_ = AutoEqNativeSnapshot {};
+            nativeDeskModified_ = false;
+            nativeApplied_ = false;
+            nativeInsertAsked_ = false;
+            nativeBusAsked_ = -99;
+            nativeMeasureAfterReady_ = false;
+            nativeApplyInFlight_ = false;
+            nativeVerifyPending_ = false;
+            nativeSendQueue_.clear();
+            nativeSendBatchIdx_ = 0;
+            nativeBadgeDetail_.clear();
+            fxBadgeDetail_.clear();
+            deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+            lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+            stage3BlockedHint_ = false;
+            stage3ShowingResult_ = false;
         }
 
-        if (onRequestFxState)
-            onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+        // Reconstrói a Etapa 1 (mostra/esconde Slot FX + Modo FX + aviso).
+        juce::Component::SafePointer<AutoEqWindow> safe (this);
+        juce::MessageManager::callAsync ([safe]
+        {
+            if (safe != nullptr && safe->stage_ == Stage::Stage1)
+                safe->showStage1();
+        });
     };
-    panel->addAndMakeVisible (fxModeBox);
-    fxModeBox->setBounds (500, 184, 200, 26);
+    panel->addAndMakeVisible (destBox);
+    destBox->setBounds (272, 184, 116, 26);
+
+    if (destination_ == AutoEqDestination::SlotFX)
+    {
+        // Slot FX (FX 1..FX 4) + modo (Stereo/Dual Graphic EQ) — só no destino
+        // Slot FX. A aplicação usa insert automático na saída selecionada.
+        auto* fxSlotLabel = new juce::Label();
+        fxSlotLabel->setText (juce::String::fromUTF8 ("Slot FX:"), juce::dontSendNotification);
+        fxSlotLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        panel->addAndMakeVisible (fxSlotLabel);
+        fxSlotLabel->setBounds (398, 184, 54, 24);
+
+        auto* fxSlotBox = new juce::ComboBox();
+        for (int i = 1; i <= kAutoEqFxSlots; ++i)
+            fxSlotBox->addItem ("FX " + juce::String (i), i);
+        fxSlotBox->setSelectedId (juce::jlimit (1, kAutoEqFxSlots, fxSlot_),
+                                  juce::dontSendNotification);
+        fxSlotBox->setTooltip (juce::String::fromUTF8 (
+            "Slot de FX da MR18 usado na aplicação direta (Stereo/Dual Graphic EQ). "
+            "Trocar o slot invalida o snapshot de Restore até novo readback."));
+        fxSlotBox->onChange = [this, fxSlotBox]
+        {
+            fxSlot_ = juce::jlimit (1, kAutoEqFxSlots, fxSlotBox->getSelectedId());
+            fxSnapshotTaken_ = false;
+            fxCachedSnapshot_ = AutoEqFxSnapshot {};
+
+            if (onRequestFxState)
+                onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+        };
+        panel->addAndMakeVisible (fxSlotBox);
+        fxSlotBox->setBounds (456, 184, 56, 26);
+
+        auto* fxModeLabel = new juce::Label();
+        fxModeLabel->setText (juce::String::fromUTF8 ("Modo FX:"), juce::dontSendNotification);
+        fxModeLabel->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        panel->addAndMakeVisible (fxModeLabel);
+        fxModeLabel->setBounds (520, 184, 60, 24);
+
+        auto* fxModeBox = new juce::ComboBox();
+        fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Stereo), 1);
+        fxModeBox->addItem (autoEqFxModeLabel (AutoEqFxMode::Dual), 2);
+        fxModeBox->setSelectedId (fxMode_ == AutoEqFxMode::Stereo ? 1 : 2,
+                                  juce::dontSendNotification);
+        fxModeBox->setTooltip (juce::String::fromUTF8 (
+            "Stereo (L+R): um Graphic EQ de 31 bandas para o par. "
+            "Dual (L e R separados): Dual Graphic EQ com curvas/faders independentes "
+            "e medição com isolamento L/R (Etapa 3 exige as duas capturas)."));
+        fxModeBox->onChange = [this, fxModeBox]
+        {
+            const auto newMode = fxModeBox->getSelectedId() == 2 ? AutoEqFxMode::Dual
+                                                                 : AutoEqFxMode::Stereo;
+
+            if (newMode != fxMode_)
+            {
+                fxMode_ = newMode;
+                dualMeasuredL_ = false;
+                dualMeasuredR_ = false;
+                hasMeasurement_ = false;
+                fxCorrL_.fill (0.0f);
+                fxCorrR_.fill (0.0f);
+                fxVerifyPending_ = false;
+            }
+
+            if (onRequestFxState)
+                onRequestFxState (fxSlot_, fxBandParCount(), fxTargetBusIndex());
+        };
+        panel->addAndMakeVisible (fxModeBox);
+        fxModeBox->setBounds (584, 184, 174, 26);
+    }
+    else
+    {
+        // Destino nativo: explica claramente por que "Dual (L e R separados)"
+        // está indisponível (Main LR = 1 GEQ estéreo; Bus 1–6 = mono).
+        auto* nativeNote = new juce::Label();
+        nativeNote->setText (juce::String::fromUTF8 (
+            "GEQ nativo — Main LR: 1 GEQ estéreo · Bus 1–6: mono. "
+            "Dual (L e R separados) indisponível no destino nativo."),
+            juce::dontSendNotification);
+        nativeNote->setColour (juce::Label::textColourId, MixerTheme::textSecondary);
+        nativeNote->setMinimumHorizontalScale (0.7f);
+        nativeNote->setJustificationType (juce::Justification::centredLeft);
+        panel->addAndMakeVisible (nativeNote);
+        nativeNote->setBounds (398, 184, 360, 24);
+    }
 
     // Input (microfone): canal físico do microfone de medição.
     auto* rtaLabel = new juce::Label();
@@ -1539,7 +1705,24 @@ void AutoEqWindow::showStage2()
     title->setBounds (20, 16, 600, 28);
 
     auto* noiseBtn = new juce::TextButton (juce::String::fromUTF8 ("Ligar ruído rosa"));
-    noiseBtn->onClick = [this] { startPinkNoise(); };
+    noiseBtn->setTooltip (juce::String::fromUTF8 (
+        destination_ == AutoEqDestination::NativeGEQ
+            ? "Prepara o GEQ nativo da saída (snapshot → insert → flat → readback) e liga o ruído rosa."
+            : "Liga o ruído rosa (fade-in 0,4 s)."));
+    noiseBtn->onClick = [this]
+    {
+        // Destino nativo: prepara o GEQ da saída (snapshot → insert → flat →
+        // readback) e SÓ ENTÃO liga o ruído rosa (nunca presumir flat).
+        if (destination_ == AutoEqDestination::NativeGEQ && nativeDestinationAllowed())
+        {
+            nativeMeasureAfterReady_ = false;
+            startNativeMeasureFlow();
+        }
+        else
+        {
+            startPinkNoise();
+        }
+    };
     panel->addAndMakeVisible (noiseBtn);
     noiseBtn->setBounds (20, 60, 170, 34);
 
@@ -1675,6 +1858,9 @@ void AutoEqWindow::showStage2()
                        // Auto-Gain na hora (nada continua soando na Etapa 1).
                        lifecycle_.panicStopPinkNoise();
                        cancelAutoGain();
+                       // GEQ nativo: se a mesa foi alterada (flat p/ medir) e
+                       // ainda NÃO aplicou, restaura o snapshot ao voltar.
+                       maybeRestoreOnNavigate();
                        showStage1();
                    });
 
@@ -1790,7 +1976,7 @@ void AutoEqWindow::showStage3()
                        juce::jmax (100, H - 286));
 
     addBackButton (panel, 20, H - 56, 110, 36,
-                   [this] { showStage2(); });
+                   [this] { maybeRestoreOnNavigate(); showStage2(); });
 
     // Avançar exige medição válida da saída selecionada; sem ela, foca/abre o
     // fluxo de medição e NUNCA avança para uma Etapa 4 vazia.
@@ -1866,7 +2052,7 @@ void AutoEqWindow::showStage3Result()
     const int btnY = H - 56;
 
     addBackButton (panel, 20, btnY, 110, 36,
-                   [this] { showStage2(); });
+                   [this] { maybeRestoreOnNavigate(); showStage2(); });
 
     auto* reMeasureBtn = new juce::TextButton (autoEqResultReMeasureLabel());
     reMeasureBtn->setTooltip (juce::String::fromUTF8 (
@@ -2119,7 +2305,7 @@ void AutoEqWindow::showStage4()
 
     // Voltar à Etapa 3 (medição), preservando a última medição/curvas.
     addBackButton (panel, W - 110, abRowY, 90, 30,
-                   [this] { showStage3(); });
+                   [this] { maybeRestoreOnNavigate(); showStage3(); });
 
     // Manter correção ao sair (se desmarcado, Aplicar e fechar restaura).
     auto* keepBtn = new juce::ToggleButton (juce::String::fromUTF8 ("Manter correção ao sair"));
@@ -2170,6 +2356,24 @@ void AutoEqWindow::showStage4()
 //==============================================================================
 void AutoEqWindow::onSelectOutput (int outputIndex)
 {
+    // Trocar de saída no meio: restaura o GEQ nativo da saída ANTERIOR antes
+    // de trocar (snapshot lido; religa o insert se foi desligado para medir).
+    // Após aplicar, respeita "Manter correção ao sair". Reseta a sequência
+    // nativa para a nova saída.
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeDeskModified_
+        && (! nativeApplied_ || ! keepCorrection_))
+        restoreNativeToDesk();
+
+    nativeFlow_ = NativeFlow::Idle;
+    nativeSnapshot_ = AutoEqNativeSnapshot {};
+    nativeInsertAsked_ = false;
+    nativeBusAsked_ = -99;
+    nativeMeasureAfterReady_ = false;
+    nativeApplyInFlight_ = false;
+    nativeVerifyPending_ = false;
+    nativeSendQueue_.clear();
+    nativeSendBatchIdx_ = 0;
+
     currentOutputIndex_ = juce::jlimit (0, model_.numOutputs() - 1, outputIndex);
     model_.setMode (autoEqModeStore().modeFor (model_.output (currentOutputIndex_).busIndex));
 
@@ -2245,6 +2449,26 @@ void AutoEqWindow::startMeasurementForCurrentMode (int outputIndex)
     // A medição usa sempre a saída selecionada na Etapa 1 (currentOutputIndex_);
     // o parâmetro mantém o dispatcher explícito para o fallback manual.
     (void) outputIndex;
+
+    // Destino nativo: snapshot → insert → flat → ruído → medir (assíncrono,
+    // timeout 3 s; sem escrever se a leitura falhar). Sem diálogo "Já mudei —
+    // Medir": o eq/mode é setado via OSC a partir do snapshot lido.
+    if (destination_ == AutoEqDestination::NativeGEQ)
+    {
+        if (nativeFlow_ == NativeFlow::Ready)
+        {
+            if (! lifecycle_.isNoiseActive())
+                startPinkNoise();
+
+            performMeasurement (currentOutputIndex_);
+        }
+        else
+        {
+            nativeMeasureAfterReady_ = true;
+            startNativeMeasureFlow();
+        }
+        return;
+    }
 
     if (fxMode_ == AutoEqFxMode::Dual)
         onMeasureDual();
@@ -2556,13 +2780,40 @@ void AutoEqWindow::onReset()
     // (HPF/LPF desligados), mantendo o canal de Input e o modo.
     model_.reset();
 
-    // Zerar também zera as correções do slot FX e RESTAURA a mesa (snapshot
-    // do slot ou GEQ flat + insert desligado — honesto, sem estado inventado).
     fxCorrL_.fill (0.0f);
     fxCorrR_.fill (0.0f);
     dualMeasuredL_ = false;
     dualMeasuredR_ = false;
 
+    // GEQ NATIVO (destino primário): Zerar também RESTAURA a mesa ao snapshot
+    // lido (eq/mode + eq/on + 31 bandas; religa o insert se foi desligado para
+    // medir) — restore seguro, honesto, sem estado inventado.
+    if (destination_ == AutoEqDestination::NativeGEQ)
+    {
+        if (nativeDeskModified_)
+            restoreNativeToDesk();   // define RestoredPending + badge + limpa persistência
+        else
+        {
+            deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+            lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+            updateDeskStatusUi();
+        }
+
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("Correção zerada (31 bandas); Tipo = Full Range. ")
+                      + autoEqDeskStatusLabel (deskStatus_));
+
+        juce::Component::SafePointer<AutoEqWindow> safe (this);
+        juce::MessageManager::callAsync ([safe]
+        {
+            if (safe != nullptr && safe->stage_ == Stage::Stage4)
+                safe->showStage4();
+        });
+        return;
+    }
+
+    // Slot FX (secundário): Zerar zera as correções e restaura a mesa (snapshot
+    // do slot ou GEQ flat + insert desligado).
     if (onSendFxStep && fxSnapshotTaken_)
         applyFxToDesk (true);
 
@@ -2660,6 +2911,25 @@ void AutoEqWindow::setAbSide (AutoEqABSide side)
 {
     abSide_ = side;
     bypass_ = (side == AutoEqABSide::OriginalA);
+
+    // GEQ nativo: com a correção APLICADA, alternar A/B escreve no GEQ da
+    // saída o snapshot (A = Original/Antes) ou a correção (B = Corrigido/
+    // Depois). GEQ e TEQ compartilham os mesmos valores de banda ({out}/geq/...).
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeApplied_ && onSendEqSet)
+    {
+        const int bus = nativeSnapshot_.busIndex;
+
+        for (int b = 0; b < 31; ++b)
+        {
+            const float osc01 = (side == AutoEqABSide::OriginalA)
+                ? juce::jlimit (0.0f, 1.0f, nativeSnapshot_.gains[(size_t) b])
+                : autoEqNativeGeqDbToOsc01 (fxCorrL_[(size_t) b]);
+
+            onSendEqSet (autoEqNativeGeqAddress (bus, b), osc01, false);
+        }
+
+        onSendEqSet (autoEqNativeEqOnAddress (bus), 1.0f, true);   // GEQ ativo
+    }
 
     // Atualiza imediatamente o estado ativo e o status da mesa (Bypass/A).
     deskStatus_ = autoEqDeskStatusCurrent (lastAppliedStatus_, bypass_, keepCorrection_);
@@ -2900,133 +3170,542 @@ void AutoEqWindow::verifyFxApplyReadback()
     }
 }
 
+//==============================================================================
+// GEQ NATIVO da saída (Main LR / Bus 1–6) — destino PRIMÁRIO do AutoEQ.
+// Sequência obrigatória: snapshot assíncrono (33 leituras, timeout 3 s, sem
+// escrever) → aviso de insert → zerar flat + readback → ruído rosa. Aplicar:
+// lotes via timer + reverificação (tolerância 0,25 dB) + reenvio das
+// divergentes (≤2x). Restore seguro em Cancelar/Voltar/Zerar/erro/fechar/Quit.
+// Tudo na message thread (Timer 30 Hz), sem sleep/lock/I/O na audio thread.
+//==============================================================================
+int AutoEqWindow::nativeBusIndex() const
+{
+    const int idx = juce::jlimit (0, model_.numOutputs() - 1, currentOutputIndex_);
+    return model_.output (idx).busIndex;   // -1 = Main LR; 0..5 = Bus 1..6
+}
+
+bool AutoEqWindow::nativeDestinationAllowed() const
+{
+    // Console X32/M32 BLOQUEIA o destino nativo (protocolo OSC diferente).
+    if (onGetConsoleModel)
+        return autoEqNativeAllowedModel (onGetConsoleModel ());
+    return true;   // modelo desconhecido: permite (a janela trata com cautela)
+}
+
+// Lê as 33 posições (eq/on, eq/mode, 31 bandas) do cache de readback; o insert
+// é lido à parte. Devolve true quando TODAS as 33 chegaram (snapshot completo).
+bool AutoEqWindow::readNativeSnapshot()
+{
+    if (! onGetOutputEqValue)
+        return false;
+
+    const int bus = nativeSnapshot_.busIndex;
+    float v = 0.0f;
+    int count = 0;
+
+    if (onGetOutputEqValue (autoEqNativeEqOnAddress (bus), v))
+    {
+        nativeSnapshot_.eqOn = (int) std::lround (v);
+        ++count;
+    }
+
+    if (onGetOutputEqValue (autoEqNativeEqModeAddress (bus), v))
+    {
+        nativeSnapshot_.eqMode = (int) std::lround (v);
+        ++count;
+    }
+
+    for (int b = 0; b < 31; ++b)
+        if (onGetOutputEqValue (autoEqNativeGeqAddress (bus, b), v))
+        {
+            nativeSnapshot_.gains[(size_t) b] = v;
+            ++count;
+        }
+
+    if (onGetOutputEqValue (autoEqNativeInsertOnAddress (bus), v))
+    {
+        nativeSnapshot_.hasInsert = true;
+        nativeSnapshot_.insertOn = ((int) std::lround (v)) != 0;
+    }
+
+    nativeSnapshot_.readCount = count;
+    nativeSnapshot_.complete = (count >= 33);
+    return nativeSnapshot_.complete;
+}
+
+// Persiste o snapshot em AppSettings (recuperação pós-queda) ANTES de zerar.
+void AutoEqWindow::persistNativeSnapshot()
+{
+    if (onPersistNativeSnapshot && nativeSnapshot_.isComplete())
+        onPersistNativeSnapshot (autoEqNativeSnapshotToString (nativeSnapshot_));
+}
+
+void AutoEqWindow::abortNativeFlow (const juce::String& msg)
+{
+    nativeFlow_ = NativeFlow::Idle;
+    nativeSendQueue_.clear();
+    nativeSendBatchIdx_ = 0;
+    nativeApplyInFlight_ = false;
+    nativeVerifyPending_ = false;
+    nativeMeasureAfterReady_ = false;
+
+    if (onStatus)
+        onStatus (msg);
+}
+
+// Dispara a sequência de preparação nativa (snapshot → insert → flat → ruído).
+void AutoEqWindow::startNativeMeasureFlow()
+{
+    if (nativeFlow_ != NativeFlow::Idle && nativeFlow_ != NativeFlow::Ready)
+        return;   // já em andamento
+
+    const int bus = nativeBusIndex();
+    nativeSnapshot_ = AutoEqNativeSnapshot {};
+    nativeSnapshot_.busIndex = bus;
+    nativeInsertAsked_ = (nativeBusAsked_ == bus);   // já perguntado nesta saída?
+    nativeFlow_ = NativeFlow::Snapshot;
+    nativeDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + 3000.0;
+
+    if (onRequestOutputEqState)
+        onRequestOutputEqState (bus);
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 (
+            "AutoEQ: lendo o EQ nativo da saída (snapshot de 33 posições)..."));
+}
+
+// Máquina de estados da sequência nativa (chamada pelo timerCallback).
+void AutoEqWindow::advanceNativeFlow()
+{
+    if (destination_ != AutoEqDestination::NativeGEQ || ! onSendEqSet)
+        return;
+
+    const double now = juce::Time::getMillisecondCounterHiRes();
+
+    switch (nativeFlow_)
+    {
+        case NativeFlow::Idle:
+        case NativeFlow::Ready:
+            return;
+
+        case NativeFlow::Snapshot:
+            if (readNativeSnapshot())
+            {
+                persistNativeSnapshot();
+                // autoEqModeStore + combo refletem o eq/mode LIDO da mesa.
+                const auto deskMode = nativeSnapshot_.eqMode == kAutoEqNativeModeTeq
+                                          ? AutoEqMode::TEQ
+                                          : (nativeSnapshot_.eqMode == kAutoEqNativeModePeq
+                                                 ? AutoEqMode::PEQ : AutoEqMode::GEQ);
+                autoEqModeStore().setModeFor (nativeSnapshot_.busIndex, deskMode);
+                model_.setMode (deskMode);
+                nativeFlow_ = NativeFlow::InsertWarn;
+            }
+            else if (now >= nativeDeadlineMs_)
+            {
+                abortNativeFlow (juce::String::fromUTF8 (
+                    "AutoEQ: não foi possível ler o EQ nativo da saída em 3 s (snapshot "
+                    "incompleto). Nada foi alterado na mesa — verifique a conexão OSC."));
+            }
+            return;
+
+        case NativeFlow::InsertWarn:
+        {
+            // Insert ativo? Avisa antes de medir; NÃO desliga sem confirmação.
+            if (nativeSnapshot_.hasInsert && nativeSnapshot_.insertOn && ! nativeInsertAsked_)
+            {
+                nativeInsertAsked_ = true;
+                nativeBusAsked_ = nativeSnapshot_.busIndex;
+
+                auto opts = juce::MessageBoxOptions()
+                    .withTitle (juce::String::fromUTF8 ("AutoEQ — insert ativo na saída"))
+                    .withMessage (juce::String::fromUTF8 (
+                        "O insert de FX desta saída está LIGADO e pode colorir a medição.\n\n"
+                        "Desligar o insert antes de medir? (Não desligamos sem a sua confirmação.)"))
+                    .withButton (juce::String::fromUTF8 ("Desligar insert e medir"))
+                    .withButton (juce::String::fromUTF8 ("Medir com insert ligado"))
+                    .withButton (juce::String::fromUTF8 ("Cancelar"));
+
+                nativeFlow_ = NativeFlow::Idle;   // pausa até o usuário responder
+                juce::Component::SafePointer<AutoEqWindow> safe (this);
+
+                juce::AlertWindow::showAsync (opts, [safe] (int result)
+                {
+                    if (safe == nullptr)
+                        return;
+
+                    if (result == 2)   // Cancelar
+                    {
+                        safe->abortNativeFlow (juce::String::fromUTF8 (
+                            "AutoEQ: medição cancelada (insert ativo na saída)."));
+                        return;
+                    }
+
+                    if (result == 0)   // Desligar insert e medir
+                        safe->onSendEqSet (autoEqNativeInsertOnAddress (safe->nativeSnapshot_.busIndex),
+                                           0.0f, true);
+
+                    // Zerar para flat + readback (confirmar antes do ruído).
+                    safe->nativeFlow_ = NativeFlow::FlatZero;
+                    safe->nativeDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + 3000.0;
+
+                    for (const auto& s : autoEqBuildNativeFlatSteps (safe->nativeSnapshot_.busIndex))
+                        safe->onSendEqSet (s.address, s.value, s.asInt);
+
+                    if (safe->onRequestOutputEqState)
+                        safe->onRequestOutputEqState (safe->nativeSnapshot_.busIndex);
+                });
+                return;
+            }
+
+            // Sem insert (ou já perguntado nesta saída): zerar para flat.
+            nativeFlow_ = NativeFlow::FlatZero;
+            nativeDeadlineMs_ = now + 3000.0;
+
+            for (const auto& s : autoEqBuildNativeFlatSteps (nativeSnapshot_.busIndex))
+                onSendEqSet (s.address, s.value, s.asInt);
+
+            if (onRequestOutputEqState)
+                onRequestOutputEqState (nativeSnapshot_.busIndex);
+            return;
+        }
+
+        case NativeFlow::FlatZero:
+            // Confirma por readback que o GEQ está flat; só então liga o ruído.
+            if (nativeFlatConfirmed())
+            {
+                nativeDeskModified_ = true;
+                nativeApplied_ = false;
+                nativeFlow_ = NativeFlow::Ready;
+
+                if (onStatus)
+                    onStatus (juce::String::fromUTF8 (
+                        "AutoEQ: GEQ da saída zerado (flat) e confirmado por readback. "
+                        "Ligando o ruído rosa..."));
+
+                startPinkNoise();
+
+                // Medir automaticamente (se pedido na Etapa 3) após o buffer encher.
+                if (nativeMeasureAfterReady_)
+                {
+                    nativeMeasureAfterReady_ = false;
+                    juce::Component::SafePointer<AutoEqWindow> safe (this);
+                    juce::Timer::callAfterDelay (700, [safe]
+                    {
+                        if (safe != nullptr && safe->stage_ == Stage::Stage3)
+                            safe->performMeasurement (safe->currentOutputIndex_);
+                    });
+                }
+            }
+            else if (now >= nativeDeadlineMs_)
+            {
+                abortNativeFlow (juce::String::fromUTF8 (
+                    "AutoEQ: o GEQ da saída não foi confirmado flat por readback em 3 s. "
+                    "Nada foi medido — verifique a conexão OSC."));
+            }
+            return;
+    }
+}
+
+// Readback: GEQ flat confirmado (31 bandas ≈ 0 dB, mode GEQ, on 1).
+bool AutoEqWindow::nativeFlatConfirmed()
+{
+    if (! onGetOutputEqValue)
+        return false;
+
+    const int bus = nativeSnapshot_.busIndex;
+    float v = 0.0f;
+    int flat = 0;
+
+    for (int b = 0; b < 31; ++b)
+        if (onGetOutputEqValue (autoEqNativeGeqAddress (bus, b), v)
+            && std::abs (autoEqNativeGeqOsc01ToDb (v)) <= 0.25f)
+            ++flat;
+
+    float onV = 0.0f, modeV = 0.0f;
+    const bool onOk = onGetOutputEqValue (autoEqNativeEqOnAddress (bus), onV)
+                      && (int) std::lround (onV) == 1;
+    const bool modeOk = onGetOutputEqValue (autoEqNativeEqModeAddress (bus), modeV)
+                        && (int) std::lround (modeV) == kAutoEqNativeModeGeq;
+
+    return flat == 31 && onOk && modeOk;
+}
+
+// Enfileira passos de APLICAÇÃO (drenados em lotes pelo timerCallback, sem
+// sleep). Usado só pelo applyNativeToDesk (a fila de medição é síncrona).
+void AutoEqWindow::sendNativeSteps (const std::vector<AutoEqNativeStep>& steps)
+{
+    nativeSendQueue_ = steps;
+    nativeSendBatchIdx_ = 0;
+}
+
+// APLICAR no GEQ nativo: enfileira o plano (31 bandas + mode + on); o timer
+// drena em lotes, pede readback e reverifica (verifyNativeApply).
+void AutoEqWindow::applyNativeToDesk()
+{
+    if (! onSendEqSet)
+        return;
+
+    const int bus = nativeBusIndex();
+    sendNativeSteps (autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_));
+    nativeApplyInFlight_ = true;
+    nativeVerifyPending_ = false;
+    nativeResendRoundsLeft_ = 2;
+    nativeVerifyBad_.clear();
+    nativeDeskModified_ = true;
+    nativeApplied_ = false;
+    nativeFlow_ = NativeFlow::Idle;
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("AutoEQ: aplicando a correção no GEQ nativo (")
+                  + model_.output (juce::jlimit (0, model_.numOutputs() - 1, currentOutputIndex_)).name
+                  + ")...");
+}
+
+// Reverificação da aplicação: lê as 33 posições, compara (tolerância 0,25 dB)
+// e reenvia SOMENTE as divergentes (até 2x). Status honesto no fim.
+void AutoEqWindow::verifyNativeApply()
+{
+    if (! onGetOutputEqValue)
+        return;
+
+    const int bus = nativeBusIndex();
+    const auto expected = autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_);
+    std::vector<juce::String> divergent;
+    int confirmed = 0;
+    float v = 0.0f;
+
+    for (const auto& s : expected)
+    {
+        if (! onGetOutputEqValue (s.address, v))
+        {
+            divergent.push_back (s.address);
+            continue;
+        }
+
+        const bool ok = s.asInt
+            ? ((int) std::lround (v) == (int) std::lround (s.value))
+            : (std::abs (autoEqNativeGeqOsc01ToDb (v) - autoEqNativeGeqOsc01ToDb (s.value)) <= 0.25f);
+
+        if (ok)
+            ++confirmed;
+        else
+            divergent.push_back (s.address);
+    }
+
+    nativeVerifyConfirmed_ = confirmed;
+    nativeVerifyBad_ = divergent;
+
+    if (divergent.empty())
+    {
+        // Todas as 33 confirmadas → APLICADO.
+        nativeVerifyPending_ = false;
+        nativeApplied_ = true;
+        deskStatus_ = AutoEqDeskStatus::Applied;
+        lastAppliedStatus_ = AutoEqDeskStatus::Applied;
+        nativeBadgeDetail_ = autoEqNativeVerifyDetail (confirmed, (int) expected.size(), {});
+        updateDeskStatusUi();
+
+        if (onClearNativeSnapshot)
+            onClearNativeSnapshot();   // correção confirmada → limpa pendência pós-queda
+
+        if (onStatus)
+            onStatus (juce::String::fromUTF8 ("AutoEQ: correção CONFIRMADA na mesa. ")
+                      + nativeBadgeDetail_);
+        return;
+    }
+
+    // Há divergentes: reenvia SOMENTE elas, até 2 vezes.
+    if (nativeResendRoundsLeft_ > 0)
+    {
+        --nativeResendRoundsLeft_;
+
+        std::vector<AutoEqNativeStep> resend;
+        for (const auto& addr : divergent)
+            for (const auto& s : expected)
+                if (s.address == addr) { resend.push_back (s); break; }
+
+        sendNativeSteps (resend);
+        nativeApplyInFlight_ = true;
+        nativeVerifyPending_ = false;   // o timer drena e reagenda a verificação
+        if (onRequestOutputEqState)
+            onRequestOutputEqState (bus);
+        return;
+    }
+
+    // Esgotados os reenvios: status honesto com os endereços EXATOS.
+    nativeVerifyPending_ = false;
+    nativeApplied_ = false;
+    deskStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+    lastAppliedStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+    nativeBadgeDetail_ = autoEqNativeVerifyDetail (confirmed, (int) expected.size(), divergent);
+    updateDeskStatusUi();
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("AutoEQ: ") + autoEqDeskStatusLabel (deskStatus_)
+                  + " — " + nativeBadgeDetail_);
+}
+
+// RESTAURAR o snapshot (seguro): devolve eq/mode, eq/on e as 31 bandas ao
+// estado lido; religa o insert se foi desligado para medir. Idempotente.
+void AutoEqWindow::restoreNativeToDesk()
+{
+    if (nativeFlow_ == NativeFlow::Snapshot || nativeFlow_ == NativeFlow::FlatZero)
+        nativeFlow_ = NativeFlow::Idle;   // aborta a sequência de medição em curso
+
+    if (! nativeDeskModified_)
+    {
+        nativeApplied_ = false;
+        return;   // nada a restaurar
+    }
+
+    nativeDeskModified_ = false;
+
+    if (nativeSnapshot_.isComplete() && onSendEqSet)
+    {
+        for (const auto& s : autoEqBuildNativeRestoreSteps (nativeSnapshot_))
+            onSendEqSet (s.address, s.value, s.asInt);
+
+        // Insert: religa se o snapshot trazia insert ligado (foi desligado p/ medir).
+        if (nativeSnapshot_.hasInsert && nativeSnapshot_.insertOn)
+            onSendEqSet (autoEqNativeInsertOnAddress (nativeSnapshot_.busIndex), 1.0f, true);
+    }
+
+    nativeApplied_ = false;
+    nativeVerifyPending_ = false;
+    nativeApplyInFlight_ = false;
+    nativeSendQueue_.clear();
+    nativeSendBatchIdx_ = 0;
+
+    deskStatus_ = AutoEqDeskStatus::RestoredPending;
+    lastAppliedStatus_ = AutoEqDeskStatus::RestoredPending;
+    nativeBadgeDetail_ = juce::String::fromUTF8 ("snapshot restaurado");
+    updateDeskStatusUi();
+
+    if (onClearNativeSnapshot)
+        onClearNativeSnapshot();   // restaurado → limpa pendência pós-queda
+
+    if (onStatus)
+        onStatus (juce::String::fromUTF8 ("AutoEQ: GEQ nativo restaurado ao snapshot anterior."));
+}
+
+void AutoEqWindow::updateNativeBadge()
+{
+    updateDeskStatusUi();
+}
+
+// Restore seguro em Cancelar/Voltar/troca de saída ANTES de aplicar.
+void AutoEqWindow::maybeRestoreOnNavigate()
+{
+    if (destination_ == AutoEqDestination::NativeGEQ && nativeDeskModified_ && ! nativeApplied_)
+        restoreNativeToDesk();
+}
+
 void AutoEqWindow::applyCorrectionNow()
 {
     // Aplicar executa SEMPRE o kill-switch incondicional antes de concluir
     // (ruído rosa nunca fica soando ao aplicar).
     panicStopPinkNoise();
 
-    std::array<float, 31> gains {};
+    // Destino PRIMÁRIO: GEQ NATIVO da saída (Main LR / Bus 1–6) via OSC real
+    // ({out}/eq/{on,mode}, {out}/geq/{banda}). Destino SECUNDÁRIO: Slot FX.
+    if (destination_ == AutoEqDestination::NativeGEQ && onSendEqSet)
+    {
+        applyNativeToDesk();
+        return;
+    }
 
-    for (int b = 0; b < 31; ++b)
-        gains[(size_t) b] = fxCorrL_[(size_t) b];
-
-    // Caminho DIRETO obrigatório: slot de FX da MR18 (Stereo/Dual Graphic EQ
-    // com insert automático na saída selecionada) — endereços OSC verificados
-    // na família X-Air/MR18. Falhas de envio são registradas com o endereço
-    // exato no badge (nunca fingir sucesso).
     if (onSendFxStep)
     {
         applyFxToDesk (false);
         return;
     }
 
-    // Sem callback FX ligado: mantém o diagnóstico honesto anterior (EQ de
-    // saída nativo não existe via OSC) + caminhos manuais (PEQ nativo/CSV).
-    AutoEqApplyReport report {};
-
-    if (onApplyCorrection)
-        report = onApplyCorrection (gains, bypass_);
-
-    lastAppliedStatus_ = autoEqDeskStatusFromApplyReport (report);
-
-    if (report.firmwareUnsupported)
-    {
-        // Main LR (e saídas sem OSC de EQ de saída): badge EXPLÍCITO de não
-        // aplicação — nunca fingir sucesso — e os caminhos explícitos de
-        // ajuste manual no PEQ nativo ou exportação da curva (CSV).
-        deskStatus_ = AutoEqDeskStatus::LrNotApplied;
-        lastAppliedStatus_ = AutoEqDeskStatus::LrNotApplied;
-        updateDeskStatusUi();
-
-        const auto plan = autoEqMainLrApplyPlan();
-
-        if (onStatus)
-            onStatus (plan.guidance);
-
-        offerLrManualFallback (gains);
-        return;
-    }
-
-    deskStatus_ = autoEqDeskStatusCurrent (lastAppliedStatus_, bypass_, keepCorrection_);
+    // Sem caminho de escrita ligado (OSC inativo/desconectado): badge honesto,
+    // nunca fingir sucesso.
+    deskStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+    lastAppliedStatus_ = AutoEqDeskStatus::NotAppliedLocal;
+    nativeBadgeDetail_ = juce::String::fromUTF8 ("OSC inativo — nada enviado à mesa");
     updateDeskStatusUi();
 
     if (onStatus)
-        onStatus (juce::String::fromUTF8 ("Aplicar: ") + autoEqDeskStatusLabel (deskStatus_));
-}
-
-// Diálogo honesto quando o firmware não suporta EQ 31 bandas no alvo (Main
-// LR): mostra a aproximação para o PEQ nativo de 4 bandas e oferece a
-// exportação da curva completa em CSV. Nada é enviado à mesa.
-void AutoEqWindow::offerLrManualFallback (const std::array<float, 31>& gains)
-{
-    auto opts = juce::MessageBoxOptions()
-                    .withTitle (juce::String::fromUTF8 ("AutoEQ — Main LR sem suporte OSC de EQ"))
-                    .withMessage (autoEqMainLrApplyPlan().guidance
-                                  + juce::String::fromUTF8 (
-                                      "\n\nAproximação sugerida para o PEQ nativo (4 bandas, -15..+3 dB):\n")
-                                  + autoEqNativePeqSuggestion (gains))
-                    .withButton (juce::String::fromUTF8 ("Exportar curva (CSV)…"))
-                    .withButton (juce::String::fromUTF8 ("Entendi (ajuste manual)"));
-
-    juce::AlertWindow::showAsync (opts, [gains] (int result)
-    {
-        if (result != 0)
-            return;   // 0 = "Exportar curva (CSV)…"; 1 = "Entendi (ajuste manual)"
-
-        // O FileChooser precisa viver até o callback: shared_ptr capturado
-        // nos DOIS lambdas (padrão do PluginsPanel.h do projeto).
-        auto chooser = std::make_shared<juce::FileChooser> (
-            juce::String::fromUTF8 ("Salvar curva GEQ de 31 bandas (CSV)"),
-            juce::File (), "*.csv");
-
-        chooser->launchAsync (juce::FileBrowserComponent::saveMode
-                                  | juce::FileBrowserComponent::canSelectFiles,
-                              [chooser, gains] (const juce::FileChooser& fc)
-                              {
-                                  const auto file = fc.getResult();
-
-                                  if (file == juce::File())
-                                      return;
-
-                                  juce::FileOutputStream out (file);
-
-                                  if (out.openedOk())
-                                      out.writeText (autoEqExportGeqCsv (gains), false, false, nullptr);
-
-                                  out.flush();
-                              });
-    });
+        onStatus (autoEqDeskStatusLabel (deskStatus_));
 }
 
 void AutoEqWindow::onApplyAndClose()
 {
-    // Respeita "Manter correção ao sair": marcado mantém a correção e fecha;
-    // desmarcado restaura (zera a correção local + snapshot via close) e fecha.
+    // "Aplicar e fechar": mata o ruído (panicStop incondicional) e aplica /
+    // restaura de forma SÍNCRONA — a janela vai fechar, então não há tempo
+    // para a verificação assíncrona por readback (o botão "Aplicar" simples
+    // mantém a janela aberta e verifica). Respeita "Manter correção ao sair".
+    panicStopPinkNoise();
+
     const auto action = autoEqApplyAndCloseAction (keepCorrection_);
 
-    applyCorrectionNow();   // já executa panicStopPinkNoise() incondicional
-
-    if (action == AutoEqApplyCloseAction::RestoreAndClose)
+    if (destination_ == AutoEqDestination::NativeGEQ && onSendEqSet)
     {
-        for (int b = 0; b < 31; ++b)
-            model_.setGeqGain (b, 0.0);
+        const int bus = nativeBusIndex();
 
-        fxCorrL_.fill (0.0f);
-        fxCorrR_.fill (0.0f);
-
-        // "Manter correção ao sair" desmarcado: restaura o slot FX da mesa
-        // (snapshot do readback ou GEQ flat + insert desligado).
-        if (onSendFxStep && fxSnapshotTaken_)
-            applyFxToDesk (true);
-        else
+        if (action == AutoEqApplyCloseAction::KeepAndClose)
         {
-            deskStatus_ = AutoEqDeskStatus::RestoredPending;
-            updateDeskStatusUi();
+            // Mantém a correção: envia o plano de forma síncrona (melhor
+            // esforço; sem verificação por readback antes de fechar — o badge
+            // é honesto quanto a isso).
+            for (const auto& s : autoEqBuildNativeApplySteps (bus, model_.mode(), fxCorrL_))
+                onSendEqSet (s.address, s.value, s.asInt);
+
+            nativeDeskModified_ = true;
+            nativeApplied_ = true;
+            deskStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+            lastAppliedStatus_ = AutoEqDeskStatus::SentUnconfirmed;
+            nativeBadgeDetail_ = juce::String::fromUTF8 ("enviado ao fechar (sem verificação)");
         }
+        else   // RestoreAndClose: "Manter correção ao sair" desmarcado
+        {
+            for (int b = 0; b < 31; ++b)
+                model_.setGeqGain (b, 0.0);
+
+            fxCorrL_.fill (0.0f);
+            fxCorrR_.fill (0.0f);
+
+            if (nativeDeskModified_)
+                restoreNativeToDesk();   // síncrono: snapshot + limpa persistência
+            else
+            {
+                deskStatus_ = AutoEqDeskStatus::RestoredPending;
+                updateDeskStatusUi();
+            }
+        }
+
+        updateDeskStatusUi();
 
         if (onStatus)
             onStatus (autoEqDeskStatusLabel (deskStatus_));
+    }
+    else if (onSendFxStep)
+    {
+        // Slot FX (secundário): caminho assíncrono + restore se necessário.
+        applyCorrectionNow();
+
+        if (action == AutoEqApplyCloseAction::RestoreAndClose)
+        {
+            for (int b = 0; b < 31; ++b)
+                model_.setGeqGain (b, 0.0);
+
+            fxCorrL_.fill (0.0f);
+            fxCorrR_.fill (0.0f);
+
+            if (fxSnapshotTaken_)
+                applyFxToDesk (true);
+            else
+            {
+                deskStatus_ = AutoEqDeskStatus::RestoredPending;
+                updateDeskStatusUi();
+            }
+
+            if (onStatus)
+                onStatus (autoEqDeskStatusLabel (deskStatus_));
+        }
     }
 
     // Fechamento seguro: safeShutdown (stopTimer + panicStop + restore com o
@@ -3039,12 +3718,17 @@ void AutoEqWindow::updateDeskStatusUi()
     if (deskStatusLabel_ == nullptr)
         return;
 
-    // Badge persistente + detalhe honesto da sequência FX (contagem de
-    // comandos enviados ou endereço EXATO que falhou).
+    // Badge persistente + detalhe honesto da sequência (GEQ nativo: posições
+    // confirmadas ou endereços EXATOS divergentes/sem resposta; Slot FX:
+    // contagem de comandos enviados ou endereço falho).
+    const auto& detail = (destination_ == AutoEqDestination::NativeGEQ)
+                             ? nativeBadgeDetail_
+                             : fxBadgeDetail_;
+
     deskStatusLabel_->setText (autoEqDeskStatusLabel (deskStatus_)
-                                   + (fxBadgeDetail_.isEmpty()
+                                   + (detail.isEmpty()
                                           ? juce::String ()
-                                          : juce::String::fromUTF8 (" · ") + fxBadgeDetail_),
+                                          : juce::String::fromUTF8 (" · ") + detail),
                                juce::dontSendNotification);
 
     juce::Colour bg = juce::Colour (0xff26303C);
@@ -3061,7 +3745,6 @@ void AutoEqWindow::updateDeskStatusUi()
             fg = juce::Colour (0xff86EFAC);
             break;
         case AutoEqDeskStatus::RestoredPending:
-        case AutoEqDeskStatus::LrNotApplied:
             bg = juce::Colour (0xff5A1F1F);   // vermelho escuro
             fg = juce::Colour (0xffFCA5A5);
             break;

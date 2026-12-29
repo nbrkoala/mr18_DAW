@@ -37,9 +37,21 @@
 // Player + restore seguro (canal RTA fora da reativação de mix/on) e
 // destruição assíncrona via MessageManager::callAsync.
 //
-// OSC: NENHUM endereço de EQ de saída (Main LR / Bus 1–6) ou comutação
-// PEQ|GEQ|TEQ existe no protocolo MR18Osc/XAirParams atuais — a janela usa
-// fallback manual (diálogo de 3 botões) e nunca escreve em /fx/... implicitamente.
+// DESTINO da correção (seletor na Etapa 1):
+//  - "GEQ da saída" (PADRÃO/primário): escreve no GEQ NATIVO das saídas
+//    (Main LR / Bus 1–6) via OSC real, confirmado por sonda em hardware
+//    (MR18V2 fw 1.26): {out}/eq/{on,mode}, {out}/geq/{banda} (0..1 =
+//    -15..+15 dB) e {out}/insert/on. Console X32/M32 é BLOQUEADO (protocolo
+//    OSC diferente). Main LR tem um GEQ estéreo único → "Dual (L e R
+//    separados)" fica desabilitado no destino nativo (com explicação).
+//  - "Slot FX" (secundário, explícito): caminho via slot de FX
+//    (/fx/N/type, /fx/N/par/NN, /lr|/bus/insert/{sel,on}) mantido de 169cc5d.
+//
+// Sequência nativa obrigatória (snapshot assíncrono 33 leituras c/ timeout 3 s
+// sem escrever → aviso de insert → zerar flat + readback → ruído rosa; aplicar
+// em lotes + reverificar com reenvio das divergentes até 2x; restore seguro em
+// Cancelar/Voltar/Zerar/erro/fechar/Quit; persistência em AppSettings para
+// recuperação pós-queda). Status sempre honesto (badge lista endereços exatos).
 // ============================================================================
 
 class AutoEqWindow : public juce::DocumentWindow,
@@ -109,11 +121,24 @@ public:
     std::function<double (int ch)> onGetMeasurementGain;
     std::function<bool (int ch, double gainDb)> onSetMeasurementGain;
 
-    // Aplicar / Aplicar e fechar: aplica/envia a correção de 31 bandas à mesa
-    // (MainComponent informa se enviou e se o firmware confirmou). Sem caminho
-    // OSC auditado de EQ de saída, o callback devolve {sent=false, confirmed=false}
-    // e o badge mostra "Mesa: não aplicado (apenas local)".
-    std::function<AutoEqApplyReport (const std::array<float, 31>& gains, bool bypass)> onApplyCorrection;
+    // -----------------------------------------------------------------------
+    // EQ NATIVO das saídas (Main LR / Bus 1–6) — destino PRIMÁRIO do AutoEQ.
+    //  - onSendEqSet: envia UM comando OSC de EQ nativo; false = OSC inativo
+    //    (a janela registra o endereço exato falho no badge — nunca finge
+    //    sucesso).
+    //  - onRequestOutputEqState: pede readback (eq/on + eq/mode + 31 bandas +
+    //    insert/on) com fila de reenvio (tolerância a perda UDP).
+    //  - onGetOutputEqValue: lê o readback em cache (true = a mesa respondeu).
+    //  - onGetConsoleModel: modelo da mesa (do /xinfo) — bloqueia X32/M32.
+    //  - onPersistNativeSnapshot / onClearNativeSnapshot: persistência do
+    //    snapshot em AppSettings (recuperação pós-queda).
+    // -----------------------------------------------------------------------
+    std::function<bool (const juce::String& address, float value, bool asInt)> onSendEqSet;
+    std::function<void (int busIndex)> onRequestOutputEqState;
+    std::function<bool (const juce::String& address, float& value)> onGetOutputEqValue;
+    std::function<juce::String ()> onGetConsoleModel;
+    std::function<void (const juce::String& snapshot)> onPersistNativeSnapshot;
+    std::function<void ()> onClearNativeSnapshot;
 
     // Canal RTA (entrada de medição) escolhido na Etapa 1.
     int getRtaChannel() const { return model_.rtaChannel(); }
@@ -203,9 +228,26 @@ private:
     // pelo timer quando a mesa responde à leitura (Etapa 1).
     void refreshPhantomChannelStatus();
     void refreshPhantomReadbackUi();
-    // Caminhos explícitos quando o firmware não suporta EQ 31 bandas no alvo
-    // (Main LR): exportar curva CSV ou ajuste manual no PEQ nativo.
-    void offerLrManualFallback (const std::array<float, 31>& gains);
+
+    // ---- GEQ NATIVO da saída (destino primário) ----
+    // Estado da sequência obrigatória (snapshot → insert → flat → ruído) e da
+    // aplicação (lotes + reverificação + reenvio das divergentes).
+    enum class NativeFlow { Idle, Snapshot, InsertWarn, FlatZero, Ready };
+
+    int nativeBusIndex() const;                       // busIndex da saída selecionada
+    bool nativeDestinationAllowed() const;            // false em X32/M32
+    void startNativeMeasureFlow();                    // dispara snapshot→insert→flat→ruído
+    void advanceNativeFlow();                         // máquina de estados (timerCallback)
+    void abortNativeFlow (const juce::String& msg);   // timeout/erro: sem escrever
+    bool readNativeSnapshot();                        // lê 33 posições do cache
+    void persistNativeSnapshot();                     // AppSettings (pós-queda)
+    void sendNativeSteps (const std::vector<AutoEqNativeStep>& steps);   // em lotes (timer)
+    void applyNativeToDesk();                         // Aplicar: plano + verificar + reenviar
+    void restoreNativeToDesk();                       // restaura snapshot (seguro)
+    void verifyNativeApply();                         // reverifica 33 posições (0,25 dB)
+    bool nativeFlatConfirmed();                       // readback: GEQ flat (31×0.5, mode GEQ, on 1)
+    void updateNativeBadge();                         // badge honesto (divergentes exatos)
+    void maybeRestoreOnNavigate();                    // Voltar/troca de saída antes de aplicar
 
     // ---- Slot de FX (aplicação direta na MR18) ----
     int fxTargetBusIndex() const;                    // -1 = Main LR; 0..5 = Bus 1..6
@@ -277,6 +319,26 @@ private:
     bool fxSnapshotTaken_ = false;
     bool fxVerifyPending_ = false;
     double fxVerifyDeadlineMs_ = 0.0;
+
+    // ---- GEQ NATIVO da saída (destino primário) ----
+    AutoEqDestination destination_ = AutoEqDestination::NativeGEQ;
+    NativeFlow nativeFlow_ = NativeFlow::Idle;
+    AutoEqNativeSnapshot nativeSnapshot_ {};        // estado lido da mesa (33 posições)
+    bool nativeDeskModified_ = false;               // mesa alterada (flat/aplicar) → restaurar
+    bool nativeApplied_ = false;                    // correção escrita (+ verificada)
+    bool nativeInsertAsked_ = false;                // aviso de insert já mostrado nesta saída
+    bool nativeMeasureAfterReady_ = false;          // medir automaticamente após flat confirmado
+    int nativeBusAsked_ = -99;                      // busIndex do aviso de insert feito
+    double nativeDeadlineMs_ = 0.0;                 // timeout da fase de medição (snapshot/flat)
+    std::vector<AutoEqNativeStep> nativeSendQueue_ {};   // passos de APLICAR pendentes (lotes via timer)
+    int nativeSendBatchIdx_ = 0;
+    bool nativeApplyInFlight_ = false;              // aplicação enviando (fila drenando)
+    bool nativeVerifyPending_ = false;              // aguardando readback p/ verificar aplicação
+    double nativeVerifyDeadlineMs_ = 0.0;           // timeout da verificação de aplicação
+    int nativeResendRoundsLeft_ = 2;                // reverificações/reenvios das divergentes
+    std::vector<juce::String> nativeVerifyBad_ {};  // endereços divergentes/sem resposta
+    int nativeVerifyConfirmed_ = 0;                 // posições confirmadas na última verificação
+    juce::String nativeBadgeDetail_ {};             // detalhe honesto do badge (nativo)
 
     // VU meter do Input (microfone): pico/hold/clip lidos por timer.
     AutoEqVuMeterState vuState_;

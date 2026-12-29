@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <unordered_map>
@@ -663,6 +664,91 @@ public:
         return true;
     }
 
+    // -----------------------------------------------------------------------
+    // EQ NATIVO das saídas (Main LR / Bus 1–6) — destino PRINCIPAL do AutoEQ.
+    // Endereços confirmados por sonda em hardware (MR18V2 fw 1.26):
+    //   /lr/eq/{on,mode} · /lr/geq/{banda} · /lr/insert/on
+    //   /bus/N/eq/{on,mode} · /bus/N/geq/{banda} · /bus/N/insert/on
+    // GEQ banda: float 0..1 = -15..+15 dB (passo 0,5 dB). eq/on, eq/mode e
+    // insert/on: int. UDP é fire-and-forget: sendEqSet devolve false com OSC
+    // inativo; a leitura usa fila COM REENVIO (tolerância a perda UDP — a sonda
+    // viu /bus/1/eq/on sumir numa janela de 1 s).
+    // -----------------------------------------------------------------------
+    bool sendEqSet (const String& address, float value, bool asInt)
+    {
+        if (! active)
+            return false;
+
+        OSCMessage m { OSCAddressPattern (address) };
+
+        if (asInt)
+            m.addInt32 ((int) std::lround (value));
+        else
+            m.addFloat32 (juce::jlimit (0.0f, 1.0f, value));   // geq 0..1
+
+        // Apaga o cache deste endereço: um readback antigo nunca confirma uma
+        // escrita nova (a janela só confia em valor lido DEPOIS do write).
+        outputEqValues.erase (address);
+
+        send (m);
+        return true;
+    }
+
+    // Pede o readback completo do EQ nativo de uma saída (eq/on + eq/mode +
+    // 31 bandas + insert/on = 34 endereços). Limpa o cache desses endereços
+    // antes, enfileira com reenvio (até kOutputEqMaxRetries vezes).
+    void requestOutputEqState (int busIndex)
+    {
+        const String prefix = busIndex < 0 ? "/lr"
+                                           : "/bus/" + String (juce::jlimit (0, 5, busIndex) + 1);
+
+        outputEqPending.clear();
+        outputEqDrainIdx = 0;
+
+        auto addAddr = [&] (const String& a)
+        {
+            outputEqValues.erase (a);                 // nunca confirmar com valor velho
+            outputEqPending.push_back ({ a, 0 });
+        };
+
+        addAddr (prefix + "/eq/on");
+        addAddr (prefix + "/eq/mode");
+        for (int b = 0; b < 31; ++b)
+            addAddr (prefix + "/geq/" + outputEqGeqSuffix (b));
+        addAddr (prefix + "/insert/on");
+    }
+
+    // Valor de readback do EQ nativo em cache (true = a mesa respondeu).
+    bool getOutputEqValue (const String& address, float& out) const
+    {
+        const auto it = outputEqValues.find (address);
+
+        if (it == outputEqValues.end())
+            return false;
+
+        out = it->second;
+        return true;
+    }
+
+    // Modelo/firmware/nome da mesa (parseados do /xinfo). Usado para BLOQUEAR
+    // o destino nativo em consola X32/M32 (protocolo OSC diferente).
+    String getConsoleModel() const    { return consoleModel; }
+    String getConsoleName() const     { return consoleName; }
+    String getConsoleFirmware() const { return consoleFirmware; }
+
+    // Sufixo OSC de uma banda GEQ nativa (convenção X-Air, sem ponto em
+    // 1k25/1k6/2k5/3k15/6k3/12k5) — espelha autoEqNativeGeqBandSuffix.
+    static String outputEqGeqSuffix (int band)
+    {
+        static const char* const kS[31] = {
+            "20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160",
+            "200", "250", "315", "400", "500", "630", "800", "1k", "1k25", "1k6",
+            "2k", "2k5", "3k15", "4k", "5k", "6k3", "8k", "10k", "12k5", "16k",
+            "20k"
+        };
+        return (band >= 0 && band < 31) ? String (kS[band]) : String ();
+    }
+
     // Pede à mesa os valores atuais de todos os parâmetros de um canal.
     void requestChannel (int ch)
     {
@@ -715,6 +801,51 @@ private:
             return;
 
         sender.send (OSCMessage (OSCAddressPattern (address)));
+    }
+
+    // True para as folhas de EQ NATIVO das saídas:
+    //   /lr/{eq/on, eq/mode, geq/<banda>, insert/on}
+    //   /bus/N/{eq/on, eq/mode, geq/<banda>, insert/on}
+    // NÃO captura o PEQ de canal (/ch/NN/eq/...) nem /bus/N/{mix,config} —
+    // esses seguem para os ramos existentes (sem engolir PEQ/mix).
+    static bool isOutputEqAddress (const String& address)
+    {
+        auto p = StringArray::fromTokens (address.trimCharactersAtStart ("/"), "/", "");
+
+        if (p.isEmpty())
+            return false;
+
+        if (p[0] == "lr")
+        {
+            if (p.size() == 3 && p[1] == "eq" && (p[2] == "on" || p[2] == "mode"))
+                return true;
+            if (p.size() == 3 && p[1] == "geq")
+                return true;
+            if (p.size() == 3 && p[1] == "insert" && p[2] == "on")
+                return true;
+            return false;
+        }
+
+        if (p[0] == "bus" && p.size() == 4 && p[1].length() <= 6)
+        {
+            if (p[2] == "eq" && (p[3] == "on" || p[3] == "mode"))
+                return true;
+            if (p[2] == "geq")
+                return true;
+            if (p[2] == "insert" && p[3] == "on")
+                return true;
+        }
+
+        return false;
+    }
+
+    // Remove um endereço da fila de reenvio (a mesa respondeu).
+    void markOutputEqAnswered (const String& address)
+    {
+        outputEqPending.erase (
+            std::remove_if (outputEqPending.begin(), outputEqPending.end(),
+                            [&] (const OutputEqQuery& q) { return q.address == address; }),
+            outputEqPending.end());
     }
 
     void setConnected (bool c)
@@ -777,6 +908,40 @@ private:
         {
             fxPending.clear();
             fxPendingPos = 0;
+        }
+
+        // Readback do EQ NATIVO (AutoEQ): fila COM REENVIO (round-robin, até 6
+        // por tick). Cada consulta não-respondida é reenviada até
+        // kOutputEqMaxRetries vezes e depois abandonada — tolerância a perda
+        // UDP (a sonda viu /bus/1/eq/on sumir numa janela de 1 s). Respostas
+        // removem o endereço da fila via markOutputEqAnswered.
+        if (! outputEqPending.empty())
+        {
+            const size_t n = outputEqPending.size();
+            if (outputEqDrainIdx >= n)
+                outputEqDrainIdx = 0;
+
+            int sent = 0;
+            for (size_t k = 0; k < n && sent < 6; ++k)
+            {
+                auto& q = outputEqPending[outputEqDrainIdx];
+                outputEqDrainIdx = (outputEqDrainIdx + 1) % n;
+
+                if (q.retries < kOutputEqMaxRetries)
+                {
+                    sendQuery (q.address);
+                    ++q.retries;
+                    ++sent;
+                }
+            }
+
+            outputEqPending.erase (
+                std::remove_if (outputEqPending.begin(), outputEqPending.end(),
+                                [] (const OutputEqQuery& q) { return q.retries >= kOutputEqMaxRetries; }),
+                outputEqPending.end());
+
+            if (! outputEqPending.empty())
+                outputEqDrainIdx %= outputEqPending.size();
         }
 
         // Readback do roteamento In/Out (painel In/Out): ~10 por tick para não
@@ -860,9 +1025,45 @@ private:
 
         if (address == "/xinfo" || address == "/info")
         {
+            // /xinfo: 4 strings (ip, nome, modelo, firmware). O modelo decide
+            // se o destino nativo de EQ de saída é permitido (X32/M32 bloqueia).
+            if (m.size() >= 4 && m[0].isString())
+            {
+                consoleName     = m[1].getString();
+                consoleModel    = m[2].getString();
+                consoleFirmware = m[3].getString();
+            }
+
             timedOut = false;
             connectionLostFired = false;
             setConnected (true);
+            return;
+        }
+
+        // Readback do EQ NATIVO das saídas (AutoEQ): /lr/{eq,geq,insert} e
+        // /bus/N/{eq,geq,insert}. INTERCEPTA antes do ramo genérico /bus/ (que
+        // engoliria tails desconhecidos) e SEM tocar no PEQ de canal (/ch/NN/eq)
+        // nem em /bus/N/{mix,config}. Só as folhas eq/on, eq/mode, geq/<banda>
+        // e insert/on são capturadas.
+        if (isOutputEqAddress (address))
+        {
+            if (m.size() >= 1)
+            {
+                float v = 0.0f;
+
+                if (m[0].isInt32())        v = (float) m[0].getInt32();
+                else if (m[0].isFloat32()) v = m[0].getFloat32();
+                else return;
+
+                if (v == v)   // NaN de pacote spoofado não entra
+                {
+                    outputEqValues[address] = v;
+                    markOutputEqAnswered (address);   // tira da fila de reenvio
+                    timedOut = false;
+                    connectionLostFired = false;
+                    setConnected (true);
+                }
+            }
             return;
         }
 
@@ -1254,6 +1455,16 @@ private:
     std::vector<String> fxPending;
     size_t fxPendingPos = 0;
     std::unordered_map<String, float> fxValues;
+
+    // EQ NATIVO das saídas (AutoEQ): modelo/console (do /xinfo) + fila de
+    // readback COM REENVIO (tolerância a perda UDP) + cache de valores.
+    String consoleModel, consoleName, consoleFirmware;
+
+    struct OutputEqQuery { String address; int retries = 0; };
+    std::vector<OutputEqQuery> outputEqPending;
+    size_t outputEqDrainIdx = 0;
+    std::unordered_map<String, float> outputEqValues;
+    static constexpr int kOutputEqMaxRetries = 4;
 
     // Fila de readback do Fader Flip (requestFaderFlipReadback), drenada no
     // timerCallback (~10 por tick), independente das filas de canal e In/Out.
